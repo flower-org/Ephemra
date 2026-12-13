@@ -42,8 +42,8 @@ import java.util.concurrent.Executor;
  *
  * <p>Public only so that {@link com.flower.ephemra.Ephemra} can run it; not part of Ephemra's API.
  *
- * <p>The holder node is heartbeated by a child {@link NodeKeeperFlow}. WAIT is an event bus wait for the tick
- * interval that also wakes when that keeper ends (the holder node is lost) or on close.
+ * <p>The holder node is heartbeated by a child {@link HeartbeatFlow}. WAIT is an event bus wait for the tick
+ * interval that also wakes when that Flow ends (the holder node is lost) or on close.
  */
 @FlowType(
     firstStep = "REGISTER",
@@ -74,19 +74,19 @@ public class ExpirySweepFlow {
     this.env = env;
   }
 
-  /** Starts a keeper for a new holder node, and waits until the node is inserted. */
+  /** Starts a heartbeat Flow for a new holder node, and waits until the node is inserted. */
   @StepFunction(
       transit = "AFTER_REGISTER",
-      note = "Start a keeper for a new holder node; wait until it's inserted")
+      note = "Start a heartbeat Flow for a new holder node; wait until it's inserted")
   static CompletableFuture<String> REGISTER(
       @In Environment env,
       @EventBus FlowEventBus bus,
-      @FlowFactory(note = "holder node keeper") FlowFactoryPrm<NodeKeeperFlow> keepers,
+      @FlowFactory(note = "holder node heartbeats") FlowFactoryPrm<HeartbeatFlow> heartbeats,
       @Out OutPrm<OwnNode> holderNode) {
     bus.register(env.closeSignal);
     OwnNode node = new OwnNode(UUID.randomUUID().toString(), NodeKind.HOLDER);
     holderNode.setOutValue(node);
-    env.track(keepers.runChildFlow(new NodeKeeperFlow(env, node)).getFuture());
+    env.track(heartbeats.runChildFlow(new HeartbeatFlow(env, node)).getFuture());
     return node.created;
   }
 

@@ -14,12 +14,12 @@ END([END])
 READ[["<b>READ</b><br/><i>Read ACTIVE nodes<br/>and marks, then<br/>Mark and Check</i><br/>in: env, holderNode, observations<br/>out: plan"]]
 READ -->|"<b>WRITE_MARKS:</b><br/><i>tick planned</i>"| WRITE_MARKS
 READ -->|"<b>WAIT:</b> <i>read failed,</i><br/><i>or holder node lost</i>"| WAIT
-REGISTER[["<b>REGISTER</b><br/><i>Start a keeper for a<br/>new holder node; wait<br/>until it's inserted</i><br/>in: env, observations<br/>inout: holderNode"]]
+REGISTER[["<b>REGISTER</b><br/><i>Start a heartbeat Flow<br/>for a new holder node;<br/>wait until it's inserted</i><br/>in: env, observations<br/>inout: holderNode"]]
 BEGIN([BEGIN]) --> REGISTER
 REGISTER -->|"<b>WAIT:</b> <i>registered</i>"| WAIT
 REGISTER -->|"<b>REGISTER:</b> <i>failed:</i><br/><i>retry after T</i>"| REGISTER
 REGISTER -->|"<b>END:</b> <i>first registration</i><br/><i>failed, or closed</i>"| END([END])
-REGISTER .->|"<i>holder node keeper</i>"| Factory:NodeKeeperFlow>Factory:NodeKeeperFlow]
+REGISTER .->|"<i>holder node heartbeats</i>"| Factory:HeartbeatFlow>Factory:HeartbeatFlow]
 DELETE[["<b>DELETE</b><br/><i>Delete old tombstones,<br/>and stale marks</i><br/>in: env, plan"]]
 DELETE -->|"<b>WAIT:</b> <i>done</i>"| WAIT
 EXPIRE[["<b>EXPIRE</b><br/><i>Conditional ACTIVE -><br/>EXPIRED with the expiry<br/>hook, for one candidate</i><br/>in: env, holderNode, plan, observations<br/>inout: expiring"]]

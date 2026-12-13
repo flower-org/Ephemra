@@ -2,7 +2,7 @@ package com.flower.ephemra;
 
 import com.flower.ephemra.flow.Environment;
 import com.flower.ephemra.flow.ExpirySweepFlow;
-import com.flower.ephemra.flow.NodeKeeperFlow;
+import com.flower.ephemra.flow.HeartbeatFlow;
 import com.flower.ephemra.flow.OwnNode;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.conf.FlowerEngine;
@@ -19,7 +19,7 @@ import javax.annotation.Nullable;
  * docs/design.md.
  *
  * <p>Each instance is one holder, running as Flows on a Flower engine: an {@link ExpirySweepFlow} that marks,
- * expires and deletes other entities' stalled nodes, and a {@link NodeKeeperFlow} heartbeating each node it owns,
+ * expires and deletes other entities' stalled nodes, and a {@link HeartbeatFlow} heartbeating each node it owns,
  * including its holder node. Everything is non-blocking; Vert.x is used only by
  * {@link com.flower.ephemra.mysql.MySqlEphemraStore}.
  *
@@ -47,7 +47,7 @@ public final class Ephemra {
 
   /** Registers Ephemra's Flows on {@code flower}. Call it once per engine, before {@code initialize()}. */
   public static void registerFlows(FlowerEngine flower) {
-    flower.registerFlowWithDependencies(ExpirySweepFlow.class, NodeKeeperFlow.class);
+    flower.registerFlowWithDependencies(ExpirySweepFlow.class, HeartbeatFlow.class);
   }
 
   /**
@@ -73,7 +73,7 @@ public final class Ephemra {
     }
     OwnNode node = new OwnNode(UUID.randomUUID().toString(), NodeKind.NODE);
     env.track(
-        flower.getFlowExec(NodeKeeperFlow.class).runFlow(new NodeKeeperFlow(env, node)).getFuture());
+        flower.getFlowExec(HeartbeatFlow.class).runFlow(new HeartbeatFlow(env, node)).getFuture());
     return node.created();
   }
 

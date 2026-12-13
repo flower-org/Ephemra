@@ -24,7 +24,7 @@ import java.util.logging.Logger;
 
 /**
  * Everything one holder's Flows share: dependencies, settings, and the little mutable state that crosses Flow
- * boundaries. Passed to {@link ExpirySweepFlow} and {@link NodeKeeperFlow} as a final State field, and used by
+ * boundaries. Passed to {@link ExpirySweepFlow} and {@link HeartbeatFlow} as a final State field, and used by
  * {@link com.flower.ephemra.Ephemra}; not part of Ephemra's API. Thread-safe: the
  * Flows of one holder may run on different Flower threads.
  */

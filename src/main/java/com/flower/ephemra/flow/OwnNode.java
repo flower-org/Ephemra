@@ -5,7 +5,7 @@ import com.flower.ephemra.NodeKind;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * A node owned by this holder, kept alive by its {@link NodeKeeperFlow}. Shared with {@link ExpirySweepFlow}, which
+ * A node owned by this holder, kept alive by its {@link HeartbeatFlow}. Shared with {@link ExpirySweepFlow}, which
  * watches its holder node's {@link #ended} and reads {@link #lastSuccessSentNanos} for anomaly checks.
  */
 public final class OwnNode {
@@ -16,7 +16,7 @@ public final class OwnNode {
     LOST_DEADLINE,
     /** A heartbeat matched no {@code ACTIVE} node: it was expired or deleted. */
     LOST_EXPIRED,
-    /** {@link Ephemra#close()} stopped the keeper. */
+    /** {@link Ephemra#close()} stopped the heartbeats. */
     CLOSED
   }
 
@@ -26,7 +26,7 @@ public final class OwnNode {
   volatile long lastSuccessSentNanos;
   /** Completes with the node id once it's inserted, or exceptionally if the insert fails. */
   final CompletableFuture<String> created = new CompletableFuture<>();
-  /** Completes when the keeper stops; the node must not be relied on after that. */
+  /** Completes when its {@link HeartbeatFlow} stops; the node must not be relied on after that. */
   final CompletableFuture<Outcome> ended = new CompletableFuture<>();
 
   public OwnNode(String nodeId, NodeKind kind) {

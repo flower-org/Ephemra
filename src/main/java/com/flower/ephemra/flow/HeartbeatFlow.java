@@ -42,7 +42,7 @@ import java.util.concurrent.CompletionException;
 @FlowType(
     firstStep = "INSERT",
     note = "Owner side of one ephemeral node: heartbeats and the local loss deadline")
-public class NodeKeeperFlow {
+public class HeartbeatFlow {
   enum Wake {
     /** The wait timed out. */
     TIMEOUT,
@@ -71,7 +71,7 @@ public class NodeKeeperFlow {
   @State final OwnNode node;
   @State(init = Init.INITIALIZED) Heartbeat inFlight = Heartbeat.NONE;
 
-  public NodeKeeperFlow(Environment env, OwnNode node) {
+  public HeartbeatFlow(Environment env, OwnNode node) {
     this.env = env;
     this.node = node;
   }

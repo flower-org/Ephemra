@@ -21,7 +21,7 @@ public class FlowDiagramsTest {
   @Test
   void diagramsAreUpToDate() throws IOException {
     boolean update = "1".equals(System.getenv("EPHEMRA_UPDATE_DIAGRAMS"));
-    for (Class<?> flowType : List.of(ExpirySweepFlow.class, NodeKeeperFlow.class)) {
+    for (Class<?> flowType : List.of(ExpirySweepFlow.class, HeartbeatFlow.class)) {
       Path file = DIAGRAMS.resolve(flowType.getSimpleName() + ".md");
       String expected = document(flowType);
       if (update) {
