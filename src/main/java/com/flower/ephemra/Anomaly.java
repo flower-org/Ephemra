@@ -1,0 +1,30 @@
+package com.flower.ephemra;
+
+import javax.annotation.Nullable;
+
+/**
+ * A reported protocol anomaly. Anomalies are never silently corrected; see docs/design.md#anomaly-reporting.
+ *
+ * <ul>
+ *   <li>{@code type}: what went wrong
+ *   <li>{@code nodeId}: the node concerned
+ *   <li>{@code entityId}: the entity whose clock or behaviour is suspect: the owner for heartbeat timestamps, the
+ *     marker for marks, or null when unknown
+ *   <li>{@code detail}: a human-readable description
+ * </ul>
+ */
+public record Anomaly(Type type, String nodeId, @Nullable String entityId, String detail) {
+  public enum Type {
+    /** A timestamp is ahead of this holder's reference time by more than the tolerance. Blocks expiry. */
+    FUTURE_TIMESTAMP,
+    /**
+     * A mark's {@code marked_at} is inconsistent with the node's {@code last_heartbeat_at} plus the
+     * marker's measured stall. Blocks expiry.
+     */
+    MARK_TIME_MISMATCH,
+    /** "Someone marked me expired, but I'm OK": a mark on one of our nodes while it heartbeats fine. */
+    MARKED_WHILE_HEALTHY,
+    /** Our node was expired or deleted while its local loss deadline hadn't passed yet. */
+    EXPIRED_WHILE_HEALTHY
+  }
+}
