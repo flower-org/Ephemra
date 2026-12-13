@@ -31,7 +31,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
 /**
- * The main cycle of one holder: registers its holder node, then runs the Mark / Check / Mark expired / Delete
+ * One holder's expiry sweep: registers its holder node, then runs the Mark / Check / Mark expired / Delete
  * tick every {@code T} for as long as the holder node lives. See docs/design.md#holder-tick.
  *
  * <pre>
@@ -47,8 +47,8 @@ import java.util.concurrent.Executor;
  */
 @FlowType(
     firstStep = "REGISTER",
-    note = "Holder main cycle: Mark, Check, Mark expired, Delete every T")
-public class HolderFlow {
+    note = "Expiry sweep: Mark, Check, Mark expired, Delete every T")
+public class ExpirySweepFlow {
   enum Wake {
     TICK,
     HOLDER_LOST,
@@ -70,7 +70,7 @@ public class HolderFlow {
   /** The request EXPIRE sent last, for diagnostics. */
   @State(init = Init.INITIALIZED) String expiring = "";
 
-  public HolderFlow(Environment env) {
+  public ExpirySweepFlow(Environment env) {
     this.env = env;
   }
 

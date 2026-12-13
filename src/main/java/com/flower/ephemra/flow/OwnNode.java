@@ -5,7 +5,7 @@ import com.flower.ephemra.NodeKind;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * A node owned by this holder, kept alive by its {@link NodeKeeperFlow}. Shared with {@link HolderFlow}, which
+ * A node owned by this holder, kept alive by its {@link NodeKeeperFlow}. Shared with {@link ExpirySweepFlow}, which
  * watches its holder node's {@link #ended} and reads {@link #lastSuccessSentNanos} for anomaly checks.
  */
 public final class OwnNode {

@@ -20,7 +20,7 @@ import javax.annotation.Nullable;
 
 /**
  * One holder's view of other entities' nodes: the stall map of docs/design.md#1-mark, and the anomalies already
- * reported. Owned by {@link HolderFlow}, whose Steps run one at a time, so it needs no locking.
+ * reported. Owned by {@link ExpirySweepFlow}, whose Steps run one at a time, so it needs no locking.
  */
 final class Observations {
   /** What a tick decided, from one read of nodes and marks. */

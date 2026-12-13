@@ -4,7 +4,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import javax.annotation.Nullable;
 
-/** A thread-safe view of a holder's state, published by {@link HolderFlow}. */
+/** A thread-safe view of a holder's state, published by {@link ExpirySweepFlow}. */
 public final class HolderStatus {
   /** Completes once the first holder registration succeeds, or exceptionally if it fails. */
   final CompletableFuture<Void> started = new CompletableFuture<>();

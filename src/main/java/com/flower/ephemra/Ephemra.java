@@ -1,7 +1,7 @@
 package com.flower.ephemra;
 
 import com.flower.ephemra.flow.Environment;
-import com.flower.ephemra.flow.HolderFlow;
+import com.flower.ephemra.flow.ExpirySweepFlow;
 import com.flower.ephemra.flow.NodeKeeperFlow;
 import com.flower.ephemra.flow.OwnNode;
 import com.flower.ephemra.store.EphemraStore;
@@ -18,9 +18,10 @@ import javax.annotation.Nullable;
  * Ephemeral nodes on MySQL or Galera, kept alive by heartbeats and expired by a quorum of holders. See
  * docs/design.md.
  *
- * <p>Each instance is one holder, running as Flows on a Flower engine: a {@link HolderFlow} for the main
- * cycle, and a {@link NodeKeeperFlow} heartbeating each node it owns, including its holder node. Everything is
- * non-blocking; Vert.x is used only by {@link com.flower.ephemra.mysql.MySqlEphemraStore}.
+ * <p>Each instance is one holder, running as Flows on a Flower engine: an {@link ExpirySweepFlow} that marks,
+ * expires and deletes other entities' stalled nodes, and a {@link NodeKeeperFlow} heartbeating each node it owns,
+ * including its holder node. Everything is non-blocking; Vert.x is used only by
+ * {@link com.flower.ephemra.mysql.MySqlEphemraStore}.
  *
  * <pre>{@code
  * Flower flower = new Flower(2);
@@ -46,7 +47,7 @@ public final class Ephemra {
 
   /** Registers Ephemra's Flows on {@code flower}. Call it once per engine, before {@code initialize()}. */
   public static void registerFlows(FlowerEngine flower) {
-    flower.registerFlowWithDependencies(HolderFlow.class, NodeKeeperFlow.class);
+    flower.registerFlowWithDependencies(ExpirySweepFlow.class, NodeKeeperFlow.class);
   }
 
   /**
@@ -164,7 +165,7 @@ public final class Ephemra {
     }
 
     /**
-     * Registers this holder and starts its main cycle. The engine must have Ephemra's Flows registered (see
+     * Registers this holder and starts its expiry sweep. The engine must have Ephemra's Flows registered (see
      * {@link #registerFlows}) and be initialized.
      *
      * @return completes once the holder node is registered
@@ -194,8 +195,8 @@ public final class Ephemra {
     }
 
     private CompletableFuture<Void> runHolder(Environment env) {
-      CompletableFuture<HolderFlow> holder =
-          flower.getFlowExec(HolderFlow.class).runFlow(new HolderFlow(env)).getFuture();
+      CompletableFuture<ExpirySweepFlow> holder =
+          flower.getFlowExec(ExpirySweepFlow.class).runFlow(new ExpirySweepFlow(env)).getFuture();
       env.track(holder);
       CompletableFuture<?> unused =
           holder.whenComplete(
