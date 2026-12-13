@@ -41,34 +41,41 @@ public class EphemraFlowerTest {
   }
 
   @Test
-  void closedHolderIsExpiredByTheOthers() throws Exception {
+  void closedNodesAreExpiredByTheVoters() throws Exception {
     InMemoryEphemraStore store = new InMemoryEphemraStore();
     List<ExpiredNode> expired = new CopyOnWriteArrayList<>();
-    List<Ephemra> holders = new CopyOnWriteArrayList<>();
+    List<EphemeralNode> voters = new CopyOnWriteArrayList<>();
     for (String entityId : List.of("A", "B", "C")) {
-      holders.add(
-          Ephemra.withStore(flower, store, entityId)
+      EphemeralNode voter =
+          Ephemra.node(flower, store, entityId)
+              .voting(true)
               .config(FAST)
               .expiryHook(
                   (tx, node) -> {
                     expired.add(node);
                     return CompletableFuture.completedFuture(null);
                   })
-              .start()
-              .get(5, TimeUnit.SECONDS));
+              .start();
+      voter.established().get(5, TimeUnit.SECONDS);
+      voters.add(voter);
     }
-    Ephemra c = holders.get(2);
-    String cNode = c.createNode().get(5, TimeUnit.SECONDS);
-    assertEquals("C", c.entityId());
+    EphemeralNode cVoter = voters.get(2);
+    String cVoterId = cVoter.currentNodeId();
+    EphemeralNode cNode = Ephemra.node(flower, store, "C").config(FAST).start();
+    String cNodeId = cNode.established().get(5, TimeUnit.SECONDS);
+    assertEquals("C", cNode.ownerEntityId());
+    assertFalse(cNode.voting());
 
     Thread.sleep(1500);
-    assertEquals("ACTIVE", store.status(cNode));
+    assertEquals("ACTIVE", store.status(cNodeId));
     assertTrue(expired.isEmpty());
 
-    c.close().get(5, TimeUnit.SECONDS);
-    waitFor(() -> store.status(cNode).equals("DELETED"), Duration.ofSeconds(10));
+    cNode.close().get(5, TimeUnit.SECONDS);
+    cVoter.close().get(5, TimeUnit.SECONDS);
+    waitFor(() -> store.status(cNodeId).equals("DELETED"), Duration.ofSeconds(10));
+    waitFor(() -> store.status(cVoterId).equals("DELETED"), Duration.ofSeconds(10));
 
-    assertEquals(2, expired.size(), "C's application node and holder node, once each");
+    assertEquals(2, expired.size(), "each of C's nodes, once");
     assertTrue(expired.stream().allMatch(n -> n.ownerEntityId().equals("C")));
     for (String entityId : List.of("A", "B")) {
       assertFalse(store.nodeIdsOwnedBy(entityId).isEmpty());
@@ -76,19 +83,23 @@ public class EphemraFlowerTest {
         assertEquals("ACTIVE", store.status(nodeId));
       }
     }
-    for (Ephemra holder : holders) {
-      holder.close().get(5, TimeUnit.SECONDS);
+    for (EphemeralNode voter : voters.subList(0, 2)) {
+      voter.close().get(5, TimeUnit.SECONDS);
     }
   }
 
   @Test
-  void startFailsWhenTheHolderCantRegister() throws Exception {
-    ConnectivityStore<InMemoryEphemraStore.Tx> down =
+  void startKeepsRetryingUntilTheDatabaseIsReachable() throws Exception {
+    ConnectivityStore<InMemoryEphemraStore.Tx> connection =
         new ConnectivityStore<>(new InMemoryEphemraStore());
-    down.connected = false;
-    CompletableFuture<Ephemra> started = Ephemra.withStore(flower, down, "A").config(FAST).start();
-    waitFor(started::isDone, Duration.ofSeconds(5));
-    assertTrue(started.isCompletedExceptionally());
+    connection.connected = false;
+    EphemeralNode node = Ephemra.node(flower, connection, "A").voting(true).config(FAST).start();
+    Thread.sleep(500);
+    assertFalse(node.established().isDone());
+
+    connection.connected = true;
+    node.established().get(5, TimeUnit.SECONDS);
+    node.close().get(5, TimeUnit.SECONDS);
   }
 
   public static void waitFor(BooleanSupplier condition, Duration timeout) throws InterruptedException {

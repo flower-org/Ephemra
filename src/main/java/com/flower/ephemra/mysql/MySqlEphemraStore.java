@@ -2,7 +2,6 @@ package com.flower.ephemra.mysql;
 
 import com.flower.ephemra.ExpiredNode;
 import com.flower.ephemra.ExpiryHook;
-import com.flower.ephemra.NodeKind;
 import com.flower.ephemra.store.ActiveNode;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.ExpireRequest;
@@ -48,21 +47,21 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
           + "ON DUPLICATE KEY UPDATE ephemeral_entity_id = ephemeral_entity_id";
   private static final String INSERT_NODE_SQL =
       "INSERT INTO {node} "
-          + "(ephemeral_node_id, owner_entity_id, kind, heartbeat_version, last_heartbeat_at, status) "
+          + "(ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at, status) "
           + "VALUES (?, ?, ?, 0, ?, 'ACTIVE')";
   private static final String HEARTBEAT_SQL =
       "UPDATE {node} SET heartbeat_version = heartbeat_version + 1, last_heartbeat_at = ? "
           + "WHERE ephemeral_node_id = ? AND status = 'ACTIVE'";
   private static final String READ_ACTIVE_NODES_SQL =
-      "SELECT ephemeral_node_id, owner_entity_id, kind, heartbeat_version, last_heartbeat_at "
+      "SELECT ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at "
           + "FROM {node} WHERE status = 'ACTIVE'";
   private static final String READ_MARKS_SQL =
-      "SELECT marked_node_id, marker_entity_id, observed_version, elapsed_ms, marked_at "
+      "SELECT marked_node_id, marker_node_id, observed_version, elapsed_ms, marked_at "
           + "FROM {mark}";
   // VALUES() rather than a row alias: MariaDB, the usual Galera, doesn't support the alias syntax
   private static final String UPSERT_MARK_SQL =
       "INSERT INTO {mark} "
-          + "(marked_node_id, marker_entity_id, observed_version, elapsed_ms, marked_at) "
+          + "(marked_node_id, marker_node_id, observed_version, elapsed_ms, marked_at) "
           + "VALUES (?, ?, ?, ?, ?) "
           + "ON DUPLICATE KEY UPDATE observed_version = VALUES(observed_version), "
           + "elapsed_ms = VALUES(elapsed_ms), marked_at = VALUES(marked_at)";
@@ -71,7 +70,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
           + "WHERE n.ephemeral_node_id = ? AND n.status = 'ACTIVE' AND n.heartbeat_version = ? "
           + "AND (SELECT COUNT(*) FROM {mark} m "
           + "WHERE m.marked_node_id = n.ephemeral_node_id AND m.observed_version = ? "
-          + "AND m.marker_entity_id IN (";
+          + "AND m.marker_node_id IN (";
   private static final String EXPIRE_SUFFIX = ")) >= ?";
   private static final String SELECT_EXPIRED_SQL =
       "SELECT ephemeral_node_id FROM {node} "
@@ -144,13 +143,13 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   @Override
-  public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, NodeKind kind, Instant now) {
-    return toCompletable(insertNodeVertx(nodeId, ownerEntityId, kind, now));
+  public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
+    return toCompletable(insertNodeVertx(nodeId, ownerEntityId, voting, now));
   }
 
-  private Future<Void> insertNodeVertx(String nodeId, String ownerEntityId, NodeKind kind, Instant now) {
+  private Future<Void> insertNodeVertx(String nodeId, String ownerEntityId, boolean voting, Instant now) {
     return pool.preparedQuery(insertNodeSql)
-        .execute(Tuple.of(nodeId, ownerEntityId, kind.name(), toDb(now)))
+        .execute(Tuple.of(nodeId, ownerEntityId, voting, toDb(now)))
         .mapEmpty();
   }
 
@@ -181,7 +180,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                     new ActiveNode(
                         row.getString("ephemeral_node_id"),
                         row.getString("owner_entity_id"),
-                        NodeKind.valueOf(row.getString("kind")),
+                        row.getInteger("voting") != 0,
                         row.getLong("heartbeat_version"),
                         fromDb(row.getLocalDateTime("last_heartbeat_at"))));
               }
@@ -204,7 +203,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                 marks.add(
                     new NodeMark(
                         row.getString("marked_node_id"),
-                        row.getString("marker_entity_id"),
+                        row.getString("marker_node_id"),
                         row.getLong("observed_version"),
                         row.getLong("elapsed_ms"),
                         fromDb(row.getLocalDateTime("marked_at"))));
@@ -227,7 +226,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
       batch.add(
           Tuple.of(
               mark.markedNodeId(),
-              mark.markerEntityId(),
+              mark.markerNodeId(),
               mark.observedVersion(),
               mark.elapsedMs(),
               toDb(mark.markedAt())));
@@ -244,12 +243,12 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<Boolean> expireVertx(ExpireRequest request, ExpiryHook<SqlConnection> hook) {
-    List<String> liveHolders = request.liveHolders();
-    if (liveHolders.isEmpty()) {
+    List<String> liveVoters = request.liveVoters();
+    if (liveVoters.isEmpty()) {
       return Future.succeededFuture(false);
     }
     String sql =
-        expirePrefixSql + String.join(", ", Collections.nCopies(liveHolders.size(), "?")) + EXPIRE_SUFFIX;
+        expirePrefixSql + String.join(", ", Collections.nCopies(liveVoters.size(), "?")) + EXPIRE_SUFFIX;
     ActiveNode node = request.node();
     Tuple params =
         Tuple.of(
@@ -258,8 +257,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
             node.nodeId(),
             node.heartbeatVersion(),
             node.heartbeatVersion());
-    for (String holder : liveHolders) {
-      params.addString(holder);
+    for (String voter : liveVoters) {
+      params.addString(voter);
     }
     params.addInteger(request.quorum());
 

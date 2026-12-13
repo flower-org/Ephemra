@@ -1,6 +1,5 @@
 package com.flower.ephemra;
 
-import com.flower.ephemra.store.NodeMark;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -9,18 +8,22 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.flower.engine.Flower;
+import com.flower.ephemra.flow.NodeRuntime;
+import com.flower.ephemra.store.NodeMark;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * Protocol scenarios from docs/design.md#failure-scenarios: several holders, each on its own Flower engine,
- * sharing an in-memory store and simulated time.
+ * Protocol scenarios from docs/design.md#failure-scenarios, on simulated time and an in-memory store. Each
+ * simulated process has its own Flower engine; crashing it freezes all of its nodes.
  */
 public class EphemraSimulationTest {
   private static final EphemraConfig CONFIG =
@@ -31,13 +34,13 @@ public class EphemraSimulationTest {
           .safetyMargin(Duration.ofSeconds(1))
           .timestampTolerance(Duration.ofSeconds(30))
           .tombstoneGrace(Duration.ofSeconds(10))
+          .wrapUpTimeout(Duration.ofSeconds(3))
           .build();
 
   private final Sim sim = new Sim();
   private final InMemoryEphemraStore store = new InMemoryEphemraStore();
   private final List<Anomaly> anomalies = new ArrayList<>();
   private final List<ExpiredNode> expired = new ArrayList<>();
-  private final List<String> sessionLosses = new ArrayList<>();
   private final List<Flower> engines = new ArrayList<>();
   private ExpiryHook<InMemoryEphemraStore.Tx> hook =
       (tx, node) -> {
@@ -51,57 +54,100 @@ public class EphemraSimulationTest {
     engines.forEach(Flower::shutdownScheduler);
   }
 
-  private final class TestHolder {
-    final Ephemra ephemra;
-    final Sim.SimScheduler scheduler;
-    final ConnectivityStore<InMemoryEphemraStore.Tx> connection;
+  /** Records a node's listener calls, in order. */
+  private static final class Recorder implements EphemeralNodeListener {
+    final List<String> events = new ArrayList<>();
+    final List<String> established = new ArrayList<>();
+    final List<Throwable> failures = new ArrayList<>();
+    Function<String, CompletableFuture<Void>> wrapUp = id -> CompletableFuture.completedFuture(null);
 
-    TestHolder(String entityId, Duration clockSkew, EphemraConfig config) {
+    @Override
+    public void onEstablished(String nodeId) {
+      events.add("established " + nodeId);
+      established.add(nodeId);
+    }
+
+    @Override
+    public CompletableFuture<Void> onLost(String nodeId, LossReason reason) {
+      events.add("lost " + nodeId + " " + reason);
+      return wrapUp.apply(nodeId);
+    }
+
+    @Override
+    public void onAttemptFailed(Throwable error) {
+      failures.add(error);
+    }
+
+    String last() {
+      return established.get(established.size() - 1);
+    }
+  }
+
+  /** A simulated process: one Flower engine, its own connection to the shared store, and a wall clock. */
+  private final class SimProcess {
+    final String entityId;
+    final Sim.SimScheduler scheduler;
+    final Flower flower;
+    final ConnectivityStore<InMemoryEphemraStore.Tx> connection;
+    final Duration clockSkew;
+    final EphemraConfig config;
+
+    SimProcess(String entityId) {
+      this(entityId, Duration.ZERO, CONFIG);
+    }
+
+    SimProcess(String entityId, Duration clockSkew, EphemraConfig config) {
+      this.entityId = entityId;
+      this.clockSkew = clockSkew;
+      this.config = config;
       scheduler = sim.newScheduler();
-      Flower flower = new Flower(scheduler);
+      flower = new Flower(scheduler);
       engines.add(flower);
       Ephemra.registerFlows(flower);
       flower.initialize();
       connection = new ConnectivityStore<>(store);
-      CompletableFuture<Ephemra> started =
-          Ephemra.withStore(flower, connection, entityId)
-              .config(config)
-              .clock(sim.clock(clockSkew))
-              .nanoTime(sim::nanoTime)
-              .expiryHook((tx, node) -> hook.onExpired(tx, node))
-              .onSessionLoss(nodeId -> sessionLosses.add(entityId + ":" + nodeId))
-              .onAnomaly(anomalies::add)
-              .start();
+    }
+
+    Ephemra.NodeBuilder<InMemoryEphemraStore.Tx> nodes() {
+      return Ephemra.node(flower, connection, entityId)
+          .config(config)
+          .clock(sim.clock(clockSkew))
+          .nanoTime(sim::nanoTime)
+          .expiryHook((tx, node) -> hook.onExpired(tx, node))
+          .onAnomaly(anomalies::add);
+    }
+
+    NodeRuntime start(boolean voting, Recorder recorder) {
+      NodeRuntime node = (NodeRuntime) nodes().voting(voting).listener(recorder).start();
       sim.runReady();
-      assertTrue(started.isDone() && !started.isCompletedExceptionally(), entityId + " didn't start");
-      ephemra = started.join();
+      return node;
     }
 
-    String createNode() {
-      CompletableFuture<String> nodeId = ephemra.createNode();
-      sim.runReady();
-      assertTrue(nodeId.isDone() && !nodeId.isCompletedExceptionally());
-      return nodeId.join();
+    NodeRuntime voter() {
+      return voter(new Recorder());
     }
 
-    String holderNodeId() {
-      String id = ephemra.holderNodeId();
-      assertNotNull(id);
-      return id;
+    NodeRuntime voter(Recorder recorder) {
+      NodeRuntime node = start(true, recorder);
+      assertNotNull(node.currentNodeId(), entityId + "'s voter isn't established");
+      return node;
     }
 
-    Set<String> lastLiveHolders() {
-      return ephemra.lastLiveHolders();
+    NodeRuntime node(Recorder recorder) {
+      return start(false, recorder);
     }
 
-    /** Process death: nothing of this holder runs any more. */
+    /** A non-voting node; returns the established incarnation's id. */
+    String node() {
+      NodeRuntime node = node(new Recorder());
+      assertNotNull(node.currentNodeId());
+      return node.currentNodeId();
+    }
+
+    /** SimProcess death: none of its nodes run any more. */
     void crash() {
       scheduler.paused = true;
     }
-  }
-
-  private TestHolder holder(String entityId) {
-    return new TestHolder(entityId, Duration.ZERO, CONFIG);
   }
 
   private void advanceSeconds(double seconds) {
@@ -112,35 +158,51 @@ public class EphemraSimulationTest {
     return anomalies.stream().filter(a -> a.type() == type).toList();
   }
 
+  private static Set<String> ids(NodeRuntime... nodes) {
+    Set<String> ids = new HashSet<>();
+    for (NodeRuntime node : nodes) {
+      ids.add(node.currentNodeId());
+    }
+    return ids;
+  }
+
   @Test
-  void healthyHoldersKeepEverythingAlive() {
-    TestHolder a = holder("A");
-    TestHolder b = holder("B");
-    TestHolder c = holder("C");
-    List<String> nodes = List.of(a.createNode(), b.createNode(), c.createNode());
+  void healthyNodesStayAlive() {
+    SimProcess a = new SimProcess("A");
+    SimProcess b = new SimProcess("B");
+    SimProcess c = new SimProcess("C");
+    NodeRuntime va = a.voter();
+    NodeRuntime vb = b.voter();
+    NodeRuntime vc = c.voter();
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+    List<String> nodes = List.of(node.currentNodeId(), b.node(), c.node());
 
     advanceSeconds(60);
 
     for (String nodeId : nodes) {
       assertEquals("ACTIVE", store.status(nodeId));
     }
-    for (TestHolder h : List.of(a, b, c)) {
-      assertEquals("ACTIVE", store.status(h.holderNodeId()));
-      assertEquals(Set.of("A", "B", "C"), h.lastLiveHolders());
+    for (NodeRuntime voter : List.of(va, vb, vc)) {
+      assertEquals("ACTIVE", store.status(voter.currentNodeId()));
+      assertEquals(ids(va, vb, vc), voter.lastLiveVoters());
     }
+    assertEquals(List.of("established " + nodes.get(0)), recorder.events);
+    assertEquals(nodes.get(0), node.established().join());
     assertTrue(expired.isEmpty());
     assertTrue(anomalies.isEmpty(), anomalies.toString());
-    assertTrue(sessionLosses.isEmpty());
     assertTrue(store.marks().isEmpty());
   }
 
   @Test
-  void crashedOwnerIsExpiredOnceByQuorumThenDeleted() {
-    TestHolder a = holder("A");
-    TestHolder b = holder("B");
-    TestHolder c = holder("C");
-    String cNode = c.createNode();
-    String cHolderNode = c.holderNodeId();
+  void crashedProcessesNodesAreExpiredOnceByQuorumThenDeleted() {
+    SimProcess a = new SimProcess("A");
+    SimProcess b = new SimProcess("B");
+    SimProcess c = new SimProcess("C");
+    NodeRuntime va = a.voter();
+    NodeRuntime vb = b.voter();
+    String cVoter = c.voter().currentNodeId();
+    String cNode = c.node();
 
     advanceSeconds(3);
     c.crash();
@@ -150,233 +212,401 @@ public class EphemraSimulationTest {
 
     advanceSeconds(4);
     assertEquals("EXPIRED", store.status(cNode));
-    assertEquals("EXPIRED", store.status(cHolderNode));
+    assertEquals("EXPIRED", store.status(cVoter));
     assertEquals(2, expired.size(), "hook runs exactly once per node");
-    assertEquals(Set.of(cNode, cHolderNode), Set.of(expired.get(0).nodeId(), expired.get(1).nodeId()));
+    assertEquals(Set.of(cNode, cVoter), Set.of(expired.get(0).nodeId(), expired.get(1).nodeId()));
     assertEquals("OFFLINE", store.entityStatus("C"));
-    assertTrue(Set.of("A", "B").contains(store.row(cNode).expiredBy));
-    // A and B no longer count C
-    assertEquals(Set.of("A", "B"), a.lastLiveHolders());
-    assertEquals(Set.of("A", "B"), b.lastLiveHolders());
+    assertTrue(ids(va, vb).contains(store.row(cNode).expiredBy));
+    // A's and B's voters no longer count C's
+    assertEquals(ids(va, vb), va.lastLiveVoters());
+    assertEquals(ids(va, vb), vb.lastLiveVoters());
 
     // Tombstones are kept for tombstoneGrace, then deleted together with their marks
     advanceSeconds(5);
     assertEquals("EXPIRED", store.status(cNode));
     advanceSeconds(7);
     assertEquals("DELETED", store.status(cNode));
-    assertEquals("DELETED", store.status(cHolderNode));
+    assertEquals("DELETED", store.status(cVoter));
     assertTrue(store.marks().isEmpty());
-
-    assertEquals("ACTIVE", store.status(a.holderNodeId()));
-    assertEquals("ACTIVE", store.status(b.holderNodeId()));
     assertTrue(anomalies.isEmpty(), anomalies.toString());
   }
 
   @Test
-  void quorumBlocksUntilDeadHoldersDropOutOfTheLiveSet() {
-    TestHolder a = holder("A");
-    TestHolder b = holder("B");
-    String bHolderNode = b.holderNodeId();
-    // A client-only owner that never heartbeats
-    store.insertNode("x", "client", NodeKind.NODE, sim.realNow()).join();
+  void tenVotingNodesInOneProcess() {
+    SimProcess p = new SimProcess("P");
+    SimProcess q = new SimProcess("Q");
+    List<NodeRuntime> voters = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      voters.add(p.voter());
+    }
+    NodeRuntime qVoter = q.voter();
+    String qNode = q.node();
+
+    advanceSeconds(3);
+    Set<String> all = ids(voters.toArray(new NodeRuntime[0]));
+    all.add(qVoter.currentNodeId());
+    assertEquals(11, all.size());
+    for (NodeRuntime voter : voters) {
+      assertEquals(all, voter.lastLiveVoters());
+    }
+
+    // Q's nodes need a majority of the 10 live voters besides themselves
+    String qVoterId = qVoter.currentNodeId();
+    q.crash();
+    advanceSeconds(7);
+    assertEquals("EXPIRED", store.status(qNode));
+    assertEquals("EXPIRED", store.status(qVoterId));
+    assertEquals(2, expired.size());
+
+    // Closing some voters: the others expire them
+    List<String> closed = new ArrayList<>();
+    for (NodeRuntime voter : voters.subList(0, 3)) {
+      closed.add(voter.currentNodeId());
+      CompletableFuture<Void> unused = voter.close();
+    }
+    advanceSeconds(8);
+    for (String id : closed) {
+      assertEquals("EXPIRED", store.status(id));
+    }
+    for (NodeRuntime voter : voters.subList(3, 10)) {
+      assertEquals("ACTIVE", store.status(voter.currentNodeId()));
+      assertEquals(7, voter.lastLiveVoters().size());
+    }
+  }
+
+  @Test
+  void withoutVotingNodesNothingIsExpired() {
+    SimProcess a = new SimProcess("A");
+    SimProcess b = new SimProcess("B");
+    String aNode = a.node();
+    String bNode = b.node();
+
+    advanceSeconds(2);
+    b.crash();
+    advanceSeconds(30);
+
+    assertEquals("ACTIVE", store.status(aNode));
+    assertEquals("ACTIVE", store.status(bNode));
+    assertTrue(store.marks().isEmpty());
+    assertTrue(expired.isEmpty());
+  }
+
+  @Test
+  void quorumBlocksUntilDeadVotersDropOutOfTheLiveSet() {
+    SimProcess a = new SimProcess("A");
+    SimProcess b = new SimProcess("B");
+    NodeRuntime va = a.voter();
+    NodeRuntime vb = b.voter();
+    String bVoter = vb.currentNodeId();
+    // A node that never heartbeats
+    store.insertNode("x", "client", false, sim.realNow()).join();
 
     advanceSeconds(2.2);
     b.connection.connected = false;
 
-    // A has seen x stalled for N, but B still looks live to A: quorum is 2 of {A, B}, A alone can't expire
+    // A's voter has seen x stalled for N, but B's still looks live: quorum is 2 of 2, A's alone can't expire
     advanceSeconds(4);
     assertEquals(1, store.marks().size());
     assertEquals("ACTIVE", store.status("x"));
-    assertEquals(Set.of("A", "B"), a.lastLiveHolders());
+    assertEquals(Set.of(va.currentNodeId(), bVoter), va.lastLiveVoters());
 
-    // B stops counting as live, so A is a quorum of one and cleans up x and B's holder node
+    // B's voter stops counting as live, so A's is a quorum of one and expires x and B's voter
     advanceSeconds(2);
-    assertEquals(Set.of("A"), a.lastLiveHolders());
+    assertEquals(Set.of(va.currentNodeId()), va.lastLiveVoters());
     assertEquals("EXPIRED", store.status("x"));
-    assertEquals("EXPIRED", store.status(bHolderNode));
-    // B gave its holder node up on its own deadline and stopped voting
-    assertFalse(b.ephemra.isParticipating());
+    assertEquals("EXPIRED", store.status(bVoter));
+    // B's voter gave its incarnation up on its own deadline, stopped voting, and keeps trying to establish one
+    assertFalse(vb.isVotingNow());
 
     b.connection.connected = true;
     advanceSeconds(1);
-    assertTrue(b.ephemra.isParticipating());
-    assertNotEquals(bHolderNode, b.holderNodeId());
-    assertEquals("ACTIVE", store.status(b.holderNodeId()));
+    assertTrue(vb.isVotingNow());
+    assertNotEquals(bVoter, vb.currentNodeId());
+    assertEquals("ACTIVE", store.status(vb.currentNodeId()));
     assertTrue(anomalies.isEmpty(), anomalies.toString());
   }
 
   @Test
-  void minQuorumStopsALoneHolderFromExpiring() {
+  void minQuorumStopsALoneVoterFromExpiring() {
     EphemraConfig config = CONFIG.toBuilder().minQuorum(2).build();
-    TestHolder a = new TestHolder("A", Duration.ZERO, config);
-    TestHolder b = new TestHolder("B", Duration.ZERO, config);
+    SimProcess a = new SimProcess("A", Duration.ZERO, config);
+    SimProcess b = new SimProcess("B", Duration.ZERO, config);
+    NodeRuntime va = a.voter();
+    String bVoter = b.voter().currentNodeId();
 
     advanceSeconds(2);
     b.crash();
     advanceSeconds(20);
 
-    assertEquals(Set.of("A"), a.lastLiveHolders());
-    assertEquals("ACTIVE", store.status(b.holderNodeId()));
+    assertEquals(Set.of(va.currentNodeId()), va.lastLiveVoters());
+    assertEquals("ACTIVE", store.status(bVoter));
     assertEquals(1, store.marks().size());
   }
 
   @Test
-  void pausedOwnerLosesItsNodesAndRejoins() {
-    TestHolder a = holder("A");
-    TestHolder b = holder("B");
-    TestHolder c = holder("C");
-    String cNode = c.createNode();
-    String oldHolderNode = c.holderNodeId();
+  void pausedProcessLosesItsNodesAndStartsAnew() {
+    SimProcess a = new SimProcess("A");
+    SimProcess b = new SimProcess("B");
+    SimProcess c = new SimProcess("C");
+    NodeRuntime va = a.voter();
+    NodeRuntime vb = b.voter();
+    NodeRuntime vc = c.voter();
+    Recorder recorder = new Recorder();
+    NodeRuntime node = c.node(recorder);
+    String first = node.currentNodeId();
+    String oldVoter = vc.currentNodeId();
 
     advanceSeconds(2);
     c.scheduler.paused = true;
     advanceSeconds(13);
-    assertEquals("EXPIRED", store.status(cNode));
-    assertEquals("EXPIRED", store.status(oldHolderNode));
+    assertEquals("EXPIRED", store.status(first));
+    assertEquals("EXPIRED", store.status(oldVoter));
 
-    // Its overdue timers fire on resume: the deadline has passed, so it gives its nodes up
+    // Its overdue timers fire on resume: the deadline has passed, so it gives its nodes up and starts anew
     c.scheduler.paused = false;
     advanceSeconds(1);
-    assertEquals(List.of("C:" + cNode), sessionLosses);
-    assertTrue(c.ephemra.isParticipating());
-    assertNotEquals(oldHolderNode, c.holderNodeId());
+    String second = node.currentNodeId();
+    assertNotNull(second);
+    assertNotEquals(first, second);
+    assertEquals(
+        List.of("established " + first, "lost " + first + " DEADLINE", "established " + second),
+        recorder.events);
+    assertEquals("ACTIVE", store.status(second));
+    assertTrue(vc.isVotingNow());
+    assertNotEquals(oldVoter, vc.currentNodeId());
     assertTrue(anomalies(Anomaly.Type.EXPIRED_WHILE_HEALTHY).isEmpty());
 
     advanceSeconds(10);
-    assertEquals("ACTIVE", store.status(c.holderNodeId()));
-    assertEquals(Set.of("A", "B", "C"), a.lastLiveHolders());
-    assertEquals(Set.of("A", "B", "C"), b.lastLiveHolders());
+    assertEquals("ACTIVE", store.status(second));
+    assertEquals("ACTIVE", store.status(vc.currentNodeId()));
+    assertEquals(ids(va, vb, vc), va.lastLiveVoters());
+    assertEquals(ids(va, vb, vc), vb.lastLiveVoters());
   }
 
   @Test
-  void ownerUnableToHeartbeatGivesUpBeforeOthersExpire() {
-    holder("A");
-    TestHolder b = holder("B");
-    String bNode = b.createNode();
+  void nodeUnableToHeartbeatGivesUpBeforeVotersExpireItThenRetries() {
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = b.node(recorder);
+    String first = node.currentNodeId();
 
     advanceSeconds(2.2);
     b.connection.connected = false;
-    // B's last successful heartbeat was sent at 2s; it gives up at 2 + (N - safetyMargin) = 6s
+    // Its last successful heartbeat was sent at 2s; it gives up at 2 + (N - safetyMargin) = 6s
     advanceSeconds(3.7);
-    assertTrue(sessionLosses.isEmpty());
+    assertEquals(List.of("established " + first), recorder.events);
     advanceSeconds(0.2);
-    assertEquals(List.of("B:" + bNode), sessionLosses);
-    // ...while the others can't expire it before 2 + N = 7s
-    assertEquals("ACTIVE", store.status(bNode));
+    assertEquals(List.of("established " + first, "lost " + first + " DEADLINE"), recorder.events);
+    assertNull(node.currentNodeId());
+    assertFalse(node.established().isDone());
+    // ...while voters can't expire it before 2 + N = 7s
+    assertEquals("ACTIVE", store.status(first));
     advanceSeconds(2);
-    assertEquals("EXPIRED", store.status(bNode));
+    assertEquals("EXPIRED", store.status(first));
+
+    // Attempts to establish a new incarnation fail while the database is unreachable
+    assertFalse(recorder.failures.isEmpty());
+    b.connection.connected = true;
+    advanceSeconds(5);
+    assertEquals(2, recorder.established.size());
+    assertNotEquals(first, recorder.last());
+    assertEquals(recorder.last(), node.established().join());
+    assertEquals("ACTIVE", store.status(recorder.last()));
   }
 
   @Test
-  void hungHeartbeatDoesNotDelayTheLossDeadline() {
-    holder("A");
-    TestHolder b = holder("B");
-    String bNode = b.createNode();
+  void failedAttemptsAreRetriedWithBackoff() {
+    SimProcess a = new SimProcess("A");
+    a.connection.connected = false;
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+
+    // Attempts at 0, then after 1, 2, 4, 5, 5 seconds (H doubling up to N)
+    assertEquals(1, recorder.failures.size());
+    double[] attemptTimes = {1, 3, 7, 12, 17};
+    double now = 0;
+    for (int i = 0; i < attemptTimes.length; i++) {
+      advanceSeconds(attemptTimes[i] - now - 0.1);
+      assertEquals(i + 1, recorder.failures.size(), "before attempt at " + attemptTimes[i]);
+      advanceSeconds(0.2);
+      assertEquals(i + 2, recorder.failures.size(), "after attempt at " + attemptTimes[i]);
+      now = attemptTimes[i] + 0.1;
+    }
+    assertTrue(recorder.events.isEmpty(), "nothing was established, so nothing is lost");
+    assertFalse(node.established().isDone());
+
+    a.connection.connected = true;
+    advanceSeconds(5);
+    assertEquals(1, recorder.established.size());
+    assertEquals("ACTIVE", store.status(node.established().join()));
+  }
+
+  @Test
+  void hungQueriesDoNotDelayTheLossDeadline() {
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = b.node(recorder);
+    String first = node.currentNodeId();
 
     advanceSeconds(2.2);
     // B's queries now never complete
     b.connection.hang = true;
     advanceSeconds(3.7);
-    assertTrue(sessionLosses.isEmpty());
+    assertEquals(1, recorder.events.size());
     advanceSeconds(0.2);
-    assertEquals(List.of("B:" + bNode), sessionLosses);
-    assertFalse(b.ephemra.ownNodeIds().contains(bNode));
+    assertEquals(List.of("established " + first, "lost " + first + " DEADLINE"), recorder.events);
+
+    // A hung insert times out after N - safetyMargin and counts as a failed attempt
+    advanceSeconds(4.2);
+    assertEquals(1, recorder.failures.size());
+    b.connection.hang = false;
+    advanceSeconds(6);
+    assertEquals(2, recorder.established.size());
   }
 
   @Test
-  void nodeExpiredWhileHealthyIsReportedAndLost() {
-    TestHolder a = holder("A");
-    holder("B");
-    String aNode = a.createNode();
+  void nodeExpiredWhileHealthyIsReportedLostAndReplaced() {
+    SimProcess a = new SimProcess("A");
+    new SimProcess("B").voter();
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(aNode, sim.realNow());
+    store.forceExpire(first, sim.realNow());
     advanceSeconds(1);
 
-    assertEquals(List.of("A:" + aNode), sessionLosses);
-    assertFalse(a.ephemra.ownNodeIds().contains(aNode));
     List<Anomaly> reported = anomalies(Anomaly.Type.EXPIRED_WHILE_HEALTHY);
     assertEquals(1, reported.size());
-    assertEquals(aNode, reported.get(0).nodeId());
+    assertEquals(first, reported.get(0).nodeId());
+    String second = recorder.last();
+    assertNotEquals(first, second);
+    assertEquals(
+        List.of("established " + first, "lost " + first + " EXPIRED", "established " + second),
+        recorder.events);
+    assertEquals("ACTIVE", store.status(second));
   }
 
   @Test
-  void holderWhoseHolderNodeIsExpiredStopsVotingAndReRegisters() {
-    TestHolder a = holder("A");
-    holder("B");
-    String oldHolderNode = a.holderNodeId();
+  void voterWhoseIncarnationIsExpiredStopsVotingAndVotesAsANewOne() {
+    SimProcess a = new SimProcess("A");
+    new SimProcess("B").voter();
+    NodeRuntime va = a.voter();
+    String first = va.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(oldHolderNode, sim.realNow());
+    store.forceExpire(first, sim.realNow());
     advanceSeconds(1);
 
-    assertTrue(a.ephemra.isParticipating());
-    assertNotEquals(oldHolderNode, a.holderNodeId());
-    assertEquals("ACTIVE", store.status(a.holderNodeId()));
+    assertTrue(va.isVotingNow());
+    assertNotEquals(first, va.currentNodeId());
+    assertEquals("ACTIVE", store.status(va.currentNodeId()));
     assertEquals(1, anomalies(Anomaly.Type.EXPIRED_WHILE_HEALTHY).size());
-    assertTrue(sessionLosses.isEmpty(), "holder nodes are handled internally");
+    advanceSeconds(1);
+    assertTrue(va.lastLiveVoters().contains(va.currentNodeId()));
+    assertFalse(va.lastLiveVoters().contains(first));
   }
 
   @Test
-  void markOnHealthyNodeIsReportedAndLaterCollected() {
-    TestHolder a = holder("A");
-    holder("B");
-    String aNode = a.createNode();
+  void newIncarnationWaitsForTheListenersWrapUp() {
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    CompletableFuture<Void> wrapUp = new CompletableFuture<>();
+    recorder.wrapUp = id -> wrapUp;
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    long version = store.row(aNode).version;
-    store.upsertMarks(List.of(new NodeMark(aNode, "B", version, 5000, sim.realNow()))).join();
+    store.forceExpire(first, sim.realNow());
+    advanceSeconds(2);
+    assertEquals(List.of("established " + first, "lost " + first + " EXPIRED"), recorder.events);
+    assertNull(node.currentNodeId());
+
+    wrapUp.complete(null);
+    sim.runReady();
+    assertEquals(2, recorder.established.size());
+    assertNotEquals(first, recorder.last());
+  }
+
+  @Test
+  void wrapUpIsBoundedByWrapUpTimeout() {
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    recorder.wrapUp = id -> new CompletableFuture<>();
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    store.forceExpire(first, sim.realNow());
+    // The heartbeat at 3s finds it expired; wrapUpTimeout is 3s
+    advanceSeconds(3.6);
+    assertEquals(1, recorder.established.size());
+    advanceSeconds(0.4);
+    assertEquals(2, recorder.established.size());
+  }
+
+  @Test
+  void markOnAHealthyVoterIsReportedAndLaterCollected() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime va = a.voter();
+    String aVoter = va.currentNodeId();
+
+    advanceSeconds(2.2);
+    long version = store.row(aVoter).version;
+    store.upsertMarks(List.of(new NodeMark(aVoter, "someone", version, 5000, sim.realNow()))).join();
     advanceSeconds(0.5);
 
     List<Anomaly> reported = anomalies(Anomaly.Type.MARKED_WHILE_HEALTHY);
     assertEquals(1, reported.size());
-    assertEquals(aNode, reported.get(0).nodeId());
-    assertEquals("B", reported.get(0).entityId());
+    assertEquals(aVoter, reported.get(0).nodeId());
+    assertEquals("someone", reported.get(0).suspectNodeId());
 
     // The next heartbeat makes the mark stale; a tick deletes it
     advanceSeconds(1.5);
     assertTrue(store.marks().isEmpty());
-    assertEquals("ACTIVE", store.status(aNode));
+    assertEquals("ACTIVE", store.status(aVoter));
   }
 
   @Test
   void futureHeartbeatTimestampIsReportedOnceAndBlocksExpiry() {
-    holder("A");
-    holder("B");
-    TestHolder d = new TestHolder("D", Duration.ofMinutes(1), CONFIG);
-    String dHolderNode = d.holderNodeId();
+    new SimProcess("A").voter();
+    new SimProcess("B").voter();
+    SimProcess d = new SimProcess("D", Duration.ofMinutes(1), CONFIG);
+    String dVoter = d.voter().currentNodeId();
 
     advanceSeconds(2);
     d.crash();
     advanceSeconds(20);
 
-    assertEquals("ACTIVE", store.status(dHolderNode));
+    assertEquals("ACTIVE", store.status(dVoter));
     List<Anomaly> reported = anomalies(Anomaly.Type.FUTURE_TIMESTAMP);
-    assertEquals(2, reported.size(), "once by A and once by B: " + reported);
+    assertEquals(2, reported.size(), "once by A's voter and once by B's: " + reported);
     for (Anomaly anomaly : reported) {
-      assertEquals(dHolderNode, anomaly.nodeId());
-      assertEquals("D", anomaly.entityId());
+      assertEquals(dVoter, anomaly.nodeId());
+      assertEquals(dVoter, anomaly.suspectNodeId());
     }
   }
 
   @Test
   void markInconsistentWithHeartbeatTimeIsReportedAndBlocksExpiry() {
-    // A's clock is a minute behind, so its marks claim a stall that ended before the heartbeat
-    new TestHolder("A", Duration.ofMinutes(-1), CONFIG);
-    holder("B");
-    TestHolder c = holder("C");
-    String cHolderNode = c.holderNodeId();
+    // A's clock is a minute behind, so its voter's marks claim a stall that ended before the heartbeat
+    String aVoter = new SimProcess("A", Duration.ofMinutes(-1), CONFIG).voter().currentNodeId();
+    new SimProcess("B").voter();
+    SimProcess c = new SimProcess("C");
+    String cVoter = c.voter().currentNodeId();
 
     advanceSeconds(2);
     c.crash();
     advanceSeconds(20);
 
-    assertEquals("ACTIVE", store.status(cHolderNode));
+    assertEquals("ACTIVE", store.status(cVoter));
     List<Anomaly> reported = anomalies(Anomaly.Type.MARK_TIME_MISMATCH);
     assertFalse(reported.isEmpty());
     for (Anomaly anomaly : reported) {
-      assertEquals("A", anomaly.entityId());
-      assertEquals(cHolderNode, anomaly.nodeId());
+      assertEquals(aVoter, anomaly.suspectNodeId());
+      assertEquals(cVoter, anomaly.nodeId());
     }
   }
 
@@ -392,46 +622,86 @@ public class EphemraSimulationTest {
           expired.add(node);
           return CompletableFuture.completedFuture(null);
         };
-    TestHolder a = holder("A");
-    TestHolder b = holder("B");
-    String bHolderNode = b.holderNodeId();
+    NodeRuntime va = new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    String bVoter = b.voter().currentNodeId();
 
     advanceSeconds(2);
     b.crash();
-    // First attempt as soon as B has been stalled for N
+    // First attempt as soon as B's voter has been stalled for N
     while (calls.get() == 0) {
       advanceSeconds(0.1);
     }
-    assertEquals("ACTIVE", store.status(bHolderNode));
+    assertEquals("ACTIVE", store.status(bVoter));
     assertNull(store.entityStatus("B"));
 
     advanceSeconds(1);
     assertEquals(2, calls.get());
-    assertEquals("EXPIRED", store.status(bHolderNode));
+    assertEquals("EXPIRED", store.status(bVoter));
     assertEquals("OFFLINE", store.entityStatus("B"));
     assertEquals(1, expired.size());
-    assertEquals(Set.of("A"), a.lastLiveHolders());
+    assertEquals(ids(va), va.lastLiveVoters());
   }
 
   @Test
-  void closeEndsAllFlowsAndLeavesNodesForOthersToExpire() {
-    TestHolder a = holder("A");
-    TestHolder b = holder("B");
-    String bNode = b.createNode();
-    String bHolderNode = b.holderNodeId();
+  void closingANodeStopsOnlyThatNode() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime va = a.voter();
+    new SimProcess("B").voter();
+    Recorder closedRecorder = new Recorder();
+    NodeRuntime closed = a.node(closedRecorder);
+    String closedId = closed.currentNodeId();
+    String kept = a.node();
 
     advanceSeconds(2);
-    CompletableFuture<Void> closed = b.ephemra.close();
+    CompletableFuture<Void> done = closed.close();
+    sim.runReady();
+    assertTrue(done.isDone());
+    assertEquals(List.of("established " + closedId, "lost " + closedId + " CLOSED"), closedRecorder.events);
+    assertNull(closed.currentNodeId());
+    assertTrue(closed.established().isCompletedExceptionally());
+
+    advanceSeconds(10);
+    assertEquals("EXPIRED", store.status(closedId));
+    assertEquals("ACTIVE", store.status(kept));
+    assertTrue(va.isVotingNow());
+    assertEquals(1, closedRecorder.established.size(), "a closed node isn't re-established");
+  }
+
+  @Test
+  void closingAVoterEndsItsSweepAndOthersExpireIt() {
+    NodeRuntime va = new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    Recorder recorder = new Recorder();
+    NodeRuntime vb = b.voter(recorder);
+    String bVoter = vb.currentNodeId();
+
+    advanceSeconds(2);
+    CompletableFuture<Void> closed = vb.close();
     sim.runReady();
     assertTrue(closed.isDone() && !closed.isCompletedExceptionally());
     assertEquals(0, b.scheduler.pendingTasks(), "no timers left behind");
-    assertTrue(b.ephemra.createNode().isCompletedExceptionally());
-    assertFalse(b.ephemra.isParticipating());
+    assertEquals(List.of("established " + bVoter, "lost " + bVoter + " CLOSED"), recorder.events);
+    assertFalse(vb.isVotingNow());
 
     advanceSeconds(10);
-    assertEquals("EXPIRED", store.status(bNode));
-    assertEquals("EXPIRED", store.status(bHolderNode));
-    assertTrue(sessionLosses.isEmpty());
-    assertEquals(Set.of("A"), a.lastLiveHolders());
+    assertEquals("EXPIRED", store.status(bVoter));
+    assertEquals(ids(va), va.lastLiveVoters());
+  }
+
+  @Test
+  void closeWhileRetryingEndsWithoutLoss() {
+    SimProcess a = new SimProcess("A");
+    a.connection.connected = false;
+    Recorder recorder = new Recorder();
+    NodeRuntime voter = a.start(true, recorder);
+    advanceSeconds(2);
+
+    CompletableFuture<Void> closed = voter.close();
+    sim.runReady();
+    assertTrue(closed.isDone());
+    assertTrue(recorder.events.isEmpty());
+    assertTrue(voter.established().isCompletedExceptionally());
+    assertEquals(0, a.scheduler.pendingTasks());
   }
 }

@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS ephemeral_entity (
 CREATE TABLE IF NOT EXISTS ephemeral_node (
   ephemeral_node_id  VARCHAR(64) NOT NULL PRIMARY KEY,
   owner_entity_id    VARCHAR(64) NOT NULL,
-  kind               ENUM('NODE', 'HOLDER') NOT NULL,
+  voting             BOOLEAN     NOT NULL,
   heartbeat_version  BIGINT      NOT NULL,
   last_heartbeat_at  DATETIME(3) NOT NULL,
   status             ENUM('ACTIVE', 'EXPIRED') NOT NULL,
@@ -22,9 +22,9 @@ CREATE TABLE IF NOT EXISTS ephemeral_node (
 
 CREATE TABLE IF NOT EXISTS ephemeral_node_mark (
   marked_node_id    VARCHAR(64) NOT NULL,
-  marker_entity_id  VARCHAR(64) NOT NULL,
+  marker_node_id    VARCHAR(64) NOT NULL,
   observed_version  BIGINT      NOT NULL,
   elapsed_ms        BIGINT      NOT NULL,
   marked_at         DATETIME(3) NOT NULL,
-  PRIMARY KEY (marked_node_id, marker_entity_id)
+  PRIMARY KEY (marked_node_id, marker_node_id)
 ) ENGINE = InnoDB;

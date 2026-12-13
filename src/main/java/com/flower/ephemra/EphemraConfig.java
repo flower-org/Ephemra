@@ -7,15 +7,19 @@ import java.time.Duration;
  *
  * <ul>
  *   <li>{@code heartbeatInterval}: {@code H}: how often owners heartbeat each node
- *   <li>{@code expiryThreshold}: {@code N}: stall time before a holder marks a node, and after which a holder stops
- *     counting another holder as live
- *   <li>{@code tickInterval}: {@code T}: pause between the end of one holder tick and the start of the next
+ *   <li>{@code expiryThreshold}: {@code N}: stall time before a voting node marks a node, and after which it stops
+ *     counting another voting node as live
+ *   <li>{@code tickInterval}: {@code T}: pause between the end of one expiry sweep tick and the start of the next
  *   <li>{@code safetyMargin}: an owner gives up a node after {@code N - safetyMargin} without a successful heartbeat
- *   <li>{@code minQuorum}: lower bound on the quorum, however few holders are live
+ *   <li>{@code minQuorum}: lower bound on the quorum, however few voting nodes are live
  *   <li>{@code timestampTolerance}: how far timestamps may disagree with the reference time before it's an anomaly
  *   <li>{@code tombstoneGrace}: how long {@code EXPIRED} rows are kept before they're deleted
  *   <li>{@code deleteBatchSize}: maximum number of expired nodes deleted per transaction
+ *   <li>{@code wrapUpTimeout}: how long a lost node's {@link EphemeralNodeListener#onLost} wrap-up may take before
+ *     a new node is established anyway
  * </ul>
+ *
+ * <p>Failed attempts to establish a node are retried after {@code H}, doubling up to {@code N}.
  */
 public record EphemraConfig(
     Duration heartbeatInterval,
@@ -25,7 +29,8 @@ public record EphemraConfig(
     int minQuorum,
     Duration timestampTolerance,
     Duration tombstoneGrace,
-    int deleteBatchSize) {
+    int deleteBatchSize,
+    Duration wrapUpTimeout) {
 
   public static final EphemraConfig DEFAULTS = builder().build();
 
@@ -36,6 +41,7 @@ public record EphemraConfig(
     requirePositive(safetyMargin, "safetyMargin");
     requirePositive(timestampTolerance, "timestampTolerance");
     requirePositive(tombstoneGrace, "tombstoneGrace");
+    requirePositive(wrapUpTimeout, "wrapUpTimeout");
     if (safetyMargin.compareTo(expiryThreshold) >= 0) {
       throw new IllegalArgumentException("safetyMargin must be less than expiryThreshold");
     }
@@ -57,6 +63,15 @@ public record EphemraConfig(
     return expiryThreshold.minus(safetyMargin);
   }
 
+  /** Delay before retry number {@code failures} of establishing a node: {@code H}, doubling up to {@code N}. */
+  public Duration retryDelay(int failures) {
+    Duration delay = heartbeatInterval;
+    for (int i = 1; i < failures && delay.compareTo(expiryThreshold) < 0; i++) {
+      delay = delay.multipliedBy(2);
+    }
+    return delay.compareTo(expiryThreshold) < 0 ? delay : expiryThreshold;
+  }
+
   public static Builder builder() {
     return new Builder();
   }
@@ -70,7 +85,8 @@ public record EphemraConfig(
         .minQuorum(minQuorum)
         .timestampTolerance(timestampTolerance)
         .tombstoneGrace(tombstoneGrace)
-        .deleteBatchSize(deleteBatchSize);
+        .deleteBatchSize(deleteBatchSize)
+        .wrapUpTimeout(wrapUpTimeout);
   }
 
   private static void requirePositive(Duration value, String name) {
@@ -88,6 +104,7 @@ public record EphemraConfig(
     private Duration timestampTolerance = Duration.ofSeconds(30);
     private Duration tombstoneGrace = Duration.ofSeconds(60);
     private int deleteBatchSize = 100;
+    private Duration wrapUpTimeout = Duration.ofSeconds(10);
 
     private Builder() {}
 
@@ -131,6 +148,11 @@ public record EphemraConfig(
       return this;
     }
 
+    public Builder wrapUpTimeout(Duration value) {
+      wrapUpTimeout = value;
+      return this;
+    }
+
     public EphemraConfig build() {
       return new EphemraConfig(
           heartbeatInterval,
@@ -140,7 +162,8 @@ public record EphemraConfig(
           minQuorum,
           timestampTolerance,
           tombstoneGrace,
-          deleteBatchSize);
+          deleteBatchSize,
+          wrapUpTimeout);
     }
   }
 }

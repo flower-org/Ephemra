@@ -9,20 +9,20 @@ import java.util.List;
  *
  * <ul>
  *   <li>{@code node}: the node as last read, including the version the marks must match
- *   <li>{@code liveHolders}: the checking holder's view of live holder entities, excluding the owner
- *   <li>{@code quorum}: how many marks from {@code liveHolders} at the node's version are required
- *   <li>{@code expiredBy}: the checking holder's entity id
- *   <li>{@code now}: the checking holder's reference time
+ *   <li>{@code liveVoters}: the ids of the voting nodes the checking voter sees as live, excluding {@code node}
+ *   <li>{@code quorum}: how many marks from {@code liveVoters} at the node's version are required
+ *   <li>{@code expiredBy}: the checking voting node's id
+ *   <li>{@code now}: the checking voter's reference time
  * </ul>
  */
 public record ExpireRequest(
-    ActiveNode node, List<String> liveHolders, int quorum, String expiredBy, Instant now) {
+    ActiveNode node, List<String> liveVoters, int quorum, String expiredBy, Instant now) {
   public ExpireRequest {
-    liveHolders = List.copyOf(liveHolders);
+    liveVoters = List.copyOf(liveVoters);
   }
 
   public ExpiredNode expiredNode() {
     return new ExpiredNode(
-        node.nodeId(), node.ownerEntityId(), node.kind(), node.heartbeatVersion(), now, expiredBy);
+        node.nodeId(), node.ownerEntityId(), node.voting(), node.heartbeatVersion(), now, expiredBy);
   }
 }

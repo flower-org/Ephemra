@@ -13,8 +13,8 @@ import java.util.regex.Pattern;
 
 /**
  * Names of the three tables {@link MySqlEphemraStore} uses. Independent groups of ephemeral nodes can share a
- * database by giving each group its own tables, e.g. {@code MySqlTables.withPrefix("workers_")}. Holders only see
- * each other, vote, and expire nodes within the same tables.
+ * database by giving each group its own tables, e.g. {@code MySqlTables.withPrefix("workers_")}. Voting nodes only
+ * see, vote on and expire nodes within the same tables.
  *
  * <p>Names are validated, since they are put into SQL: each is a table name, optionally qualified with a database
  * ({@code db.table}), with every part made of letters, digits, {@code _} and {@code $}, at most 64 characters.

@@ -18,6 +18,17 @@ public class EphemraConfigTest {
     assertEquals(Duration.ofSeconds(30), config.timestampTolerance());
     assertEquals(Duration.ofSeconds(60), config.tombstoneGrace());
     assertEquals(Duration.ofSeconds(8), config.localLossTimeout());
+    assertEquals(Duration.ofSeconds(10), config.wrapUpTimeout());
+  }
+
+  @Test
+  void retryDelayDoublesFromHeartbeatIntervalUpToExpiryThreshold() {
+    EphemraConfig config = EphemraConfig.DEFAULTS;
+    assertEquals(Duration.ofSeconds(2), config.retryDelay(1));
+    assertEquals(Duration.ofSeconds(4), config.retryDelay(2));
+    assertEquals(Duration.ofSeconds(8), config.retryDelay(3));
+    assertEquals(Duration.ofSeconds(10), config.retryDelay(4));
+    assertEquals(Duration.ofSeconds(10), config.retryDelay(1000));
   }
 
   @Test
@@ -35,5 +46,8 @@ public class EphemraConfigTest {
         () -> EphemraConfig.builder().tickInterval(Duration.ZERO).build());
     assertThrows(
         IllegalArgumentException.class, () -> EphemraConfig.builder().deleteBatchSize(0).build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> EphemraConfig.builder().wrapUpTimeout(Duration.ZERO).build());
   }
 }

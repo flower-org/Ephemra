@@ -1,7 +1,6 @@
 package com.flower.ephemra.store;
 
 import com.flower.ephemra.ExpiryHook;
-import com.flower.ephemra.NodeKind;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -18,7 +17,7 @@ public interface EphemraStore<TX> {
   CompletableFuture<Void> ensureEntity(String entityId);
 
   /** Inserts a new {@code ACTIVE} node at {@code heartbeat_version = 0}. */
-  CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, NodeKind kind, Instant now);
+  CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now);
 
   /**
    * Bumps {@code heartbeat_version} of an {@code ACTIVE} node.
@@ -36,10 +35,10 @@ public interface EphemraStore<TX> {
 
   /**
    * Atomically transitions the node to {@code EXPIRED} if it is still {@code ACTIVE} at the requested
-   * version and has at least {@code quorum} marks at that version from {@code liveHolders}, then runs
+   * version and has at least {@code quorum} marks at that version from {@code liveVoters}, then runs
    * {@code hook} in the same transaction.
    *
-   * @return true if this call performed the transition; false if another holder did, the node heartbeated,
+   * @return true if this call performed the transition; false if another voter did, the node heartbeated,
    *     or the quorum isn't met
    */
   CompletableFuture<Boolean> expire(ExpireRequest request, ExpiryHook<TX> hook);

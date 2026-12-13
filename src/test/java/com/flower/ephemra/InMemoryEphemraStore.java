@@ -15,28 +15,28 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * In-memory {@link EphemraStore} with the same conditional and transactional semantics as
- * {@link com.flower.ephemra.mysql.MySqlEphemraStore}. Thread-safe so several holders on different contexts can share it.
+ * {@link com.flower.ephemra.mysql.MySqlEphemraStore}. Thread-safe so nodes on different Flower engines can share it.
  */
 final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx> {
   static final class NodeRow {
     final String nodeId;
     final String ownerEntityId;
-    final NodeKind kind;
+    final boolean voting;
     long version;
     Instant lastHeartbeatAt;
     String status = "ACTIVE";
     Instant expiredAt;
     String expiredBy;
 
-    NodeRow(String nodeId, String ownerEntityId, NodeKind kind, Instant lastHeartbeatAt) {
+    NodeRow(String nodeId, String ownerEntityId, boolean voting, Instant lastHeartbeatAt) {
       this.nodeId = nodeId;
       this.ownerEntityId = ownerEntityId;
-      this.kind = kind;
+      this.voting = voting;
       this.lastHeartbeatAt = lastHeartbeatAt;
     }
 
     NodeRow copy() {
-      NodeRow copy = new NodeRow(nodeId, ownerEntityId, kind, lastHeartbeatAt);
+      NodeRow copy = new NodeRow(nodeId, ownerEntityId, voting, lastHeartbeatAt);
       copy.version = version;
       copy.status = status;
       copy.expiredAt = expiredAt;
@@ -68,11 +68,11 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
 
   @Override
   public synchronized CompletableFuture<Void> insertNode(
-      String nodeId, String ownerEntityId, NodeKind kind, Instant now) {
+      String nodeId, String ownerEntityId, boolean voting, Instant now) {
     if (nodes.containsKey(nodeId)) {
       return CompletableFuture.failedFuture(new IllegalStateException("duplicate node " + nodeId));
     }
-    nodes.put(nodeId, new NodeRow(nodeId, ownerEntityId, kind, now));
+    nodes.put(nodeId, new NodeRow(nodeId, ownerEntityId, voting, now));
     return CompletableFuture.completedFuture(null);
   }
 
@@ -93,7 +93,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     for (NodeRow row : nodes.values()) {
       if (row.status.equals("ACTIVE")) {
         result.add(
-            new ActiveNode(row.nodeId, row.ownerEntityId, row.kind, row.version, row.lastHeartbeatAt));
+            new ActiveNode(row.nodeId, row.ownerEntityId, row.voting, row.version, row.lastHeartbeatAt));
       }
     }
     return CompletableFuture.completedFuture(result);
@@ -107,7 +107,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   @Override
   public synchronized CompletableFuture<Void> upsertMarks(List<NodeMark> newMarks) {
     for (NodeMark mark : newMarks) {
-      marks.put(markKey(mark.markedNodeId(), mark.markerEntityId()), mark);
+      marks.put(markKey(mark.markedNodeId(), mark.markerNodeId()), mark);
     }
     return CompletableFuture.completedFuture(null);
   }
@@ -128,7 +128,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
                   m ->
                       m.markedNodeId().equals(node.nodeId())
                           && m.observedVersion() == node.heartbeatVersion()
-                          && request.liveHolders().contains(m.markerEntityId()))
+                          && request.liveVoters().contains(m.markerNodeId()))
               .count();
       if (count < request.quorum()) {
         return CompletableFuture.completedFuture(false);
@@ -212,7 +212,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     return new ArrayList<>(marks.values());
   }
 
-  /** What a faulty or rogue holder might do: expire a node without a quorum. */
+  /** What a faulty or rogue voter might do: expire a node without a quorum. */
   synchronized void forceExpire(String nodeId, Instant now) {
     NodeRow row = nodes.get(nodeId);
     row.status = "EXPIRED";
@@ -226,7 +226,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     entityStatus.putAll(entitiesBefore);
   }
 
-  private static String markKey(String nodeId, String markerEntityId) {
-    return nodeId + "\u0000" + markerEntityId;
+  private static String markKey(String nodeId, String markerNodeId) {
+    return nodeId + "\u0000" + markerNodeId;
   }
 }

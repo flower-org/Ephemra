@@ -1,17 +1,18 @@
 # Ephemra
 
-ZooKeeper-style ephemeral nodes on MySQL, MariaDB or Galera. A node lives while its owner heartbeats it; when
-the heartbeats stop, a quorum of the other holders expires it, runs your expiry hook once, and deletes it.
-Fully non-blocking: each holder runs as Flows on a [Flower](https://github.com/flower-org/flower) engine,
-and uses the Vert.x reactive MySQL client for the database.
+ZooKeeper-style ephemeral nodes on MySQL, MariaDB or Galera. A node lives while it heartbeats; when the
+heartbeats stop, a quorum of **voting nodes** expires it, runs your expiry hook once, and deletes it. Fully
+non-blocking: each node runs as Flows on a [Flower](https://github.com/flower-org/flower) engine, and uses the
+Vert.x reactive MySQL client for the database.
 
 See [docs/design.md](docs/design.md) for the protocol, and [docs/flows](docs/flows) for diagrams of its Flows.
 
 ## Usage
 
 Create the tables from
-[`src/main/resources/com/flower/ephemra/mysql/ephemra-schema.sql`](src/main/resources/com/flower/ephemra/mysql/ephemra-schema.sql).
-Register Ephemra's Flows on your Flower engine before initializing it, then start one `Ephemra` per process:
+[`src/main/resources/com/flower/ephemra/mysql/ephemra-schema.sql`](src/main/resources/com/flower/ephemra/mysql/ephemra-schema.sql),
+and register Ephemra's Flows on your Flower engine before initializing it. Every node is then created the same
+way, as many times as you need:
 
 ```java
 Flower flower = new Flower(2);
@@ -28,32 +29,46 @@ Pool pool = MySQLBuilder.pool()
     .using(vertx)
     .build();
 
-Ephemra ephemra = Ephemra.withStore(flower, new MySqlEphemraStore(pool), "worker-1")
-    .expiryHook((tx, node) -> tx
-        .preparedQuery("UPDATE ephemeral_entity SET status = 'OFFLINE' WHERE ephemeral_entity_id = ?")
-        .execute(Tuple.of(node.ownerEntityId()))
+Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemraStore(pool), "worker-1")
+    .voting(true)
+    // The entity may already have another ACTIVE node, e.g. a new incarnation of the expired one
+    .expiryHook((tx, expired) -> tx
+        .preparedQuery("UPDATE ephemeral_entity SET status = 'OFFLINE' WHERE ephemeral_entity_id = ? "
+            + "AND NOT EXISTS (SELECT 1 FROM ephemeral_node WHERE owner_entity_id = ? AND status = 'ACTIVE')")
+        .execute(Tuple.of(expired.ownerEntityId(), expired.ownerEntityId()))
         .<Void>mapEmpty()
         .toCompletionStage().toCompletableFuture())
-    .onSessionLoss(nodeId -> stopActingOn(nodeId))
-    .onAnomaly(anomaly -> alert(anomaly))
-    .start()
-    .join();
+    .onAnomaly(anomaly -> alert(anomaly));
 
-String nodeId = ephemra.createNode().join();
+EphemeralNode leadership = nodes.listener(new EphemeralNodeListener() {
+  @Override public void onEstablished(String nodeId) { campaign(nodeId); }
+  @Override public CompletableFuture<Void> onLost(String nodeId, LossReason reason) { return stepDown(); }
+  @Override public void onAttemptFailed(Throwable error) { log.warn("not established yet", error); }
+}).start();                       // returns right away; leadership.established() completes once it is
+// ...
+leadership.close();
 ```
 
-- The entity id identifies the process and can stay the same across restarts.
+- A node is **voting** or not. A voting node also runs an expiry sweep: it marks nodes that stopped
+  heartbeating, and expires them once a majority of the live voting nodes agrees. Each voting node has one
+  vote, and an entity can run any number of them. Without any voting node, nothing gets expired.
+- `start()` can be called again on the same builder; each call starts a new, independent node.
+- The owner entity id names who owns the node, e.g. the process; it can stay the same across restarts.
+- A node lives until it's closed. Whenever its current incarnation is lost (it couldn't heartbeat in time, or
+  it was expired), the listener's `onLost` runs, Ephemra waits for its wrap-up (at most `wrapUpTimeout`), and
+  then establishes a new incarnation with a new id. A lost incarnation is never revived. `onEstablished` and
+  `onLost` alternate, one pair per incarnation.
+- `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then expire its row. It
+  doesn't shut down the engine or close the pool.
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT
   EXISTS` statements, if you'd rather run them from code than from the SQL file.
 - Expiry hooks run inside the expire transaction, on its Vert.x context, and must write through the `tx`
   connection they're given. Listeners run on Flower threads. None of them may block.
-- `close()` stops this holder's Flows; the other holders then expire its nodes. It doesn't shut down the
-  engine or close the pool.
 
 ## Several groups in one database
 
-Holders only see, vote on and expire nodes in their own tables. To run independent groups of ephemeral nodes
-in one database, give each group its own tables:
+Voting nodes only see, vote on and expire nodes in their own tables. To run independent groups of ephemeral
+nodes in one database, give each group its own tables:
 
 ```java
 MySqlTables workers = MySqlTables.withPrefix("workers_");   // workers_ephemeral_entity, ...
@@ -61,9 +76,7 @@ MySqlTables workers = MySqlTables.withPrefix("workers_");   // workers_ephemeral
 for (String statement : workers.createStatements()) {
   pool.query(statement).execute().toCompletionStage().toCompletableFuture().join();
 }
-Ephemra ephemra = Ephemra.withStore(flower, new MySqlEphemraStore(pool, workers), "worker-1")
-    .start()
-    .join();
+EphemeralNode node = Ephemra.node(flower, new MySqlEphemraStore(pool, workers), "worker-1").voting(true).start();
 ```
 
 Table names are validated before they're put into SQL. Expiry hooks that update the entity table must use the

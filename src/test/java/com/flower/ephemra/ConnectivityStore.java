@@ -8,7 +8,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
-/** Wraps a store so one holder's database connection can be cut, made to hang, and restored. */
+/** Wraps a store so one process's database connection can be cut, made to hang, and restored. */
 final class ConnectivityStore<TX> implements EphemraStore<TX> {
   private final EphemraStore<TX> delegate;
   volatile boolean connected = true;
@@ -32,8 +32,8 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, NodeKind kind, Instant now) {
-    return connected && !hang ? delegate.insertNode(nodeId, ownerEntityId, kind, now) : unavailable();
+  public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
+    return connected && !hang ? delegate.insertNode(nodeId, ownerEntityId, voting, now) : unavailable();
   }
 
   @Override

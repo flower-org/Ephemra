@@ -1,7 +1,6 @@
 package com.flower.ephemra.flow;
 
 import com.flower.ephemra.Anomaly;
-import com.flower.ephemra.NodeKind;
 import com.flower.ephemra.store.ActiveNode;
 import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
@@ -19,7 +18,7 @@ import java.util.TreeSet;
 import javax.annotation.Nullable;
 
 /**
- * One holder's view of other entities' nodes: the stall map of docs/design.md#1-mark, and the anomalies already
+ * One voting node's view of the other nodes: the stall map of docs/design.md#1-mark, and the anomalies already
  * reported. Owned by {@link ExpirySweepFlow}, whose Steps run one at a time, so it needs no locking.
  */
 final class Observations {
@@ -30,7 +29,7 @@ final class Observations {
     }
 
     final List<NodeMark> newMarks;
-    /** Nodes that pass the quorum and timestamp checks in this holder's view; consumed by EXPIRE. */
+    /** Nodes that pass the quorum and timestamp checks in this voter's view; consumed by EXPIRE. */
     final Deque<ExpireRequest> toExpire;
     final boolean hasStaleMarks;
     final Instant wallNow;
@@ -43,7 +42,7 @@ final class Observations {
     }
   }
 
-  /** A node's version, and when this holder first saw it. */
+  /** A node's version, and when this voter first saw it. */
   private static final class Observed {
     final long version;
     final long sinceNanos;
@@ -68,10 +67,10 @@ final class Observations {
   }
 
   /** Mark and Check: updates the stall map, reports anomalies, and plans the tick's writes. */
-  TickPlan process(Environment env, List<ActiveNode> nodes, List<NodeMark> marks) {
+  TickPlan process(NodeRuntime env, Incarnation voter, List<ActiveNode> nodes, List<NodeMark> marks) {
     long now = env.nanoTime();
     Instant wallNow = env.clock.instant();
-    String self = env.entityId;
+    String self = voter.nodeId;
 
     Map<String, ActiveNode> active = new LinkedHashMap<>();
     for (ActiveNode node : nodes) {
@@ -95,7 +94,7 @@ final class Observations {
     }
 
     for (ActiveNode node : nodes) {
-      if (node.ownerEntityId().equals(self)) {
+      if (node.nodeId().equals(self)) {
         continue;
       }
       Observed seen = observed.get(node.nodeId());
@@ -108,9 +107,9 @@ final class Observations {
             new Anomaly(
                 Anomaly.Type.FUTURE_TIMESTAMP,
                 node.nodeId(),
-                node.ownerEntityId(),
+                node.nodeId(),
                 "last_heartbeat_at " + node.lastHeartbeatAt() + " is ahead of " + wallNow),
-            node.ownerEntityId());
+            node.nodeId());
       }
     }
     for (NodeMark mark : marks) {
@@ -120,15 +119,15 @@ final class Observations {
             new Anomaly(
                 Anomaly.Type.FUTURE_TIMESTAMP,
                 mark.markedNodeId(),
-                mark.markerEntityId(),
+                mark.markerNodeId(),
                 "marked_at " + mark.markedAt() + " is ahead of " + wallNow),
-            mark.markerEntityId());
+            mark.markerNodeId());
       }
     }
-    checkOwnNodes(env, active, marksByNode);
+    checkSelf(env, voter, active, marksByNode);
 
-    Set<String> liveHolders = liveHolders(env, nodes, now);
-    env.status.liveHolders(liveHolders);
+    Set<String> liveVoters = liveVoters(self, nodes, now, env.expiryNanos());
+    env.liveVoters(liveVoters);
 
     // 1. Mark
     List<NodeMark> newMarks = new ArrayList<>();
@@ -147,11 +146,11 @@ final class Observations {
       boolean alreadyMarked =
           nodeMarks.stream()
               .anyMatch(
-                  m -> m.markerEntityId().equals(self) && m.observedVersion() == node.heartbeatVersion());
+                  m -> m.markerNodeId().equals(self) && m.observedVersion() == node.heartbeatVersion());
       if (!alreadyMarked) {
         NodeMark mark =
             new NodeMark(node.nodeId(), self, node.heartbeatVersion(), stallNanos / 1_000_000, wallNow);
-        nodeMarks.removeIf(m -> m.markerEntityId().equals(self));
+        nodeMarks.removeIf(m -> m.markerNodeId().equals(self));
         nodeMarks.add(mark);
         newMarks.add(mark);
       }
@@ -161,7 +160,7 @@ final class Observations {
     Deque<ExpireRequest> toExpire = new ArrayDeque<>();
     for (ActiveNode node : stalled) {
       ExpireRequest request =
-          check(env, node, marksByNode.getOrDefault(node.nodeId(), List.of()), liveHolders, wallNow);
+          check(env, self, node, marksByNode.getOrDefault(node.nodeId(), List.of()), liveVoters, wallNow);
       if (request != null) {
         toExpire.add(request);
       }
@@ -172,9 +171,15 @@ final class Observations {
   /** Returns the expire request if {@code node} passes the quorum and timestamp checks, else null. */
   @Nullable
   private ExpireRequest check(
-      Environment env, ActiveNode node, List<NodeMark> nodeMarks, Set<String> liveHolders, Instant wallNow) {
-    List<String> live = new ArrayList<>(liveHolders);
-    live.remove(node.ownerEntityId());
+      NodeRuntime env,
+      String self,
+      ActiveNode node,
+      List<NodeMark> nodeMarks,
+      Set<String> liveVoters,
+      Instant wallNow) {
+    // A node doesn't vote on itself
+    List<String> live = new ArrayList<>(liveVoters);
+    live.remove(node.nodeId());
     int quorum = Math.max(env.config.minQuorum(), live.size() / 2 + 1);
     if (quorum > live.size()) {
       return null;
@@ -183,7 +188,7 @@ final class Observations {
     boolean blocked = isFuture(env, node.lastHeartbeatAt(), wallNow);
     int matching = 0;
     for (NodeMark mark : nodeMarks) {
-      if (mark.observedVersion() != node.heartbeatVersion() || !live.contains(mark.markerEntityId())) {
+      if (mark.observedVersion() != node.heartbeatVersion() || !live.contains(mark.markerNodeId())) {
         continue;
       }
       matching++;
@@ -199,7 +204,7 @@ final class Observations {
             new Anomaly(
                 Anomaly.Type.MARK_TIME_MISMATCH,
                 node.nodeId(),
-                mark.markerEntityId(),
+                mark.markerNodeId(),
                 "marked_at "
                     + mark.markedAt()
                     + " is before last_heartbeat_at "
@@ -207,60 +212,58 @@ final class Observations {
                     + " + elapsed "
                     + mark.elapsedMs()
                     + " ms"),
-            mark.markerEntityId());
+            mark.markerNodeId());
       }
     }
     if (blocked || matching < quorum) {
       return null;
     }
-    return new ExpireRequest(node, live, quorum, env.entityId, wallNow);
+    return new ExpireRequest(node, live, quorum, self, wallNow);
   }
 
-  /** "Someone marked me expired, but I'm OK": marks at the current version of a node that heartbeats fine. */
-  private void checkOwnNodes(
-      Environment env, Map<String, ActiveNode> active, Map<String, List<NodeMark>> marksByNode) {
-    for (OwnNode own : env.ownNodes.values()) {
-      ActiveNode node = active.get(own.nodeId);
-      if (node == null || own.ended.isDone() || env.remainingNanos(own) <= 0) {
-        continue;
-      }
-      for (NodeMark mark : marksByNode.getOrDefault(own.nodeId, List.of())) {
-        if (mark.observedVersion() == node.heartbeatVersion()) {
-          report(
-              env,
-              new Anomaly(
-                  Anomaly.Type.MARKED_WHILE_HEALTHY,
-                  own.nodeId,
-                  mark.markerEntityId(),
-                  "marked at version " + mark.observedVersion() + " while heartbeating"),
-              mark.markerEntityId() + "/v" + mark.observedVersion());
-        }
+  /** "Someone marked me expired, but I'm OK": marks at the voter's own current version while it heartbeats fine. */
+  private void checkSelf(
+      NodeRuntime env, Incarnation voter, Map<String, ActiveNode> active, Map<String, List<NodeMark>> marksByNode) {
+    ActiveNode self = active.get(voter.nodeId);
+    if (self == null || voter.ended.isDone() || env.remainingNanos(voter) <= 0) {
+      return;
+    }
+    for (NodeMark mark : marksByNode.getOrDefault(voter.nodeId, List.of())) {
+      if (mark.observedVersion() == self.heartbeatVersion()) {
+        report(
+            env,
+            new Anomaly(
+                Anomaly.Type.MARKED_WHILE_HEALTHY,
+                voter.nodeId,
+                mark.markerNodeId(),
+                "marked at version " + mark.observedVersion() + " while heartbeating"),
+            mark.markerNodeId() + "/v" + mark.observedVersion());
       }
     }
   }
 
-  /** This holder plus every other holder whose holder node changed within the last {@code N}. */
-  private Set<String> liveHolders(Environment env, List<ActiveNode> nodes, long now) {
+  /** This voter plus every other voting node that changed within the last {@code N}. */
+  private Set<String> liveVoters(String self, List<ActiveNode> nodes, long now, long expiryNanos) {
     Set<String> live = new TreeSet<>();
-    live.add(env.entityId);
+    live.add(self);
     for (ActiveNode node : nodes) {
-      if (node.kind() != NodeKind.HOLDER) {
+      if (!node.voting()) {
         continue;
       }
       Observed seen = observed.get(node.nodeId());
-      if (seen != null && now - seen.sinceNanos < env.expiryNanos()) {
-        live.add(node.ownerEntityId());
+      if (seen != null && now - seen.sinceNanos < expiryNanos) {
+        live.add(node.nodeId());
       }
     }
     return live;
   }
 
-  private static boolean isFuture(Environment env, Instant timestamp, Instant wallNow) {
+  private static boolean isFuture(NodeRuntime env, Instant timestamp, Instant wallNow) {
     return timestamp.isAfter(wallNow.plus(env.config.timestampTolerance()));
   }
 
   /** Reports an anomaly once per node and {@code dedupeKey}, until the node disappears or this is cleared. */
-  private void report(Environment env, Anomaly anomaly, String dedupeKey) {
+  private void report(NodeRuntime env, Anomaly anomaly, String dedupeKey) {
     Set<String> keys = reported.computeIfAbsent(anomaly.nodeId(), k -> new HashSet<>());
     if (keys.add(anomaly.type() + "/" + dedupeKey)) {
       env.report(anomaly);
