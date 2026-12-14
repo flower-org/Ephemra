@@ -10,7 +10,7 @@ import java.util.concurrent.CompletableFuture;
  * through {@code tx}. If the returned future fails, the transaction rolls back and the node stays
  * {@code ACTIVE} until a later tick.
  *
- * <p>An expired node doesn't mean its entity is gone. The owner may already run a new incarnation of the node (it
+ * <p>An expired node doesn't mean its entity is gone. The owner may already run a new instance of the node (it
  * gives a node up locally before others expire it, and starts anew), or own other nodes. A hook that changes an
  * entity's status should check, within {@code tx}, that the entity has no other {@code ACTIVE} node.
  *

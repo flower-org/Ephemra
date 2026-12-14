@@ -15,7 +15,7 @@ and register Ephemra's Flows on your Flower engine before initializing it. Every
 way, as many times as you need:
 
 ```java
-Flower flower = new Flower(2);
+Flower flower = new Flower();
 Ephemra.registerFlows(flower);
 // ... register your own Flows ...
 flower.initialize();
@@ -31,7 +31,7 @@ Pool pool = MySQLBuilder.pool()
 
 Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemraStore(pool), "worker-1")
     .voting(true)
-    // The entity may already have another ACTIVE node, e.g. a new incarnation of the expired one
+    // The entity may already have another ACTIVE node, e.g. a new instance of the expired one
     .expiryHook((tx, expired) -> tx
         .preparedQuery("UPDATE ephemeral_entity SET status = 'OFFLINE' WHERE ephemeral_entity_id = ? "
             + "AND NOT EXISTS (SELECT 1 FROM ephemeral_node WHERE owner_entity_id = ? AND status = 'ACTIVE')")
@@ -54,10 +54,10 @@ leadership.close();
   vote, and an entity can run any number of them. Without any voting node, nothing gets expired.
 - `start()` can be called again on the same builder; each call starts a new, independent node.
 - The owner entity id names who owns the node, e.g. the process; it can stay the same across restarts.
-- A node lives until it's closed. Whenever its current incarnation is lost (it couldn't heartbeat in time, or
+- A node lives until it's closed. Whenever its current instance is lost (it couldn't heartbeat in time, or
   it was expired), the listener's `onLost` runs, Ephemra waits for its wrap-up (at most `wrapUpTimeout`), and
-  then establishes a new incarnation with a new id. A lost incarnation is never revived. `onEstablished` and
-  `onLost` alternate, one pair per incarnation.
+  then establishes a new instance with a new id. A lost instance is never revived. `onEstablished` and
+  `onLost` alternate, one pair per instance.
 - `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then expire its row. It
   doesn't shut down the engine or close the pool.
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT

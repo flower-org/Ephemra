@@ -16,7 +16,7 @@ import java.util.function.LongSupplier;
  * <p>Every node is created the same way, as many times as needed:
  *
  * <pre>{@code
- * Flower flower = new Flower(2);
+ * Flower flower = new Flower();
  * Ephemra.registerFlows(flower);
  * flower.initialize();
  *
@@ -123,7 +123,7 @@ public final class Ephemra {
       NodeRuntime node =
           NodeRuntime.create(
               ownerEntityId, voting, config, store, expiryHook, clock, nanoTime, listener, anomalyListener);
-      node.track(flower.getFlowExec(HeartbeatFlow.class).runFlow(new HeartbeatFlow(node)).getFuture());
+      node.trackFlow(flower.getFlowExec(HeartbeatFlow.class).runFlow(new HeartbeatFlow(node)).getFuture());
       return node;
     }
   }

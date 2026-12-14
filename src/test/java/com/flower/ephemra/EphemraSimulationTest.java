@@ -137,7 +137,7 @@ public class EphemraSimulationTest {
       return start(false, recorder);
     }
 
-    /** A non-voting node; returns the established incarnation's id. */
+    /** A non-voting node; returns the established instance's id. */
     String node() {
       NodeRuntime node = node(new Recorder());
       assertNotNull(node.currentNodeId());
@@ -315,7 +315,7 @@ public class EphemraSimulationTest {
     assertEquals(Set.of(va.currentNodeId()), va.lastLiveVoters());
     assertEquals("EXPIRED", store.status("x"));
     assertEquals("EXPIRED", store.status(bVoter));
-    // B's voter gave its incarnation up on its own deadline, stopped voting, and keeps trying to establish one
+    // B's voter gave its instance up on its own deadline, stopped voting, and keeps trying to establish one
     assertFalse(vb.isVotingNow());
 
     b.connection.connected = true;
@@ -405,7 +405,7 @@ public class EphemraSimulationTest {
     advanceSeconds(2);
     assertEquals("EXPIRED", store.status(first));
 
-    // Attempts to establish a new incarnation fail while the database is unreachable
+    // Attempts to establish a new instance fail while the database is unreachable
     assertFalse(recorder.failures.isEmpty());
     b.connection.connected = true;
     advanceSeconds(5);
@@ -467,6 +467,60 @@ public class EphemraSimulationTest {
   }
 
   @Test
+  void heartbeatsCompletingAfterTheDeadlineDontDisturbTheNode() {
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = b.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    // The heartbeat sent at 3s is slower than the deadline: the instance is lost at 6s while it's in flight,
+    // and a new one is established right away
+    b.connection.holdHeartbeats = true;
+    advanceSeconds(3.9);
+    String second = node.currentNodeId();
+    assertNotNull(second);
+    assertEquals(
+        List.of("established " + first, "lost " + first + " DEADLINE", "established " + second),
+        recorder.events);
+
+    // The abandoned heartbeat now completes; the node must not mistake it for anything it waits for
+    b.connection.holdHeartbeats = false;
+    b.connection.releaseHeartbeats();
+    long version = store.row(second).version;
+    advanceSeconds(10);
+    assertEquals(second, node.currentNodeId());
+    assertEquals(3, recorder.events.size());
+    assertEquals("ACTIVE", store.status(second));
+    assertTrue(store.row(second).version >= version + 9, "the node keeps heartbeating");
+  }
+
+  @Test
+  void closeDuringWrapUpWaitsForTheWrapUp() {
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    CompletableFuture<Void> wrapUp = new CompletableFuture<>();
+    recorder.wrapUp = id -> wrapUp;
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    store.forceExpire(first, sim.realNow());
+    advanceSeconds(1);
+    assertEquals(List.of("established " + first, "lost " + first + " EXPIRED"), recorder.events);
+
+    CompletableFuture<Void> closed = node.close();
+    advanceSeconds(1);
+    assertFalse(closed.isDone(), "close waits for the wrap-up of the lost instance");
+
+    wrapUp.complete(null);
+    sim.runReady();
+    assertTrue(closed.isDone());
+    assertEquals(1, recorder.established.size(), "a closed node isn't re-established");
+  }
+
+  @Test
   void nodeExpiredWhileHealthyIsReportedLostAndReplaced() {
     SimProcess a = new SimProcess("A");
     new SimProcess("B").voter();
@@ -490,7 +544,7 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void voterWhoseIncarnationIsExpiredStopsVotingAndVotesAsANewOne() {
+  void voterWhoseInstanceIsExpiredStopsVotingAndVotesAsANewOne() {
     SimProcess a = new SimProcess("A");
     new SimProcess("B").voter();
     NodeRuntime va = a.voter();
@@ -510,7 +564,7 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void newIncarnationWaitsForTheListenersWrapUp() {
+  void newInstanceWaitsForTheListenersWrapUp() {
     SimProcess a = new SimProcess("A");
     Recorder recorder = new Recorder();
     CompletableFuture<Void> wrapUp = new CompletableFuture<>();

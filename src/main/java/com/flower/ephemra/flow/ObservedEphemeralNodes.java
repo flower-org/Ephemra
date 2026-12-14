@@ -21,7 +21,7 @@ import javax.annotation.Nullable;
  * One voting node's view of the other nodes: the stall map of docs/design.md#1-mark, and the anomalies already
  * reported. Owned by {@link ExpirySweepFlow}, whose Steps run one at a time, so it needs no locking.
  */
-final class Observations {
+final class ObservedEphemeralNodes {
   /** What a tick decided, from one read of nodes and marks. */
   static final class TickPlan {
     static TickPlan empty() {
@@ -43,17 +43,17 @@ final class Observations {
   }
 
   /** A node's version, and when this voter first saw it. */
-  private static final class Observed {
+  private static final class ObservedEphemeralNodeState {
     final long version;
     final long sinceNanos;
 
-    Observed(long version, long sinceNanos) {
+    ObservedEphemeralNodeState(long version, long sinceNanos) {
       this.version = version;
       this.sinceNanos = sinceNanos;
     }
   }
 
-  private final Map<String, Observed> observed = new HashMap<>();
+  private final Map<String, ObservedEphemeralNodeState> observed = new HashMap<>();
   /** Anomalies already reported, per node, so they aren't repeated on every tick. */
   private final Map<String, Set<String>> reported = new HashMap<>();
 
@@ -67,7 +67,7 @@ final class Observations {
   }
 
   /** Mark and Check: updates the stall map, reports anomalies, and plans the tick's writes. */
-  TickPlan process(NodeRuntime env, Incarnation voter, List<ActiveNode> nodes, List<NodeMark> marks) {
+  TickPlan process(NodeRuntime env, EphemeralNodeInstance voter, List<ActiveNode> nodes, List<NodeMark> marks) {
     long now = env.nanoTime();
     Instant wallNow = env.clock.instant();
     String self = voter.nodeId;
@@ -97,9 +97,9 @@ final class Observations {
       if (node.nodeId().equals(self)) {
         continue;
       }
-      Observed seen = observed.get(node.nodeId());
+      ObservedEphemeralNodeState seen = observed.get(node.nodeId());
       if (seen == null || seen.version != node.heartbeatVersion()) {
-        observed.put(node.nodeId(), new Observed(node.heartbeatVersion(), now));
+        observed.put(node.nodeId(), new ObservedEphemeralNodeState(node.heartbeatVersion(), now));
       }
       if (isFuture(env, node.lastHeartbeatAt(), wallNow)) {
         report(
@@ -133,7 +133,7 @@ final class Observations {
     List<NodeMark> newMarks = new ArrayList<>();
     List<ActiveNode> stalled = new ArrayList<>();
     for (ActiveNode node : nodes) {
-      Observed seen = observed.get(node.nodeId());
+      ObservedEphemeralNodeState seen = observed.get(node.nodeId());
       if (seen == null) {
         continue;
       }
@@ -223,7 +223,7 @@ final class Observations {
 
   /** "Someone marked me expired, but I'm OK": marks at the voter's own current version while it heartbeats fine. */
   private void checkSelf(
-      NodeRuntime env, Incarnation voter, Map<String, ActiveNode> active, Map<String, List<NodeMark>> marksByNode) {
+      NodeRuntime env, EphemeralNodeInstance voter, Map<String, ActiveNode> active, Map<String, List<NodeMark>> marksByNode) {
     ActiveNode self = active.get(voter.nodeId);
     if (self == null || voter.ended.isDone() || env.remainingNanos(voter) <= 0) {
       return;
@@ -250,7 +250,7 @@ final class Observations {
       if (!node.voting()) {
         continue;
       }
-      Observed seen = observed.get(node.nodeId());
+      ObservedEphemeralNodeState seen = observed.get(node.nodeId());
       if (seen != null && now - seen.sinceNanos < expiryNanos) {
         live.add(node.nodeId());
       }

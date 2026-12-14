@@ -11,25 +11,23 @@ title: "Daemon keeping one ephemeral node alive; any loss starts anew with a new
 flowchart
 BEGIN([BEGIN])
 END([END])
-PAUSE[["<b>PAUSE</b><br/><i>Wait min(H, time to<br/>deadline); wake on close</i><br/>in: node, incarnation<br/>out: wrapUp"]]
-PAUSE -->|"<b>HEARTBEAT:</b> <i>paused</i>"| HEARTBEAT
-PAUSE -->|"<b>WRAP_UP:</b> <i>deadline</i><br/><i>passed, or</i><br/><i>closed: node lost</i>"| WRAP_UP
+PAUSE[["<b>PAUSE</b><br/><i>Wait min(H, time to<br/>deadline); wake on close</i><br/>in: node, instance<br/>out: lossReason"]]
+PAUSE -->|"<b>HEARTBEAT:</b> <i>heartbeat</i><br/><i>interval elapsed</i>"| HEARTBEAT
+PAUSE -->|"<b>EPHEMERAL_NODE_LOST:</b><br/><i>loss deadline passed,</i><br/><i>or close requested:</i><br/><i>instance lost</i>"| EPHEMERAL_NODE_LOST
 BACKOFF[["<b>BACKOFF</b><br/><i>Wait before retrying:<br/>H, doubling up to N</i><br/>in: node, failures"]]
-BACKOFF -->|"<b>ESTABLISH:</b> <i>retry</i>"| ESTABLISH
-BACKOFF -->|"<b>END:</b> <i>closed</i>"| END([END])
-WRAP_UP[["<b>WRAP_UP</b><br/><i>Wait for the<br/>listener's wrap-up<br/>of the lost node, at<br/>most wrapUpTimeout</i><br/>in: node, wrapUp, incarnation"]]
-WRAP_UP -->|"<b>WRAP_UP:</b> <i>close</i><br/><i>arrived: keep waiting</i>"| WRAP_UP
-WRAP_UP -->|"<b>ESTABLISH:</b> <i>wrapped</i><br/><i>up: start anew</i>"| ESTABLISH
-WRAP_UP -->|"<b>END:</b> <i>wrapped</i><br/><i>up, and closed</i>"| END([END])
-ESTABLISH[["<b>ESTABLISH</b><br/><i>Insert a new node,<br/>with a new id, as<br/>ACTIVE; wait at most<br/>N - safetyMargin</i><br/>in: node<br/>inout: incarnation, insert, failures"]]
-ESTABLISH -->|"<b>PAUSE:</b> <i>established</i>"| PAUSE
-ESTABLISH -->|"<b>BACKOFF:</b> <i>failed or timed</i><br/><i>out: node lost, retry</i>"| BACKOFF
-ESTABLISH -->|"<b>END:</b> <i>closed</i>"| END([END])
+BACKOFF -->|"<b>ESTABLISH:</b> <i>retry</i><br/><i>delay elapsed</i>"| ESTABLISH
+BACKOFF -->|"<b>END:</b> <i>close requested</i>"| END([END])
+ESTABLISH[["<b>ESTABLISH</b><br/><i>Insert a new instance,<br/>with a new id, as<br/>ACTIVE; wait at most N<br/>- safetyMargin</i><br/>in: node<br/>inout: instance, insert, failures"]]
+ESTABLISH -->|"<b>PAUSE:</b> <i>inserted:</i><br/><i>established</i>"| PAUSE
+ESTABLISH -->|"<b>BACKOFF:</b> <i>insert</i><br/><i>failed or timed out:</i><br/><i>instance lost, retry</i>"| BACKOFF
+ESTABLISH -->|"<b>END:</b> <i>close requested</i>"| END([END])
 START[["<b>START</b><br/><i>Voting nodes: start<br/>the expiry sweep</i><br/>in: node"]]
 BEGIN([BEGIN]) --> START
 START -->|"<b>ESTABLISH:</b> <i>started</i>"| ESTABLISH
 START .->|"<i>voting nodes</i>"| Factory:ExpirySweepFlow>Factory:ExpirySweepFlow]
-HEARTBEAT[["<b>HEARTBEAT</b><br/><i>Heartbeat; wait for it,<br/>the deadline or close,<br/>whichever comes first</i><br/>in: node, incarnation<br/>out: wrapUp<br/>inout: inFlight"]]
-HEARTBEAT -->|"<b>PAUSE:</b> <i>heartbeat</i><br/><i>succeeded or failed</i>"| PAUSE
-HEARTBEAT -->|"<b>WRAP_UP:</b> <i>deadline</i><br/><i>passed, node expired,</i><br/><i>or closed: node lost</i>"| WRAP_UP
+EPHEMERAL_NODE_LOST[["<b>EPHEMERAL_NODE_LOST</b><br/><i>Instance lost: tell<br/>the listener, and<br/>wait for its wrap-up,<br/>at most wrapUpTimeout</i><br/>in: node, instance, lossReason<br/>inout: wrapUp"]]
+EPHEMERAL_NODE_LOST -->|"<b>ESTABLISH:</b> <i>wrapped</i><br/><i>up, or timed out:</i><br/><i>start anew, or end</i><br/><i>if close requested</i>"| ESTABLISH
+HEARTBEAT[["<b>HEARTBEAT</b><br/><i>Heartbeat; wait for it,<br/>the deadline or close,<br/>whichever comes first</i><br/>in: node, instance<br/>out: lossReason<br/>inout: inFlight"]]
+HEARTBEAT -->|"<b>PAUSE:</b> <i>heartbeat</i><br/><i>updated the node, or</i><br/><i>failed: keep going</i>"| PAUSE
+HEARTBEAT -->|"<b>EPHEMERAL_NODE_LOST:</b><br/><i>loss deadline passed,</i><br/><i>node expired, or close</i><br/><i>requested: instance lost</i>"| EPHEMERAL_NODE_LOST
 ```

@@ -1,5 +1,6 @@
 package com.flower.ephemra.flow;
 
+import com.flower.anno.event.DisableDefaultEventProfiles;
 import com.flower.anno.flow.FlowType;
 import com.flower.anno.flow.Init;
 import com.flower.anno.flow.State;
@@ -23,7 +24,6 @@ import com.flower.conf.Transition;
 import com.flower.ephemra.Anomaly;
 import com.flower.ephemra.LossReason;
 import com.flower.eventbus.FlowEventBus;
-import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -31,69 +31,44 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeoutException;
+import javax.annotation.Nullable;
 
 /**
  * Keeps one ephemeral node alive until it's closed: a daemon. See docs/design.md#keeping-a-node-alive.
  *
- * <p>Establishes an incarnation with a new id and heartbeats it every {@code H}. On any loss (the local loss deadline
+ * <p>Establishes an instance with a new id and heartbeats it every {@code H}. On any loss (the local loss deadline
  * passed, or a heartbeat found it expired) it tells the listener, waits for its wrap-up, and starts anew with a new
- * incarnation. Failed attempts to establish one are retried with backoff. Only a close command ends the Flow. A
+ * instance. Failed attempts to establish one are retried with backoff. Only a close command ends the Flow. A
  * voting node also runs an {@link ExpirySweepFlow}, started as a child Flow.
  *
  * <p>Public only so that {@link com.flower.ephemra.Ephemra} can run it; not part of Ephemra's API.
  *
- * <p>All waits go through the event bus, together with the close signal, so they end early on close. An in-flight
- * query is abandoned when its deadline passes, so a hung connection can't delay giving up the node.
+ * <p>Each waiting step registers what it waits for on the event bus, next to the node's close signal, and returns
+ * {@code bus.next(timeout)} as is. Its transit then checks what fired: empty (the wait timed out), the step's own
+ * future (whose result it reads), or the close signal, handled the same way everywhere. A future that's no longer
+ * awaited is unregistered, so its late completion can't end a later wait.
  */
 @FlowType(
     firstStep = "START",
     note = "Daemon keeping one ephemeral node alive; any loss starts anew with a new node, until closed")
+@DisableDefaultEventProfiles(all = true)
 public class HeartbeatFlow {
-  enum Wake {
-    /** The wait timed out. */
-    TIMEOUT,
-    /** The local loss deadline has passed. */
-    DEADLINE,
-    /** The awaited future (a heartbeat, or the listener's wrap-up) completed. */
-    DONE,
-    /** A close signal fired. */
-    CLOSE
-  }
-
   /** A heartbeat in flight, and when it was sent. */
-  static final class Heartbeat {
+  record Heartbeat(CompletableFuture<Boolean> future, long sentNanos) {
     static final Heartbeat NONE = new Heartbeat(CompletableFuture.completedFuture(false), 0);
-
-    final CompletableFuture<Boolean> future;
-    final long sentNanos;
-
-    Heartbeat(CompletableFuture<Boolean> future, long sentNanos) {
-      this.future = future;
-      this.sentNanos = sentNanos;
-    }
-  }
-
-  /** The listener's wrap-up after a loss, and when Ephemra stops waiting for it. */
-  static final class WrapUp {
-    static final WrapUp NONE = new WrapUp(CompletableFuture.completedFuture(null), 0);
-
-    final CompletableFuture<Void> future;
-    final long deadlineNanos;
-
-    WrapUp(CompletableFuture<Void> future, long deadlineNanos) {
-      this.future = future;
-      this.deadlineNanos = deadlineNanos;
-    }
   }
 
   @State final NodeRuntime node;
-  /** The current incarnation: established, or being established. */
-  @State(init = Init.INITIALIZED) Incarnation incarnation = new Incarnation("");
-  /** The current incarnation's insert. */
+  /** The current instance: established, or being established. */
+  @State(init = Init.INITIALIZED) EphemeralNodeInstance instance = new EphemeralNodeInstance("");
+  /** The current instance's insert. */
   @State(init = Init.INITIALIZED) CompletableFuture<Void> insert = CompletableFuture.completedFuture(null);
   @State(init = Init.INITIALIZED) Heartbeat inFlight = Heartbeat.NONE;
-  @State(init = Init.INITIALIZED) WrapUp wrapUp = WrapUp.NONE;
-  /** Consecutive failed attempts to establish a node. */
+  /** Why the current instance is lost; set by the transits that route to EPHEMERAL_NODE_LOST. */
+  @State(init = Init.INITIALIZED) LossReason lossReason = LossReason.CLOSED;
+  /** The listener's wrap-up of the lost instance. */
+  @State(init = Init.INITIALIZED) CompletableFuture<Void> wrapUp = CompletableFuture.completedFuture(null);
+  /** Consecutive failed attempts to establish an instance. */
   @State(init = Init.INITIALIZED) Integer failures = 0;
 
   public HeartbeatFlow(NodeRuntime node) {
@@ -106,265 +81,280 @@ public class HeartbeatFlow {
       @FlowFactory(note = "voting nodes") FlowFactoryPrm<ExpirySweepFlow> sweeps,
       @StepRef(note = "started") Transition ESTABLISH) {
     if (node.voting) {
-      node.track(sweeps.runChildFlow(new ExpirySweepFlow(node)).getFuture());
+      node.trackFlow(sweeps.runChildFlow(new ExpirySweepFlow(node)).getFuture());
     }
     return ESTABLISH;
   }
 
-  /**
-   * Inserts a new node, with a new id, and waits for it, for close, or for the loss timeout: an insert that hangs
-   * longer counts as a failed attempt.
-   */
+  // ---------------------------------------------------------------- ESTABLISH
+
+  /** Inserts a new instance, and waits for the insert at most {@code N - safetyMargin}. */
   @StepFunction(
       transit = "AFTER_ESTABLISH",
-      note = "Insert a new node, with a new id, as ACTIVE; wait at most N - safetyMargin")
-  static CompletableFuture<Wake> ESTABLISH(
+      note = "Insert a new instance, with a new id, as ACTIVE; wait at most N - safetyMargin")
+  static CompletableFuture<Optional<CompletableFuture<?>>> ESTABLISH(
       @In NodeRuntime node,
       @EventBus FlowEventBus bus,
       @Exec Executor exec,
-      @Out OutPrm<Incarnation> incarnation,
+      @Out OutPrm<EphemeralNodeInstance> instance,
       @Out OutPrm<CompletableFuture<Void>> insert) {
-    // No effect while registered; a fired close signal is consumed only on the way to END
-    bus.register(node.closeSignal);
-    Incarnation next = new Incarnation(UUID.randomUUID().toString());
-    incarnation.setOutValue(next);
-    if (node.closing()) {
+    EphemeralNodeInstance next = new EphemeralNodeInstance(UUID.randomUUID().toString());
+    instance.setOutValue(next);
+    if (!node.closing()) {
+      next.lastSuccessSentNanos.set(node.nanoTime());
+      CompletableFuture<Void> inserting =
+          node.store
+              .ensureEntity(node.ownerEntityId)
+              .thenComposeAsync(
+                  v -> node.store.insertNode(next.nodeId, node.ownerEntityId, node.voting, node.clock.instant()),
+                  exec);
+      insert.setOutValue(inserting);
+      bus.register(inserting);
+      // No effect while registered; a fired close signal is consumed only on the way to END
+      bus.register(node.closeSignal);
+      return bus.next(NodeRuntime.nanos(node.lossTimeoutNanos()));
+    } else {
+      // Closed after a wrap-up: don't establish a new instance
       insert.setOutValue(CompletableFuture.completedFuture(null));
-      return CompletableFuture.completedFuture(Wake.CLOSE);
+      return CompletableFuture.completedFuture(Optional.of(node.closeSignal));
     }
-    next.lastSuccessSentNanos = node.nanoTime();
-    CompletableFuture<Void> inserted =
-        node.store
-            .ensureEntity(node.ownerEntityId)
-            .thenComposeAsync(
-                v -> node.store.insertNode(next.nodeId, node.ownerEntityId, node.voting, node.clock.instant()),
-                exec);
-    insert.setOutValue(inserted);
-    bus.register(inserted);
-    return bus.next(NodeRuntime.nanos(node.lossTimeoutNanos()))
-        .thenApply(
-            fired -> {
-              if (fired.isEmpty()) {
-                return Wake.TIMEOUT;
-              }
-              return fired.get() == inserted ? Wake.DONE : Wake.CLOSE;
-            });
   }
 
   @TransitFunction
   static Transition AFTER_ESTABLISH(
       @In NodeRuntime node,
-      @In Incarnation incarnation,
+      @In EphemeralNodeInstance instance,
       @In CompletableFuture<Void> insert,
-      @InRet Wake wake,
+      @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
       @InOut InOutPrm<Integer> failures,
-      @StepRef(note = "established") Transition PAUSE,
-      @StepRef(note = "failed or timed out: node lost, retry") Transition BACKOFF,
-      @Terminal(note = "closed") Transition END) {
-    if (wake != Wake.DONE) {
-      // Abandon the insert, so its late completion doesn't wake a later wait
-      bus.unregister(insert);
-    }
-    if (wake == Wake.CLOSE || node.closing()) {
-      // If the insert went through, the row is left for voting nodes to expire
-      node.stopped();
-      return END;
-    }
-    Throwable error = null;
-    if (wake == Wake.TIMEOUT) {
-      error = new TimeoutException("insert didn't complete within " + node.config.localLossTimeout());
-    } else if (insert.isCompletedExceptionally()) {
-      try {
-        insert.join();
-      } catch (CompletionException | CancellationException e) {
-        error = e.getCause() != null ? e.getCause() : e;
+      @StepRef(note = "inserted: established") Transition PAUSE,
+      @StepRef(note = "insert failed or timed out: instance lost, retry") Transition BACKOFF,
+      @Terminal(note = "close requested") Transition END) {
+    if (fired.isPresent() && fired.get() == insert) {
+      Throwable error = failure(insert);
+      if (error == null) {
+        failures.setOutValue(0);
+        node.established(instance);
+        return PAUSE;
       }
+      return retry(node, failures, error, BACKOFF);
     }
-    if (error != null) {
-      failures.setOutValue(failures.getInValue() + 1);
-      node.attemptFailed(error);
-      return BACKOFF;
+    if (fired.isEmpty()) {
+      // The insert may still go through; voting nodes would then expire the row
+      bus.unregister(insert);
+      return retry(
+          node,
+          failures,
+          new TimeoutException("insert didn't complete within " + node.config.localLossTimeout()),
+          BACKOFF);
     }
-    failures.setOutValue(0);
-    node.established(incarnation);
-    return PAUSE;
+    bus.unregister(insert);
+    return onCloseWithoutInstance(node, fired.get(), END);
   }
 
-  /** Waits before retrying to establish a node: {@code H}, doubling up to {@code N}. */
+  /** Waits before retrying to establish an instance: {@code H}, doubling up to {@code N}. */
   @StepFunction(transit = "AFTER_BACKOFF", note = "Wait before retrying: H, doubling up to N")
-  static CompletableFuture<Wake> BACKOFF(
+  static CompletableFuture<Optional<CompletableFuture<?>>> BACKOFF(
       @In NodeRuntime node, @In Integer failures, @EventBus FlowEventBus bus) {
-    return bus.next(node.config.retryDelay(failures)).thenApply(fired -> wakeOnClose(node, fired));
+    return bus.next(node.config.retryDelay(failures));
   }
 
   @TransitFunction
   static Transition AFTER_BACKOFF(
       @In NodeRuntime node,
-      @InRet Wake wake,
-      @StepRef(note = "retry") Transition ESTABLISH,
-      @Terminal(note = "closed") Transition END) {
-    if (node.closing()) {
-      node.stopped();
-      return END;
+      @InRet Optional<CompletableFuture<?>> fired,
+      @StepRef(note = "retry delay elapsed") Transition ESTABLISH,
+      @Terminal(note = "close requested") Transition END) {
+    if (fired.isEmpty()) {
+      return ESTABLISH;
     }
-    return ESTABLISH;
+    return onCloseWithoutInstance(node, fired.get(), END);
   }
+
+  // ---------------------------------------------------------------- PAUSE and HEARTBEAT
 
   /** Waits {@code H} before the next heartbeat, but never past the local loss deadline. */
   @StepFunction(transit = "AFTER_PAUSE", note = "Wait min(H, time to deadline); wake on close")
-  static CompletableFuture<Wake> PAUSE(
-      @In NodeRuntime node, @In Incarnation incarnation, @EventBus FlowEventBus bus) {
-    long remaining = node.remainingNanos(incarnation);
-    if (remaining <= 0) {
-      return CompletableFuture.completedFuture(Wake.DEADLINE);
-    }
-    Duration pause = NodeRuntime.nanos(Math.min(node.config.heartbeatInterval().toNanos(), remaining));
-    return bus.next(pause).thenApply(fired -> wakeOnClose(node, fired));
+  static CompletableFuture<Optional<CompletableFuture<?>>> PAUSE(
+      @In NodeRuntime node, @In EphemeralNodeInstance instance, @EventBus FlowEventBus bus) {
+    long remaining = node.remainingNanos(instance);
+    return bus.next(NodeRuntime.nanos(Math.min(node.config.heartbeatInterval().toNanos(), remaining)));
   }
 
   @TransitFunction
   static Transition AFTER_PAUSE(
       @In NodeRuntime node,
-      @In Incarnation incarnation,
-      @InRet Wake wake,
-      @Out(out = Output.OPTIONAL) OutPrm<WrapUp> wrapUp,
-      @StepRef(note = "paused") Transition HEARTBEAT,
-      @StepRef(note = "deadline passed, or closed: node lost") Transition WRAP_UP) {
-    if (wake == Wake.TIMEOUT && !node.closing()) {
-      return HEARTBEAT;
+      @In EphemeralNodeInstance instance,
+      @InRet Optional<CompletableFuture<?>> fired,
+      @Out(out = Output.OPTIONAL) OutPrm<LossReason> lossReason,
+      @StepRef(note = "heartbeat interval elapsed") Transition HEARTBEAT,
+      @StepRef(note = "loss deadline passed, or close requested: instance lost") Transition EPHEMERAL_NODE_LOST) {
+    if (fired.isEmpty()) {
+      if (node.remainingNanos(instance) > 0) {
+        return HEARTBEAT;
+      } else {
+        // The pause ends at the heartbeat interval, or at the loss deadline if that's sooner
+        lossReason.setOutValue(LossReason.DEADLINE);
+        return EPHEMERAL_NODE_LOST;
+      }
     }
-    LossReason reason = node.closing() ? LossReason.CLOSED : LossReason.DEADLINE;
-    wrapUp.setOutValue(lose(node, incarnation, reason));
-    return WRAP_UP;
+    return onCloseWithInstance(node, fired.get(), lossReason, EPHEMERAL_NODE_LOST);
   }
 
-  /** Sends a heartbeat and waits for it, for close, or for the local loss deadline, whichever comes first. */
+  /** Sends a heartbeat and waits for it, at most until the local loss deadline. */
   @StepFunction(
       transit = "AFTER_HEARTBEAT",
       note = "Heartbeat; wait for it, the deadline or close, whichever comes first")
-  static CompletableFuture<Wake> HEARTBEAT(
+  static CompletableFuture<Optional<CompletableFuture<?>>> HEARTBEAT(
       @In NodeRuntime node,
-      @In Incarnation incarnation,
+      @In EphemeralNodeInstance instance,
       @EventBus FlowEventBus bus,
       @Out OutPrm<Heartbeat> inFlight) {
-    long remaining = node.remainingNanos(incarnation);
-    if (remaining <= 0) {
-      inFlight.setOutValue(Heartbeat.NONE);
-      return CompletableFuture.completedFuture(Wake.DEADLINE);
-    }
     long sentNanos = node.nanoTime();
-    CompletableFuture<Boolean> future = node.store.heartbeat(incarnation.nodeId, node.clock.instant());
-    inFlight.setOutValue(new Heartbeat(future, sentNanos));
-    bus.register(future);
-    return bus.next(NodeRuntime.nanos(remaining))
-        .thenApply(
-            fired -> {
-              if (fired.isEmpty()) {
-                return Wake.DEADLINE;
-              }
-              return fired.get() == future ? Wake.DONE : Wake.CLOSE;
-            });
+    CompletableFuture<Boolean> heartbeat = node.store.heartbeat(instance.nodeId, node.clock.instant());
+    inFlight.setOutValue(new Heartbeat(heartbeat, sentNanos));
+    bus.register(heartbeat);
+    // If the deadline has already passed, this times out right away
+    return bus.next(NodeRuntime.nanos(node.remainingNanos(instance)));
   }
 
   @TransitFunction
   static Transition AFTER_HEARTBEAT(
       @In NodeRuntime node,
-      @In Incarnation incarnation,
+      @In EphemeralNodeInstance instance,
       @In Heartbeat inFlight,
-      @InRet Wake wake,
+      @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
-      @Out(out = Output.OPTIONAL) OutPrm<WrapUp> wrapUp,
-      @StepRef(note = "heartbeat succeeded or failed") Transition PAUSE,
-      @StepRef(note = "deadline passed, node expired, or closed: node lost") Transition WRAP_UP) {
-    if (wake != Wake.DONE || node.closing()) {
-      // Abandon the heartbeat, so its late completion doesn't wake a later wait
-      bus.unregister(inFlight.future);
-      LossReason reason = node.closing() ? LossReason.CLOSED : LossReason.DEADLINE;
-      wrapUp.setOutValue(lose(node, incarnation, reason));
-      return WRAP_UP;
-    }
-
-    boolean updated;
-    try {
-      updated = inFlight.future.join();
-    } catch (CompletionException | CancellationException e) {
-      node.warn("heartbeat of " + incarnation.nodeId + " failed", e.getCause() != null ? e.getCause() : e);
+      @Out(out = Output.OPTIONAL) OutPrm<LossReason> lossReason,
+      @StepRef(note = "heartbeat updated the node, or failed: keep going") Transition PAUSE,
+      @StepRef(note = "loss deadline passed, node expired, or close requested: instance lost")
+          Transition EPHEMERAL_NODE_LOST) {
+    if (fired.isPresent() && fired.get() == inFlight.future()) {
+      Throwable error = failure(inFlight.future());
+      if (error == null && inFlight.future().getNow(false)) {
+        // The heartbeat updated the row: the instance is alive
+        instance.lastSuccessSentNanos.accumulateAndGet(inFlight.sentNanos(), Math::max);
+        return PAUSE;
+      }
+      if (error == null) {
+        // The heartbeat matched no ACTIVE row: the instance was expired or deleted
+        if (node.remainingNanos(instance) > 0) {
+          node.report(
+              new Anomaly(
+                  Anomaly.Type.EXPIRED_WHILE_HEALTHY,
+                  instance.nodeId,
+                  null,
+                  "node was expired or deleted before its local loss deadline"));
+        }
+        lossReason.setOutValue(LossReason.EXPIRED);
+        return EPHEMERAL_NODE_LOST;
+      }
+      // The heartbeat failed. Not lost yet: the local loss deadline decides
+      node.warn("heartbeat of " + instance.nodeId + " failed", error);
       return PAUSE;
     }
-    if (updated) {
-      incarnation.lastSuccessSentNanos = Math.max(incarnation.lastSuccessSentNanos, inFlight.sentNanos);
-      return PAUSE;
+    if (fired.isEmpty()) {
+      // The local loss deadline passed before the heartbeat completed: abandon it
+      bus.unregister(inFlight.future());
+      lossReason.setOutValue(LossReason.DEADLINE);
+      return EPHEMERAL_NODE_LOST;
     }
-    if (node.remainingNanos(incarnation) > 0) {
-      node.report(
-          new Anomaly(
-              Anomaly.Type.EXPIRED_WHILE_HEALTHY,
-              incarnation.nodeId,
-              null,
-              "node was expired or deleted before its local loss deadline"));
-    }
-    wrapUp.setOutValue(lose(node, incarnation, LossReason.EXPIRED));
-    return WRAP_UP;
+    bus.unregister(inFlight.future());
+    return onCloseWithInstance(node, fired.get(), lossReason, EPHEMERAL_NODE_LOST);
   }
 
-  /** Waits for the listener's wrap-up after a loss, at most {@code wrapUpTimeout}. */
+  // ---------------------------------------------------------------- EPHEMERAL_NODE_LOST
+
+  /**
+   * The current instance is lost: tells the listener, and waits for its wrap-up, at most {@code wrapUpTimeout}.
+   * Close doesn't interrupt a wrap-up; ESTABLISH ends the Flow afterwards.
+   */
   @StepFunction(
-      transit = "AFTER_WRAP_UP",
-      note = "Wait for the listener's wrap-up of the lost node, at most wrapUpTimeout")
-  static CompletableFuture<Wake> WRAP_UP(
-      @In NodeRuntime node, @In WrapUp wrapUp, @EventBus FlowEventBus bus) {
-    if (wrapUp.future.isDone()) {
-      return CompletableFuture.completedFuture(Wake.DONE);
-    }
-    long remaining = wrapUp.deadlineNanos - node.nanoTime();
-    if (remaining <= 0) {
-      return CompletableFuture.completedFuture(Wake.TIMEOUT);
-    }
-    bus.register(wrapUp.future);
-    return bus.next(NodeRuntime.nanos(remaining))
-        .thenApply(
-            fired -> {
-              if (fired.isEmpty()) {
-                return Wake.TIMEOUT;
-              }
-              return fired.get() == wrapUp.future ? Wake.DONE : Wake.CLOSE;
-            });
+      transit = "AFTER_EPHEMERAL_NODE_LOST",
+      note = "Instance lost: tell the listener, and wait for its wrap-up, at most wrapUpTimeout")
+  static CompletableFuture<Optional<CompletableFuture<?>>> EPHEMERAL_NODE_LOST(
+      @In NodeRuntime node,
+      @In EphemeralNodeInstance instance,
+      @In LossReason lossReason,
+      @EventBus FlowEventBus bus,
+      @Out OutPrm<CompletableFuture<Void>> wrapUp) {
+    CompletableFuture<Void> wrappingUp = node.lost(instance, lossReason);
+    wrapUp.setOutValue(wrappingUp);
+    bus.unregister(node.closeSignal);
+    // A wrap-up that's already done is delivered right away
+    bus.register(wrappingUp);
+    return bus.next(node.config.wrapUpTimeout());
   }
 
   @TransitFunction
-  static Transition AFTER_WRAP_UP(
+  static Transition AFTER_EPHEMERAL_NODE_LOST(
       @In NodeRuntime node,
-      @In Incarnation incarnation,
-      @In WrapUp wrapUp,
-      @InRet Wake wake,
+      @In EphemeralNodeInstance instance,
+      @In CompletableFuture<Void> wrapUp,
+      @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
-      @StepRef(note = "close arrived: keep waiting") Transition WRAP_UP,
-      @StepRef(note = "wrapped up: start anew") Transition ESTABLISH,
-      @Terminal(note = "wrapped up, and closed") Transition END) {
-    if (wake == Wake.CLOSE) {
-      return WRAP_UP;
+      @StepRef(note = "wrapped up, or timed out: start anew, or end if close requested") Transition ESTABLISH) {
+    if (fired.isPresent() && fired.get() == wrapUp) {
+      return ESTABLISH;
     }
-    if (wake == Wake.TIMEOUT) {
-      bus.unregister(wrapUp.future);
+    if (fired.isEmpty()) {
+      bus.unregister(wrapUp);
       node.warn(
-          "listener didn't wrap up " + incarnation + " within " + node.config.wrapUpTimeout() + "; continuing",
+          "listener didn't wrap up " + instance + " within " + node.config.wrapUpTimeout() + "; continuing",
           new TimeoutException());
+      return ESTABLISH;
     }
-    if (node.closing()) {
-      node.stopped();
-      return END;
-    }
-    return ESTABLISH;
+    throw new IllegalStateException("unexpected future on the event bus: " + fired.get());
   }
 
-  private static WrapUp lose(NodeRuntime node, Incarnation incarnation, LossReason reason) {
-    CompletableFuture<Void> future = node.lost(incarnation, reason);
-    return new WrapUp(future, node.nanoTime() + node.config.wrapUpTimeout().toNanos());
+  // ---------------------------------------------------------------- common events
+
+  /** Close requested while no instance is established: the Flow ends. */
+  private static Transition onCloseWithoutInstance(NodeRuntime node, CompletableFuture<?> fired, Transition end) {
+    requireCloseSignal(node, fired);
+    return stop(node, end);
   }
 
-  /** Besides an awaited future, only the close signal is registered: anything else that fires means close. */
-  private static Wake wakeOnClose(NodeRuntime node, Optional<CompletableFuture<?>> fired) {
-    return fired.isPresent() || node.closing() ? Wake.CLOSE : Wake.TIMEOUT;
+  /** Close requested while an instance is established: it's lost, and the Flow ends after the wrap-up. */
+  private static Transition onCloseWithInstance(
+      NodeRuntime node, CompletableFuture<?> fired, OutPrm<LossReason> lossReason, Transition wrapUp) {
+    requireCloseSignal(node, fired);
+    lossReason.setOutValue(LossReason.CLOSED);
+    return wrapUp;
+  }
+
+  /** Besides the futures a step waits for, only the close signal is registered on the bus. */
+  private static void requireCloseSignal(NodeRuntime node, CompletableFuture<?> fired) {
+    if (fired != node.closeSignal) {
+      throw new IllegalStateException("unexpected future on the event bus: " + fired);
+    }
+  }
+
+  // ---------------------------------------------------------------- helpers
+
+  private static Transition stop(NodeRuntime node, Transition end) {
+    node.stopped();
+    return end;
+  }
+
+  private static Transition retry(
+      NodeRuntime node, InOutPrm<Integer> failures, Throwable error, Transition backoff) {
+    failures.setOutValue(failures.getInValue() + 1);
+    node.attemptFailed(error);
+    return backoff;
+  }
+
+  /** The failure of a completed future, or null if it succeeded. */
+  @Nullable
+  private static Throwable failure(CompletableFuture<?> completed) {
+    try {
+      completed.getNow(null);
+      return null;
+    } catch (CompletionException e) {
+      return e.getCause() != null ? e.getCause() : e;
+    } catch (CancellationException e) {
+      return e;
+    }
   }
 }

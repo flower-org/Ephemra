@@ -37,10 +37,10 @@ and talks to the database through the Vert.x reactive MySQL client; see
 |------|---------|
 | **Entity** | The owner identity of nodes (`EphemeralEntity`), e.g. a process or a service instance. May be long-lived ("or not so ephemeral"); only its nodes are ephemeral. |
 | **Ephemeral node** | A node kept alive by heartbeats until it's closed (`EphemeralNode`). Every node is created the same way, and is either voting or non-voting. |
-| **Incarnation** | One row of a node, with its own id. When an incarnation is lost, the node continues with a new one. |
+| **Instance** | One row of a node, with its own id. When an instance is lost, the node continues with a new one. |
 | **Voting node** | A node that also runs an expiry sweep: it marks other nodes that stopped heartbeating, and expires them once a quorum agrees. Each voting node has one vote; an entity may have any number of them. |
 | **Live voter** | A voting node that the *observing* voting node has seen heartbeat within the last `N` seconds. Each voter keeps its own view; there's no shared "live" flag. |
-| **Heartbeat** | An update proving a node's incarnation is still alive. |
+| **Heartbeat** | An update proving a node's instance is still alive. |
 | **Mark** | One voting node's vote that a node has been without a heartbeat for at least `N` seconds (`EphemeralNodeMark`). |
 | **Quorum** | The number of matching marks required before a node may be expired. |
 | **Reference time** | The "precise time signal" (сигнал точного времени) that timestamps are checked against. |
@@ -103,10 +103,10 @@ Notes:
 
 ### Keeping a node alive
 
-A node is kept alive for as long as it isn't closed, as a sequence of **incarnations**, each a row with a new
+A node is kept alive for as long as it isn't closed, as a sequence of **instances**, each a row with a new
 id. This is the same for voting and non-voting nodes:
 
-1. **Create**: insert an incarnation with a new id, `status = ACTIVE`, `heartbeat_version = 0`.
+1. **Create**: insert an instance with a new id, `status = ACTIVE`, `heartbeat_version = 0`.
 2. **Heartbeat** every `H` seconds:
 
    ```sql
@@ -116,22 +116,22 @@ id. This is the same for voting and non-voting nodes:
     WHERE ephemeral_node_id = :id AND status = 'ACTIVE';
    ```
 
-   If this updates 0 rows, the incarnation has been expired or deleted: it's **lost** (and an anomaly, if the
+   If this updates 0 rows, the instance has been expired or deleted: it's **lost** (and an anomaly, if the
    node believed itself healthy).
 3. **Local loss deadline**: if no heartbeat completes for `N - safetyMargin` seconds, measured on the node's
-   monotonic clock from when it *sent* its last successful heartbeat, the incarnation is lost, even if the
+   monotonic clock from when it *sent* its last successful heartbeat, the instance is lost, even if the
    database is unreachable. Voting nodes can't start measuring before that heartbeat committed, so this keeps
-   a node from relying on an incarnation that voters may already have expired.
+   a node from relying on an instance that voters may already have expired.
 4. **Lost means gone**: on any loss, the node's listener is told (`EphemeralNodeListener.onLost`), and stops
    acting on anything the node represented (lock, leadership, membership). The node waits for that wrap-up,
-   at most `wrapUpTimeout`, and then starts again at step 1 with a **new** incarnation. A lost incarnation is
-   never revived, since voters may already have acted on its expiry, and the old and new incarnations' logic
+   at most `wrapUpTimeout`, and then starts again at step 1 with a **new** instance. A lost instance is
+   never revived, since voters may already have acted on its expiry, and the old and new instances' logic
    never overlap.
-5. **Failed attempts**: if creating an incarnation fails, or doesn't complete within `N - safetyMargin`, it's
+5. **Failed attempts**: if creating an instance fails, or doesn't complete within `N - safetyMargin`, it's
    lost too. It may still have been inserted, in which case voters expire it. The node retries with a new
-   incarnation after `H`, doubling up to `N`, until it succeeds or the node is closed.
+   instance after `H`, doubling up to `N`, until it succeeds or the node is closed.
 
-Only closing ends this. For each incarnation the listener sees `onEstablished`, then `onLost`, in that order;
+Only closing ends this. For each instance the listener sees `onEstablished`, then `onLost`, in that order;
 failed attempts are reported separately (`onAttemptFailed`), so permanent errors such as a missing table are
 visible.
 
@@ -140,19 +140,19 @@ for diagnostics and anomaly detection.
 
 ### Voting nodes
 
-A voting node is kept alive like any other node, and also runs an **expiry sweep** while an incarnation is
-established, voting as that incarnation:
+A voting node is kept alive like any other node, and also runs an **expiry sweep** while an instance is
+established, voting as that instance:
 
-- **One node, one vote**: voters are identified by node (incarnation) id, not by entity. An entity can run any
+- **One node, one vote**: voters are identified by node (instance) id, not by entity. An entity can run any
   number of voting nodes, and each counts.
 - **Liveness is local**: each voting node decides which other voting nodes are live by watching them in its own
   stall map (see [Mark](#1-mark)). A voter is live in that view while it's `ACTIVE` and its version has changed
   within the last `N` seconds. A voter seen for the first time counts as live until `N` passes without an
   update. A voter always counts itself as live.
 - **Dead voters are voted out** like any node: marked, expired and deleted by the live voters.
-- **Incarnation loss**: when a voting node's incarnation is lost, its sweep stops marking and expiring
+- **Instance loss**: when a voting node's instance is lost, its sweep stops marking and expiring
   immediately, because the others already count it as dead. It clears its stall map, and resumes as the new
-  incarnation once one is established.
+  instance once one is established.
 - **No voting nodes, no expiry**: non-voting nodes only keep themselves alive. If no voting node runs, stalled
   nodes stay `ACTIVE` until one does.
 
@@ -173,7 +173,7 @@ Mark ephemeral nodes that have gone `N` seconds without activity.
 The same stall map gives the voter its view of which voting nodes are live (see [Voting nodes](#voting-nodes)).
 
 Elapsed time is measured locally, so wall-clock skew between voters and database servers doesn't affect the
-decision. A voter's new incarnation starts with an empty map and measures again, which can only delay expiry.
+decision. A voter's new instance starts with an empty map and measures again, which can only delay expiry.
 
 #### 2. Check
 
@@ -285,7 +285,7 @@ Because the transition and the hook commit together, a hook never runs for a nod
 never runs twice. If the hook's future fails, the whole transaction rolls back: the node stays `ACTIVE` and
 the next tick tries again.
 
-An expired node doesn't mean its entity is gone. A node gives an incarnation up locally before voters expire
+An expired node doesn't mean its entity is gone. A node gives an instance up locally before voters expire
 it and starts anew, and the entity may own other nodes, so it may already have another `ACTIVE` node. A hook that changes
 an entity's status should check that within the transaction, e.g. `UPDATE ephemeral_entity SET status =
 'OFFLINE' WHERE ephemeral_entity_id = ? AND NOT EXISTS (SELECT 1 FROM ephemeral_node WHERE owner_entity_id =
@@ -313,7 +313,7 @@ The protocol is the same on both. What differs is how the database behaves under
   Check reads should use `wsrep_sync_wait` (causal reads).
 - **Primary component.** Galera nodes outside the primary component reject queries. Ephemeral nodes connected to
   them stop heartbeating, and voters among them stop marking. The majority side expires them after `N`; they
-  have already given their incarnations up through their local loss deadline.
+  have already given their instances up through their local loss deadline.
 - **No cluster-wide row locks.** `SELECT … FOR UPDATE` locks only on the local node. Correctness therefore
   relies on conditional updates and certification, never on pessimistic locks.
 - **Clocks per node.** `NOW()` is evaluated on whichever Galera node runs the statement. Ephemra doesn't use
@@ -342,26 +342,33 @@ api 'io.vertx:vertx-core:4.5.10'
 closed; see its diagram in [flows/HeartbeatFlow.md](flows/HeartbeatFlow.md).
 
 - `START` starts the node's `ExpirySweepFlow` as a child Flow (`@FlowFactory`) if the node is voting.
-- `ESTABLISH` inserts a new incarnation and waits for it, at most `N - safetyMargin`; on failure, `BACKOFF`
+- `ESTABLISH` inserts a new instance and waits for it, at most `N - safetyMargin`; on failure, `BACKOFF`
   waits before the next attempt.
 - `HEARTBEAT` sends the heartbeat and waits with `next(time to deadline)` for it or the close signal. If the
-  deadline passes first, the incarnation is given up while the query is still in flight, so a hung connection
+  deadline passes first, the instance is given up while the query is still in flight, so a hung connection
   can't delay the decision. Ephemra doesn't rely on query timeouts for this.
 - `PAUSE` never sleeps past the deadline, and wakes on close.
-- On a loss, the listener is told, and `WRAP_UP` waits for its wrap-up, at most `wrapUpTimeout`, before
-  `ESTABLISH` starts anew. Each incarnation's loss is a future, which `ExpirySweepFlow` watches.
+- On a loss, `EPHEMERAL_NODE_LOST` tells the listener and waits for its wrap-up, at most `wrapUpTimeout`, before
+  `ESTABLISH` starts anew. Each instance's loss is a future, which `ExpirySweepFlow` watches.
 - Waits that end for reasons other than their own future (a deadline, close) unregister that future from the
   event bus, so its late completion can't wake a later wait.
+
+Waiting steps of both Flows follow one pattern. The Step Function registers what it waits for on the Flow's
+event bus, next to the close signal, and returns `bus.next(timeout)` as is. Its Transit Function then handles
+what fired, in this order: first the step's own future (its main logic; the result is read with `getNow`, as
+the future has already completed), then nothing fired (the wait timed out, which it interprets from its own
+state: an interval, a deadline, a retry delay), and last the close signal, handled by shared helpers. Any other
+future is a bug, and fails the Flow.
 
 **`ExpirySweepFlow`**, one per voting node, is the expiry sweep; see its diagram in
 [flows/ExpirySweepFlow.md](flows/ExpirySweepFlow.md).
 
-- `AWAIT_INCARNATION` waits until the node is established, and the sweep then votes as that incarnation.
-- `WAIT` is `FlowEventBus.next(T)` on the Flow's `@EventBus`, with two futures registered: the incarnation's
+- `AWAIT_INSTANCE` waits until the node is established, and the sweep then votes as that instance.
+- `WAIT` is `FlowEventBus.next(T)` on the Flow's `@EventBus`, with two futures registered: the instance's
   loss, and the close signal. So the sweep pauses for `T` between ticks, but wakes immediately when the
-  incarnation is lost (stop voting, clear the stall map, back to `AWAIT_INCARNATION`) or on close.
+  instance is lost (stop voting, clear the stall map, back to `AWAIT_INSTANCE`) or on close.
 - `READ`'s Transit Function runs Mark and Check on the stall map. `EXPIRE` loops over the candidates, one
-  conditional `UPDATE` per iteration, and stops early if the incarnation is lost meanwhile.
+  conditional `UPDATE` per iteration, and stops early if the instance is lost meanwhile.
 
 `Ephemra.registerFlows(engine)` registers both Flows before `engine.initialize()`, which validates them
 along with your own Flows.
@@ -384,7 +391,7 @@ The diagrams in [flows/](flows/) are generated by Flower from the Flows' annotat
 ### Scheduling and state
 
 - Steps of one Flow run one at a time, so `ExpirySweepFlow`'s stall map needs no locks. What a node's two Flows
-  share (`NodeRuntime`: the current incarnation, the close signal, the published status) is thread-safe,
+  share (`NodeRuntime`: the current instance, the close signal, the published status) is thread-safe,
   because Flower may run different Flows on different threads. Nodes share nothing but the engine and the store.
 - At most one tick and one heartbeat per node is in flight: the next one starts only after the previous one
   ends, so a slow database delays the node instead of piling up work.
@@ -418,7 +425,7 @@ The diagrams in [flows/](flows/) are generated by Flower from the Flows' annotat
 | `com.flower.ephemra` | The API: `Ephemra` (`registerFlows`, and the `node(...)` builder), `EphemeralNode`, `EphemeralNodeListener`, `LossReason`, `EphemraConfig`, `ExpiryHook`, `ExpiredNode`, `Anomaly`. |
 | `com.flower.ephemra.store` | The storage SPI: `EphemraStore`, and the rows and requests it exchanges (`ActiveNode`, `NodeMark`, `ExpireRequest`). |
 | `com.flower.ephemra.mysql` | `MySqlEphemraStore`, the SQL from this doc, `MySqlTables` (configurable, validated table names, and the schema's `CREATE TABLE` statements for them), and `ephemra-schema.sql`. The only package that uses Vert.x. Ephemra doesn't create tables itself. |
-| `com.flower.ephemra.flow` | Internals: `HeartbeatFlow`, `ExpirySweepFlow`, `Observations` (stall map, Mark/Check logic without I/O), `NodeRuntime` (one node: the `EphemeralNode` implementation and the state its Flows share) and `Incarnation`. Some are public so that `Ephemra` can run them; they aren't API. |
+| `com.flower.ephemra.flow` | Internals: `HeartbeatFlow`, `ExpirySweepFlow`, `ObservedEphemeralNodes` (stall map, Mark/Check logic without I/O), `NodeRuntime` (one node: the `EphemeralNode` implementation and the state its Flows share) and `EphemeralNodeInstance`. Some are public so that `Ephemra` can run them; they aren't API. |
 
 Dependencies point from `mysql` and `flow` to `store` and the API package; `store` depends only on the API
 package. `Ephemra` is the one class that reaches into `flow`.
@@ -437,18 +444,18 @@ against a real database when `EPHEMRA_MYSQL_HOST` is set; see the README.
 | `H` | `heartbeatInterval` | Pause between a node's heartbeats | 2 s |
 | `N` | `expiryThreshold` | Stall time before a voter marks a node, or stops counting a voting node as live | 10 s (≥ 3 × `H`) |
 | `T` | `tickInterval` | Pause between a voting node's Mark/Check/Expire/Delete ticks | 1 s (≤ `H`) |
-| | `safetyMargin` | A node gives an incarnation up this much earlier than `N` | 2 s |
+| | `safetyMargin` | A node gives an instance up this much earlier than `N` | 2 s |
 | | `minQuorum` | Lower bound on `Q` | 1 |
 | | `timestampTolerance` | Allowed timestamp disagreement before an anomaly | 30 s |
 | | `tombstoneGrace` | How long `EXPIRED` rows are kept before Delete | 60 s |
 | | `deleteBatchSize` | Maximum expired nodes deleted per transaction | 100 |
-| | `wrapUpTimeout` | How long `onLost`'s wrap-up may take before a new incarnation is established anyway | 10 s |
+| | `wrapUpTimeout` | How long `onLost`'s wrap-up may take before a new instance is established anyway | 10 s |
 
-Failed attempts to establish an incarnation are retried after `H`, doubling up to `N`
+Failed attempts to establish an instance are retried after `H`, doubling up to `N`
 (`EphemraConfig.retryDelay`).
 
 Construction fails unless `safetyMargin < N` and `H < N - safetyMargin`; otherwise nodes would give up their
-incarnations between heartbeats. Config is per node; nodes of one store should use the same.
+instances between heartbeats. Config is per node; nodes of one store should use the same.
 
 Worst-case detection latency is about `N + T` plus the time to collect `Q` marks.
 
@@ -457,13 +464,13 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | Scenario | Outcome |
 |----------|---------|
 | A process crashes | Its nodes' versions stop changing; after `N`, voters mark them; once `Q` marks match, one voter expires each and runs the hook. |
-| A process pauses (GC, VM freeze) longer than `N` | Its incarnations are expired; on resume their local deadlines have passed, so each node reports a loss and establishes a new incarnation. |
-| A node can't reach the database | It reports its incarnation lost at its local deadline, retries establishing new ones with backoff, and succeeds once the database is back. |
-| Creating an incarnation fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new incarnation. A row that was inserted anyway is expired by voters. |
+| A process pauses (GC, VM freeze) longer than `N` | Its instances are expired; on resume their local deadlines have passed, so each node reports a loss and establishes a new instance. |
+| A node can't reach the database | It reports its instance lost at its local deadline, retries establishing new ones with backoff, and succeeds once the database is back. |
+| Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is expired by voters. |
 | A node heartbeats while being expired | Either the heartbeat commits first (version changes, expire matches 0 rows) or the expire commits first (heartbeat matches 0 rows). Never both. |
 | One voter has a fast clock or a bug | It marks early, but can't reach `Q` alone while other voters are live. Mark/timestamp disagreements are reported. |
 | Two voters expire the same node | One commits; the other gets 0 rows or a Galera certification conflict. Hooks run once. |
-| A voter's incarnation is lost | Its sweep stops marking and expiring, clears its stall map, and votes as the new incarnation once established. |
+| A voter's instance is lost | Its sweep stops marking and expiring, clears its stall map, and votes as the new instance once established. |
 | A node is closed | Its listener is told it's lost (`CLOSED`); the row is left for voters to expire. |
 | Galera partition | Minority side can't write; majority side expires the minority's nodes after `N`. |
 | Many voters die at once | Dead voters drop out of each survivor's live set after `N`, so the survivors can still reach quorum, down to `minQuorum`. |

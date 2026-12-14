@@ -5,15 +5,19 @@ import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
-/** Wraps a store so one process's database connection can be cut, made to hang, and restored. */
+/** Wraps a store so one process's database connection can be cut, made to hang, slowed down, and restored. */
 final class ConnectivityStore<TX> implements EphemraStore<TX> {
   private final EphemraStore<TX> delegate;
   volatile boolean connected = true;
   /** Queries never complete, like a hung connection. */
   volatile boolean hang;
+  /** Heartbeats are held until {@link #releaseHeartbeats()}, like a very slow connection. */
+  volatile boolean holdHeartbeats;
+  private final List<Runnable> heldHeartbeats = new ArrayList<>();
 
   ConnectivityStore(EphemraStore<TX> delegate) {
     this.delegate = delegate;
@@ -38,7 +42,37 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
 
   @Override
   public CompletableFuture<Boolean> heartbeat(String nodeId, Instant now) {
+    if (holdHeartbeats) {
+      CompletableFuture<Boolean> late = new CompletableFuture<>();
+      synchronized (heldHeartbeats) {
+        heldHeartbeats.add(
+            () -> {
+              CompletableFuture<Boolean> unused =
+                  delegate
+                      .heartbeat(nodeId, now)
+                      .whenComplete(
+                          (updated, error) -> {
+                            if (error != null) {
+                              late.completeExceptionally(error);
+                            } else {
+                              late.complete(updated);
+                            }
+                          });
+            });
+      }
+      return late;
+    }
     return connected && !hang ? delegate.heartbeat(nodeId, now) : unavailable();
+  }
+
+  /** Runs and completes the held heartbeats, late. */
+  void releaseHeartbeats() {
+    List<Runnable> held;
+    synchronized (heldHeartbeats) {
+      held = new ArrayList<>(heldHeartbeats);
+      heldHeartbeats.clear();
+    }
+    held.forEach(Runnable::run);
   }
 
   @Override

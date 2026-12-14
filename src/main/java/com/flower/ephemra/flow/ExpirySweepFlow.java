@@ -1,5 +1,6 @@
 package com.flower.ephemra.flow;
 
+import com.flower.anno.event.DisableDefaultEventProfiles;
 import com.flower.anno.flow.FlowType;
 import com.flower.anno.flow.Init;
 import com.flower.anno.flow.State;
@@ -22,115 +23,108 @@ import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
 import com.flower.eventbus.FlowEventBus;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
 /**
  * A voting node's expiry sweep: runs the Mark / Check / Mark expired / Delete tick every {@code T}, voting as the
- * node's current incarnation while one is established. See docs/design.md#expiry-sweep.
+ * node's current instance while one is established. See docs/design.md#expiry-sweep.
  *
  * <p>Started by the node's {@link HeartbeatFlow} as a child Flow. Public only so that Flower can run it; not part
  * of Ephemra's API.
  *
- * <p>WAIT is an event bus wait for the tick interval that also wakes when the current incarnation is lost, or on
- * close. The sweep then stops voting, clears its stall map, and waits for the next incarnation.
+ * <p>WAIT is an event bus wait for the tick interval that also wakes when the current instance is lost, or on
+ * close. The sweep then stops voting, clears its stall map, and waits for the next instance.
  */
 @FlowType(
-    firstStep = "AWAIT_INCARNATION",
+    firstStep = "AWAIT_INSTANCE",
     note = "Voting node's expiry sweep: Mark, Check, Mark expired, Delete every T")
+@DisableDefaultEventProfiles(all = true)
 public class ExpirySweepFlow {
-  enum Wake {
-    TICK,
-    ESTABLISHED,
-    LOST,
-    CLOSE
-  }
-
-  enum ExpireResult {
-    /** Nothing left to expire this tick, or the node stopped voting. */
-    NONE,
-    WON,
-    NOT_WON
-  }
-
   @State final NodeRuntime node;
-  @State final Observations observations = new Observations();
-  /** The incarnation this sweep votes as. */
-  @State(init = Init.INITIALIZED) Incarnation voter = new Incarnation("");
-  @State(init = Init.INITIALIZED) Observations.TickPlan plan = Observations.TickPlan.empty();
-  /** The node EXPIRE tried last, for diagnostics. */
+  @State final ObservedEphemeralNodes observedNodes = new ObservedEphemeralNodes();
+  /** The instance this sweep votes as. */
+  @State(init = Init.INITIALIZED) EphemeralNodeInstance voter = new EphemeralNodeInstance("");
+  @State(init = Init.INITIALIZED) ObservedEphemeralNodes.TickPlan plan = ObservedEphemeralNodes.TickPlan.empty();
+  /** The future AWAIT_INSTANCE waits for: the node's next established instance. */
+  @State(init = Init.INITIALIZED)
+  CompletableFuture<EphemeralNodeInstance> awaited = new CompletableFuture<>();
+  /** The candidate EXPIRE is expiring. */
   @State(init = Init.INITIALIZED) String expiring = "";
 
   public ExpirySweepFlow(NodeRuntime node) {
     this.node = node;
   }
 
-  /** Waits until an incarnation is established, or for close. */
-  // next() returns a future of a future, which Error Prone flags
-  @SuppressWarnings("FutureReturnValueIgnored")
-  @StepFunction(transit = "AFTER_AWAIT_INCARNATION", note = "Wait until the node is established")
-  static CompletableFuture<Wake> AWAIT_INCARNATION(@In NodeRuntime node, @EventBus FlowEventBus bus) {
-    bus.register(node.closeSignal);
-    CompletableFuture<Incarnation> established = node.establishedIncarnation();
+  /** Waits until the node establishes an instance, checking for close every {@code T}. */
+  @StepFunction(transit = "AFTER_AWAIT_INSTANCE", note = "Wait until the node is established")
+  static CompletableFuture<Optional<CompletableFuture<?>>> AWAIT_INSTANCE(
+      @In NodeRuntime node,
+      @EventBus FlowEventBus bus,
+      @Out OutPrm<CompletableFuture<EphemeralNodeInstance>> awaited) {
+    CompletableFuture<EphemeralNodeInstance> established = node.establishedInstance();
+    awaited.setOutValue(established);
     bus.register(established);
-    return bus.next()
-        .thenApply(
-            fired ->
-                fired == established && !established.isCompletedExceptionally()
-                    ? Wake.ESTABLISHED
-                    : Wake.CLOSE);
+    bus.register(node.closeSignal);
+    return bus.next(node.config.tickInterval());
   }
 
   @TransitFunction
-  static Transition AFTER_AWAIT_INCARNATION(
+  static Transition AFTER_AWAIT_INSTANCE(
       @In NodeRuntime node,
-      @In Observations observations,
-      @InRet Wake wake,
+      @In ObservedEphemeralNodes observedNodes,
+      @In CompletableFuture<EphemeralNodeInstance> awaited,
+      @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
-      @Out(out = Output.OPTIONAL) OutPrm<Incarnation> voter,
-      @StepRef(note = "established: start voting") Transition WAIT,
-      @Terminal(note = "closed") Transition END) {
-    if (wake != Wake.ESTABLISHED || node.closing()) {
-      node.votingNow(false);
-      return END;
+      @Out(out = Output.OPTIONAL) OutPrm<EphemeralNodeInstance> voter,
+      @StepRef(note = "not established yet: keep waiting") Transition AWAIT_INSTANCE,
+      @StepRef(note = "instance established: start voting") Transition WAIT,
+      @Terminal(note = "close requested") Transition END) {
+    if (fired.isPresent() && fired.get() == awaited) {
+      if (!awaited.isCompletedExceptionally()) {
+        EphemeralNodeInstance instance = awaited.getNow(null);
+        voter.setOutValue(instance);
+        bus.register(instance.ended);
+        observedNodes.clear();
+        node.votingNow(true);
+        return WAIT;
+      }
+      // The established future fails only when the node is closed
+      return stopVoting(node, END);
     }
-    Incarnation incarnation = node.establishedIncarnation().join();
-    voter.setOutValue(incarnation);
-    bus.register(incarnation.ended);
-    observations.clear();
-    node.votingNow(true);
-    return WAIT;
+    if (fired.isEmpty()) {
+      return AWAIT_INSTANCE;
+    }
+    bus.unregister(awaited);
+    return onClose(node, fired.get(), END);
   }
 
-  /** Waits {@code T}, waking early if the incarnation is lost, or on close. */
+  /** Waits {@code T} before the next tick; the voter's instance being lost, or close, end the wait early. */
   @StepFunction(transit = "AFTER_WAIT", note = "Wait T; wake early if the node is lost, or on close")
-  static CompletableFuture<Wake> WAIT(
-      @In NodeRuntime node, @In Incarnation voter, @EventBus FlowEventBus bus) {
-    return bus.next(node.config.tickInterval())
-        .thenApply(
-            fired ->
-                fired.isEmpty() ? Wake.TICK : fired.get() == voter.ended ? Wake.LOST : Wake.CLOSE);
+  static CompletableFuture<Optional<CompletableFuture<?>>> WAIT(
+      @In NodeRuntime node, @EventBus FlowEventBus bus) {
+    return bus.next(node.config.tickInterval());
   }
 
   @TransitFunction
   static Transition AFTER_WAIT(
       @In NodeRuntime node,
-      @In Observations observations,
-      @InRet Wake wake,
-      @StepRef(note = "T passed") Transition READ,
-      @StepRef(note = "node lost: stop voting") Transition AWAIT_INCARNATION,
-      @Terminal(note = "closed") Transition END) {
-    if (wake == Wake.CLOSE || node.closing()) {
-      node.votingNow(false);
-      return END;
+      @In ObservedEphemeralNodes observedNodes,
+      @In EphemeralNodeInstance voter,
+      @InRet Optional<CompletableFuture<?>> fired,
+      @StepRef(note = "tick interval elapsed") Transition READ,
+      @StepRef(note = "voter's instance lost: stop voting") Transition AWAIT_INSTANCE,
+      @Terminal(note = "close requested") Transition END) {
+    if (fired.isPresent() && fired.get() == voter.ended) {
+      // The others already count the lost instance as dead: stop voting until a new one is established
+      observedNodes.clear();
+      return stopVoting(node, AWAIT_INSTANCE);
     }
-    if (wake == Wake.LOST) {
-      // The others already count the lost incarnation as dead: stop voting until a new one is established
-      node.votingNow(false);
-      observations.clear();
-      return AWAIT_INCARNATION;
+    if (fired.isEmpty()) {
+      return READ;
     }
-    return READ;
+    return onClose(node, fired.get(), END);
   }
 
   @StepFunction(transit = "AFTER_READ", note = "Read ACTIVE nodes and marks, then Mark and Check")
@@ -145,88 +139,77 @@ public class ExpirySweepFlow {
   @TransitFunction
   static Transition AFTER_READ(
       @In NodeRuntime node,
-      @In Incarnation voter,
-      @In Observations observations,
+      @In EphemeralNodeInstance voter,
+      @In ObservedEphemeralNodes observedNodes,
       @InRetOrException ReturnValueOrException<Snapshot> read,
-      @Out(out = Output.OPTIONAL) OutPrm<Observations.TickPlan> plan,
+      @Out(out = Output.OPTIONAL) OutPrm<ObservedEphemeralNodes.TickPlan> plan,
       @StepRef(note = "tick planned") Transition WRITE_MARKS,
       @StepRef(note = "read failed, or node lost") Transition WAIT) {
-    if (read.exception().isPresent()) {
-      node.warn("tick read failed", read.exception().get());
-      return WAIT;
+    if (read.exception().isEmpty() && !voter.ended.isDone()) {
+      Snapshot snapshot = read.returnValue().orElseThrow();
+      plan.setOutValue(observedNodes.process(node, voter, snapshot.nodes, snapshot.marks));
+      return WRITE_MARKS;
     }
-    Snapshot snapshot = read.returnValue().orElseThrow();
-    if (voter.ended.isDone()) {
-      return WAIT;
-    }
-    plan.setOutValue(observations.process(node, voter, snapshot.nodes, snapshot.marks));
-    return WRITE_MARKS;
+    read.exception().ifPresent(error -> node.warn("tick read failed", error));
+    return WAIT;
   }
 
   @StepFunction(transit = "AFTER_WRITE_MARKS", note = "Upsert this voter's new marks")
-  static CompletableFuture<Void> WRITE_MARKS(@In NodeRuntime node, @In Observations.TickPlan plan) {
+  static CompletableFuture<Void> WRITE_MARKS(@In NodeRuntime node, @In ObservedEphemeralNodes.TickPlan plan) {
     return node.store.upsertMarks(plan.newMarks);
   }
 
   @TransitFunction
   static Transition AFTER_WRITE_MARKS(
       @In NodeRuntime node,
+      @In EphemeralNodeInstance voter,
+      @In ObservedEphemeralNodes.TickPlan plan,
       @InRetOrException ReturnValueOrException<Void> written,
-      @StepRef(note = "written") Transition EXPIRE,
-      @StepRef(note = "write failed") Transition DELETE) {
-    if (written.exception().isPresent()) {
-      node.warn("writing marks failed", written.exception().get());
-      return DELETE;
+      @StepRef(note = "written, candidates to expire") Transition EXPIRE,
+      @StepRef(note = "write failed, or nothing to expire") Transition DELETE) {
+    if (written.exception().isEmpty()) {
+      return mayExpire(node, voter, plan) ? EXPIRE : DELETE;
     }
-    return EXPIRE;
+    node.warn("writing marks failed", written.exception().get());
+    return DELETE;
   }
 
-  /** Mark expired: one conditional transition per candidate, looping back until none are left. */
+  /** Mark expired: one conditional transition, for the next candidate. */
   @StepFunction(
       transit = "AFTER_EXPIRE",
       note = "Conditional ACTIVE -> EXPIRED with the expiry hook, for one candidate")
-  static CompletableFuture<ExpireResult> EXPIRE(
+  static CompletableFuture<Boolean> EXPIRE(
       @In NodeRuntime node,
-      @In Incarnation voter,
-      @In Observations.TickPlan plan,
-      @Out(out = Output.OPTIONAL) OutPrm<String> expiring) {
-    ExpireRequest request = plan.toExpire.poll();
-    // A node whose incarnation is lost stops voting immediately
-    if (request == null || voter.ended.isDone() || node.closing()) {
-      plan.toExpire.clear();
-      return CompletableFuture.completedFuture(ExpireResult.NONE);
-    }
+      @In ObservedEphemeralNodes.TickPlan plan,
+      @Out OutPrm<String> expiring) {
+    ExpireRequest request = plan.toExpire.remove();
     expiring.setOutValue(request.node().nodeId());
-    return node.expire(request).thenApply(won -> won ? ExpireResult.WON : ExpireResult.NOT_WON);
+    return node.expire(request);
   }
 
   @TransitFunction
   static Transition AFTER_EXPIRE(
       @In NodeRuntime node,
-      @In Observations observations,
+      @In EphemeralNodeInstance voter,
+      @In ObservedEphemeralNodes observedNodes,
+      @In ObservedEphemeralNodes.TickPlan plan,
       @In String expiring,
-      @InRetOrException ReturnValueOrException<ExpireResult> result,
+      @InRetOrException ReturnValueOrException<Boolean> expired,
       @StepRef(note = "next candidate") Transition EXPIRE,
-      @StepRef(note = "none left") Transition DELETE) {
-    if (result.exception().isPresent()) {
-      node.warn("expire of " + expiring + " failed", result.exception().get());
-      return EXPIRE;
-    }
-    ExpireResult value = result.returnValue().orElse(ExpireResult.NONE);
-    if (value == ExpireResult.NONE) {
-      return DELETE;
-    }
-    if (value == ExpireResult.WON) {
-      observations.expired(expiring);
+      @StepRef(note = "no candidate left, or stopped voting") Transition DELETE) {
+    if (expired.returnValue().orElse(false)) {
+      observedNodes.expired(expiring);
       NodeRuntime.LOGGER.info("Ephemra: expired node " + expiring);
     }
-    return EXPIRE;
+    // Not expired by this voter: another voter expired it, it heartbeated, the quorum isn't met, or it failed
+    expired.exception().ifPresent(error -> node.warn("expire of " + expiring + " failed", error));
+    return mayExpire(node, voter, plan) ? EXPIRE : DELETE;
   }
 
   /** Delete: tombstones past {@code tombstoneGrace} with their marks, then stale marks. */
   @StepFunction(transit = "AFTER_DELETE", note = "Delete old tombstones, and stale marks")
   static CompletableFuture<Void> DELETE(
-      @In NodeRuntime node, @In Observations.TickPlan plan, @Exec Executor exec) {
+      @In NodeRuntime node, @In ObservedEphemeralNodes.TickPlan plan, @Exec Executor exec) {
     CompletableFuture<Integer> deleted =
         node.store.deleteExpired(
             plan.wallNow.minus(node.config.tombstoneGrace()), node.config.deleteBatchSize());
@@ -245,6 +228,30 @@ public class ExpirySweepFlow {
       node.warn("delete failed", deleted.exception().get());
     }
     return WAIT;
+  }
+
+  /** Whether EXPIRE should run: candidates are left, and this node still votes as {@code voter}. */
+  private static boolean mayExpire(
+      NodeRuntime node, EphemeralNodeInstance voter, ObservedEphemeralNodes.TickPlan plan) {
+    // A node whose instance is lost stops voting immediately
+    if (voter.ended.isDone() || node.closing()) {
+      plan.toExpire.clear();
+    }
+    return !plan.toExpire.isEmpty();
+  }
+
+  private static Transition stopVoting(NodeRuntime node, Transition next) {
+    node.votingNow(false);
+    return next;
+  }
+
+  /** Close requested: the sweep ends. */
+  private static Transition onClose(NodeRuntime node, CompletableFuture<?> fired, Transition end) {
+    // Besides the futures a step waits for, only the close signal is registered on the bus
+    if (fired != node.closeSignal) {
+      throw new IllegalStateException("unexpected future on the event bus: " + fired);
+    }
+    return stopVoting(node, end);
   }
 
   /** One read of the {@code ACTIVE} nodes and all marks. */

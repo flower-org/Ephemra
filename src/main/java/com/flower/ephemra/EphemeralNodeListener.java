@@ -3,7 +3,7 @@ package com.flower.ephemra;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Follows an {@link EphemeralNode}: for each node incarnation, {@link #onEstablished} and then {@link #onLost}, in
+ * Follows an {@link EphemeralNode}: for each node instance, {@link #onEstablished} and then {@link #onLost}, in
  * that order, never overlapping. Logic tied to the node existing and being healthy (a lock, leadership, a
  * membership) starts on {@code onEstablished} and wraps up on {@code onLost}.
  *

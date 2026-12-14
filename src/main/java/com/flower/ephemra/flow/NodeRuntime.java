@@ -48,9 +48,9 @@ public final class NodeRuntime implements EphemeralNode {
   /** Futures of the node's Flows; see {@link #close()}. */
   private final Queue<CompletableFuture<?>> flows = new ConcurrentLinkedQueue<>();
 
-  @Nullable private volatile Incarnation current;
-  /** Completed with the established incarnation; replaced with a fresh future when it's lost. */
-  private volatile CompletableFuture<Incarnation> nextEstablished = new CompletableFuture<>();
+  @Nullable private volatile EphemeralNodeInstance current;
+  /** Completed with the established instance; replaced with a fresh future when it's lost. */
+  private volatile CompletableFuture<EphemeralNodeInstance> nextEstablished = new CompletableFuture<>();
   /** Voting nodes: whether the sweep currently votes, and the live voters its last tick saw. */
   private volatile boolean votingNow;
   private volatile Set<String> lastLiveVoters = Set.of();
@@ -113,13 +113,13 @@ public final class NodeRuntime implements EphemeralNode {
   @Override
   @Nullable
   public String currentNodeId() {
-    Incarnation incarnation = current;
-    return incarnation == null ? null : incarnation.nodeId;
+    EphemeralNodeInstance instance = current;
+    return instance == null ? null : instance.nodeId;
   }
 
   @Override
   public CompletableFuture<String> established() {
-    return nextEstablished.thenApply(incarnation -> incarnation.nodeId);
+    return nextEstablished.thenApply(instance -> instance.nodeId);
   }
 
   @Override
@@ -134,7 +134,7 @@ public final class NodeRuntime implements EphemeralNode {
 
   // ---------------------------------------------------------------- diagnostics
 
-  /** Voting nodes: whether the expiry sweep currently votes, i.e. an incarnation is established. */
+  /** Voting nodes: whether the expiry sweep currently votes, i.e. an instance is established. */
   public boolean isVotingNow() {
     return votingNow;
   }
@@ -145,7 +145,7 @@ public final class NodeRuntime implements EphemeralNode {
   }
 
   /** Keeps a Flow's future, so {@link #close()} can wait for it. */
-  public void track(CompletableFuture<?> flow) {
+  public void trackFlow(CompletableFuture<?> flow) {
     flows.add(flow);
   }
 
@@ -171,18 +171,18 @@ public final class NodeRuntime implements EphemeralNode {
     return config.localLossTimeout().toNanos();
   }
 
-  /** Time left before {@code incarnation}'s local loss deadline; zero or less once it has passed. */
-  long remainingNanos(Incarnation incarnation) {
-    return lossTimeoutNanos() - (nanoTime() - incarnation.lastSuccessSentNanos);
+  /** Time left before {@code instance}'s local loss deadline; zero or less once it has passed. */
+  long remainingNanos(EphemeralNodeInstance instance) {
+    return lossTimeoutNanos() - (nanoTime() - instance.lastSuccessSentNanos.get());
   }
 
   @Nullable
-  Incarnation current() {
+  EphemeralNodeInstance current() {
     return current;
   }
 
-  /** The established incarnation, or the next one; for {@link ExpirySweepFlow}. */
-  CompletableFuture<Incarnation> establishedIncarnation() {
+  /** The established instance, or the next one; for {@link ExpirySweepFlow}. */
+  CompletableFuture<EphemeralNodeInstance> establishedInstance() {
     return nextEstablished;
   }
 
@@ -197,31 +197,31 @@ public final class NodeRuntime implements EphemeralNode {
     lastLiveVoters = Set.copyOf(voters);
   }
 
-  void established(Incarnation incarnation) {
-    current = incarnation;
-    nextEstablished.complete(incarnation);
+  void established(EphemeralNodeInstance instance) {
+    current = instance;
+    nextEstablished.complete(instance);
     try {
-      listener.onEstablished(incarnation.nodeId);
+      listener.onEstablished(instance.nodeId);
     } catch (RuntimeException e) {
       LOGGER.log(Level.WARNING, "Ephemra listener onEstablished failed", e);
     }
   }
 
   /**
-   * Marks {@code incarnation} lost and tells the listener.
+   * Marks {@code instance} lost and tells the listener.
    *
    * @return the listener's wrap-up; never fails
    */
-  CompletableFuture<Void> lost(Incarnation incarnation, LossReason reason) {
+  CompletableFuture<Void> lost(EphemeralNodeInstance instance, LossReason reason) {
     current = null;
-    // Before completing incarnation.ended, so whoever wakes on it gets the future for the next incarnation
+    // Before completing instance.ended, so whoever wakes on it gets the future for the next instance
     nextEstablished = new CompletableFuture<>();
-    incarnation.ended.complete(reason);
+    instance.ended.complete(reason);
     if (reason != LossReason.CLOSED) {
-      LOGGER.warning("Ephemra: lost " + incarnation + " of " + ownerEntityId + " (" + reason + ")");
+      LOGGER.warning("Ephemra: lost " + instance + " of " + ownerEntityId + " (" + reason + ")");
     }
     try {
-      CompletableFuture<Void> wrapUp = listener.onLost(incarnation.nodeId, reason);
+      CompletableFuture<Void> wrapUp = listener.onLost(instance.nodeId, reason);
       return wrapUp == null ? CompletableFuture.completedFuture(null) : wrapUp.handle((v, e) -> null);
     } catch (RuntimeException e) {
       LOGGER.log(Level.WARNING, "Ephemra listener onLost failed", e);
@@ -252,7 +252,7 @@ public final class NodeRuntime implements EphemeralNode {
     }
   }
 
-  void warn(String message, Throwable error) {
+  void warn(String message, @Nullable Throwable error) {
     LOGGER.log(Level.WARNING, "Ephemra node of " + ownerEntityId + ": " + message, error);
   }
 

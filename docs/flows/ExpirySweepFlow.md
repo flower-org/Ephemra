@@ -11,23 +11,24 @@ title: "Voting node's expiry sweep: Mark, Check, Mark expired, Delete every T"
 flowchart
 BEGIN([BEGIN])
 END([END])
-READ[["<b>READ</b><br/><i>Read ACTIVE nodes<br/>and marks, then<br/>Mark and Check</i><br/>in: node, voter, observations<br/>out: plan"]]
+READ[["<b>READ</b><br/><i>Read ACTIVE nodes<br/>and marks, then<br/>Mark and Check</i><br/>in: node, voter, observedNodes<br/>out: plan"]]
 READ -->|"<b>WRITE_MARKS:</b><br/><i>tick planned</i>"| WRITE_MARKS
 READ -->|"<b>WAIT:</b> <i>read failed,</i><br/><i>or node lost</i>"| WAIT
 DELETE[["<b>DELETE</b><br/><i>Delete old tombstones,<br/>and stale marks</i><br/>in: node, plan"]]
 DELETE -->|"<b>WAIT:</b> <i>done</i>"| WAIT
-EXPIRE[["<b>EXPIRE</b><br/><i>Conditional ACTIVE -><br/>EXPIRED with the expiry<br/>hook, for one candidate</i><br/>in: node, voter, plan, observations<br/>inout: expiring"]]
+EXPIRE[["<b>EXPIRE</b><br/><i>Conditional ACTIVE -><br/>EXPIRED with the expiry<br/>hook, for one candidate</i><br/>in: node, plan, voter, observedNodes<br/>inout: expiring"]]
 EXPIRE -->|"<b>EXPIRE:</b> <i>next candidate</i>"| EXPIRE
-EXPIRE -->|"<b>DELETE:</b> <i>none left</i>"| DELETE
-WAIT[["<b>WAIT</b><br/><i>Wait T; wake early<br/>if the node is<br/>lost, or on close</i><br/>in: node, voter, observations"]]
-WAIT -->|"<b>READ:</b> <i>T passed</i>"| READ
-WAIT -->|"<b>AWAIT_INCARNATION:</b><br/><i>node lost: stop voting</i>"| AWAIT_INCARNATION
-WAIT -->|"<b>END:</b> <i>closed</i>"| END([END])
-WRITE_MARKS[["<b>WRITE_MARKS</b><br/><i>Upsert this<br/>voter's new marks</i><br/>in: node, plan"]]
-WRITE_MARKS -->|"<b>EXPIRE:</b> <i>written</i>"| EXPIRE
-WRITE_MARKS -->|"<b>DELETE:</b> <i>write failed</i>"| DELETE
-AWAIT_INCARNATION[["<b>AWAIT_INCARNATION</b><br/><i>Wait until the node<br/>is established</i><br/>in: node, observations<br/>out: voter"]]
-BEGIN([BEGIN]) --> AWAIT_INCARNATION
-AWAIT_INCARNATION -->|"<b>WAIT:</b> <i>established:</i><br/><i>start voting</i>"| WAIT
-AWAIT_INCARNATION -->|"<b>END:</b> <i>closed</i>"| END([END])
+EXPIRE -->|"<b>DELETE:</b> <i>no candidate</i><br/><i>left, or stopped voting</i>"| DELETE
+AWAIT_INSTANCE[["<b>AWAIT_INSTANCE</b><br/><i>Wait until the node<br/>is established</i><br/>in: node, observedNodes<br/>out: voter<br/>inout: awaited"]]
+BEGIN([BEGIN]) --> AWAIT_INSTANCE
+AWAIT_INSTANCE -->|"<b>AWAIT_INSTANCE:</b><br/><i>not established</i><br/><i>yet: keep waiting</i>"| AWAIT_INSTANCE
+AWAIT_INSTANCE -->|"<b>WAIT:</b> <i>instance</i><br/><i>established:</i><br/><i>start voting</i>"| WAIT
+AWAIT_INSTANCE -->|"<b>END:</b> <i>close requested</i>"| END([END])
+WAIT[["<b>WAIT</b><br/><i>Wait T; wake early<br/>if the node is<br/>lost, or on close</i><br/>in: node, observedNodes, voter"]]
+WAIT -->|"<b>READ:</b> <i>tick</i><br/><i>interval elapsed</i>"| READ
+WAIT -->|"<b>AWAIT_INSTANCE:</b><br/><i>voter's instance</i><br/><i>lost: stop voting</i>"| AWAIT_INSTANCE
+WAIT -->|"<b>END:</b> <i>close requested</i>"| END([END])
+WRITE_MARKS[["<b>WRITE_MARKS</b><br/><i>Upsert this<br/>voter's new marks</i><br/>in: node, plan, voter"]]
+WRITE_MARKS -->|"<b>EXPIRE:</b> <i>written,</i><br/><i>candidates to expire</i>"| EXPIRE
+WRITE_MARKS -->|"<b>DELETE:</b> <i>write failed,</i><br/><i>or nothing to expire</i>"| DELETE
 ```
