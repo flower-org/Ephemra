@@ -19,7 +19,9 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
@@ -623,6 +625,53 @@ public class EphemraSimulationTest {
     assertEquals(1, recorder.failures.size());
     advanceSeconds(5);
     assertEquals(1, recorder.established.size());
+  }
+
+  @Test
+  void closeAfterTheInsertWonTheWaitButBeforePublicationWins() {
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    b.connection.holdInserts = true;
+    Recorder recorder = new Recorder();
+    AtomicBoolean closeOnClockRead = new AtomicBoolean();
+    AtomicReference<NodeRuntime> self = new AtomicReference<>();
+    AtomicReference<CompletableFuture<Void>> closed = new AtomicReference<>();
+    NodeRuntime node =
+        (NodeRuntime)
+            b.nodes()
+                .listener(recorder)
+                .nanoTime(
+                    () -> {
+                      if (closeOnClockRead.getAndSet(false)) {
+                        closed.set(self.get().close());
+                      }
+                      return sim.nanoTime();
+                    })
+                .start();
+    self.set(node);
+    sim.runReady();
+    CompletableFuture<String> established = node.established();
+    advanceSeconds(0.5);
+
+    // The insert succeeds and wins the wait. Its transit first reads the clock, to check the deadline: the
+    // application closes the node right then, as another thread could, before the instance is published
+    closeOnClockRead.set(true);
+    b.connection.holdInserts = false;
+    b.connection.releaseHeld();
+    assertFalse(closeOnClockRead.get(), "closed inside the transit, after the insert won the wait");
+    sim.runReady();
+
+    // Close wins: the instance is never published, and its row is left for the voters
+    assertEquals(List.of(), recorder.events);
+    assertTrue(closed.get().isDone() && !closed.get().isCompletedExceptionally());
+    assertTrue(established.isCompletedExceptionally());
+    assertNull(node.currentNodeId());
+    List<String> rows = store.nodeIdsOwnedBy("B");
+    assertEquals(1, rows.size(), "the insert committed");
+    assertFalse(node.isCurrent(rows.get(0)));
+    advanceSeconds(10);
+    assertEquals("DELETED", store.status(rows.get(0)));
+    assertEquals(List.of(), recorder.events);
   }
 
   @Test

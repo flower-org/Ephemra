@@ -136,7 +136,8 @@ public class HeartbeatFlow {
         if (node.established(instance)) {
           return PAUSE;
         } else {
-          // The node failed meanwhile: the instance is never exposed, and its row is left for voters to delete
+          // The node was closed, or failed, meanwhile: the instance is never exposed, and its row is left for
+          // voters to delete
           return stop(node, END);
         }
       }

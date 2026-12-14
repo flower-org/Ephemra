@@ -61,6 +61,11 @@ public final class NodeRuntime implements EphemeralNode {
 
   /** Why the node failed, if it did; see {@link #failed}. Set once, under this object's lock. */
   @Nullable private volatile Throwable failure;
+  /**
+   * Set by {@link #close()} under this object's lock, before the close signal: decides close against publication.
+   * Once set, no instance is published.
+   */
+  private boolean closeRequested;
   /** Completes once a failed node's wrap-up is done and the listener is told; see {@link #failed}. */
   @Nullable private volatile CompletableFuture<Void> failureHandled;
   /**
@@ -226,6 +231,10 @@ public final class NodeRuntime implements EphemeralNode {
 
   @Override
   public CompletableFuture<Void> close() {
+    synchronized (this) {
+      closeRequested = true;
+    }
+    // Outside the lock: the Flows may handle the signal right away, on this thread
     closeSignal.complete(null);
     return CompletableFuture.allOf(flows.toArray(new CompletableFuture<?>[0]))
         .thenCompose(
@@ -409,13 +418,15 @@ public final class NodeRuntime implements EphemeralNode {
   }
 
   /**
-   * Publishes {@code instance} as established, and tells the listener.
+   * Publishes {@code instance} as established, and tells the listener. Close and failure are decided under the same
+   * lock: whichever comes first wins. Once the node is closed or failed, nothing is published.
    *
-   * @return false if the node has failed: the instance isn't published, and its id is never exposed
+   * @return false if the node was closed or failed first: the instance isn't published, its id is never exposed,
+   *     and its row is left for voters to delete
    */
   boolean established(EphemeralNodeInstance instance) {
     synchronized (this) {
-      if (failure != null) {
+      if (failure != null || closeRequested) {
         return false;
       }
       current = instance;

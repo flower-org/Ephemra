@@ -90,7 +90,8 @@ leadership.close();
   but for locks and leadership, fence the resource itself: fence acquisitions on the instance with
   `MySqlEphemraStore.fence(tx, nodeId)`, and uses on the claim; see
   [Guarantees and fencing](docs/design.md#guarantees-and-fencing).
-- `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then delete its row. It
+- `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then delete its row. After
+  `close()`, no new instance is established, not even one whose insert has just succeeded. It
   doesn't shut down the engine or close the pool.
 - Keep an entity's status in step with its nodes only from the insert and delete hooks: every insert and delete
   of an entity's nodes also writes its `ephemeral_entity` row, so concurrent ones are serialized, also across

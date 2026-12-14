@@ -66,7 +66,9 @@ public interface EphemeralNode {
 
   /**
    * Stops this node: if an instance is established, the listener is told it's {@link LossReason#CLOSED lost}. The
-   * row is left in the database for voting nodes to delete.
+   * row is left in the database for voting nodes to delete. Close wins over an instance not yet published, even if
+   * its insert has already succeeded: it's never established, {@code onEstablished} isn't called for it, and
+   * {@link #established()} fails.
    *
    * @return completes once the node has stopped, after the listener's wrap-up; fails if the node had failed (see
    *     {@link EphemeralNodeListener#onFailed})

@@ -14,7 +14,7 @@ import java.util.concurrent.CompletableFuture;
  * before the work is done.
  */
 public interface EphemeralNodeListener {
-  /** A new node {@code nodeId} is established and being heartbeated. */
+  /** A new node {@code nodeId} is established and being heartbeated. Never called once the node is closed. */
   default void onEstablished(String nodeId) {}
 
   /**
