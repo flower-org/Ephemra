@@ -317,6 +317,61 @@ A loss hook is best effort. An instance is often lost because the database is un
 the hook fails or times out. Cleanup that must happen belongs in a delete hook, which voting nodes run when they
 delete the instance's row.
 
+## Guarantees and fencing
+
+What Ephemra guarantees:
+
+- A node's row is deleted only by a quorum of live voting nodes, at most once, and its delete hook commits
+  exactly once, atomically with the delete.
+- A node gives an instance up locally, at its loss deadline, at least `safetyMargin` before any voting node can
+  delete it, as long as the node's process keeps running.
+- A heartbeat can't revive a deleted instance, and Ephemra never reports an instance established past its
+  deadline.
+
+What it can't guarantee on its own is mutual exclusion: **at most one process acting as the owner of a lock or
+of leadership**. A process can be paused at any time, by a long GC pause or a frozen VM. After resuming, its
+application threads may act before its `HeartbeatFlow` reports the loss. Meanwhile, voting nodes may have
+deleted its instance, and another process may hold the lock. No local check closes that window. Instead:
+
+- **Check locally, right before acting**: `EphemeralNode.isCurrent(nodeId)` is false once the instance's local
+  deadline has passed, even before the loss is reported, and `remainingValidity()` tells how long is left. This
+  narrows the window, but the process may still be paused right after the check.
+- **Fence the resource**: make every protected operation conditional on still holding it, where the resource
+  is. Ephemra doesn't implement locks or leader election; it provides the pieces to fence them.
+
+For resources in the same database, claim rows fence reliably:
+
+```sql
+CREATE TABLE resource_claim (
+  resource_id    VARCHAR(64) NOT NULL PRIMARY KEY,
+  owner_node_id  VARCHAR(64) NULL,                  -- an ephemeral node's instance id, or NULL if free
+  generation     BIGINT      NOT NULL,              -- incremented by every takeover: a fencing token
+  use_count      BIGINT      NOT NULL DEFAULT 0     -- changed by every protected operation
+) ENGINE = InnoDB;
+
+-- Acquire, as instance :me
+UPDATE resource_claim SET owner_node_id = :me, generation = generation + 1
+ WHERE resource_id = :id AND owner_node_id IS NULL;
+
+-- In the transaction of every protected operation: must update 1 row, else roll back
+UPDATE resource_claim SET use_count = use_count + 1
+ WHERE resource_id = :id AND owner_node_id = :me AND generation = :generation;
+
+-- In the delete hook, for the deleted instance :deleted
+UPDATE resource_claim SET owner_node_id = NULL WHERE owner_node_id = :deleted;
+```
+
+An old owner's operation and the takeover's release both write the same claim row. On a single server its lock
+serializes them; on Galera, certification fails one of them. So they can't both commit. The protected update
+must change the row, as `use_count` does: on Galera, an update that changes nothing isn't certified.
+
+The delete hook guarantees a dead owner's claims are freed. Freeing them on loss too, in `onLost` or a loss
+hook, frees them sooner, but only as a best effort.
+
+For external resources, pass the `generation` along as a fencing token, so the external system can reject
+operations from older generations. Instance ids are random UUIDs, not ordered: they identify an owner, but
+can't serve as tokens.
+
 ## Single server vs Galera
 
 The protocol is the same on both. What differs is how the database behaves underneath.

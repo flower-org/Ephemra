@@ -152,7 +152,20 @@ public final class NodeRuntime implements EphemeralNode {
   @Nullable
   public String currentNodeId() {
     EphemeralNodeInstance instance = current;
-    return instance == null ? null : instance.nodeId;
+    // The deadline decides: the loss may not have been handled yet, e.g. right after the process was frozen
+    return instance != null && remainingNanos(instance) > 0 ? instance.nodeId : null;
+  }
+
+  @Override
+  public boolean isCurrent(String nodeId) {
+    return nodeId.equals(currentNodeId());
+  }
+
+  @Override
+  public Duration remainingValidity() {
+    EphemeralNodeInstance instance = current;
+    long remaining = instance == null ? 0 : remainingNanos(instance);
+    return remaining > 0 ? Duration.ofNanos(remaining) : Duration.ZERO;
   }
 
   @Override

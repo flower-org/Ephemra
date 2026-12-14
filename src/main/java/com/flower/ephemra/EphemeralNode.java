@@ -1,5 +1,6 @@
 package com.flower.ephemra;
 
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import javax.annotation.Nullable;
 
@@ -8,10 +9,14 @@ import javax.annotation.Nullable;
  *
  * <p>It's a sequence of instances, each a row with a new id. Ephemra establishes one and heartbeats it. When
  * anything goes wrong, the instance is lost: the {@link EphemeralNodeListener} is told, and Ephemra starts anew
- * with a new one. A lost instance is never revived, since voting nodes may already have acted on its expiry.
+ * with a new one. A lost instance is never revived, since voting nodes may already have deleted it.
  *
- * <p>A voting node also runs an expiry sweep: it marks other nodes that stopped heartbeating, and expires them once
+ * <p>A voting node also runs an expiry sweep: it marks other nodes that stopped heartbeating, and deletes them once
  * a quorum of live voting nodes agrees. Each voting node has one vote.
+ *
+ * <p>Ephemra can't stop a paused process (a long GC pause, a frozen VM) from acting on an instance it has already
+ * lost, before the listener is told: protect resources with fencing; see "Guarantees and fencing" in
+ * docs/design.md. {@link #isCurrent} narrows that window, but can't close it.
  */
 public interface EphemeralNode {
   /** The entity that owns this node, e.g. a process or a service instance. */
@@ -20,9 +25,25 @@ public interface EphemeralNode {
   /** Whether this node votes on expiring other nodes. */
   boolean voting();
 
-  /** The id of the currently established instance, or null while (re-)establishing or after close. */
+  /**
+   * The id of the currently established instance; null while (re-)establishing, after close, or once its local
+   * loss deadline has passed. From then on voting nodes may delete it at any time, even if the loss hasn't been
+   * reported yet, e.g. right after the process was frozen.
+   */
   @Nullable
   String currentNodeId();
+
+  /**
+   * Whether {@code nodeId} is the currently established instance, within its local loss deadline. Check it right
+   * before acting as that instance; it doesn't replace fencing, since the process may be paused right after.
+   */
+  boolean isCurrent(String nodeId);
+
+  /**
+   * How long the current instance stays valid locally if no further heartbeat succeeds: the time left to its
+   * local loss deadline. Zero while no instance is established, or once the deadline has passed.
+   */
+  Duration remainingValidity();
 
   /**
    * Completes with the id of the currently established instance, or of the next one to be established. Fails if

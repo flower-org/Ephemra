@@ -65,6 +65,10 @@ leadership.close();
   it was deleted), the listener's `onLost` runs, Ephemra waits for its wrap-up (at most `wrapUpTimeout`), and
   then establishes a new instance with a new id. A lost instance is never revived. `onEstablished` and
   `onLost` alternate, one pair per instance.
+- A paused process (a long GC pause, a frozen VM) may act on an instance it has already lost before its
+  listener is told. `isCurrent(nodeId)` and `remainingValidity()` check the local deadline right before acting,
+  but for locks and leadership, fence the resource itself; see
+  [Guarantees and fencing](docs/design.md#guarantees-and-fencing).
 - `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then delete its row. It
   doesn't shut down the engine or close the pool.
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT

@@ -495,6 +495,32 @@ public class EphemraSimulationTest {
   }
 
   @Test
+  void aFrozenNodesInstanceIsntCurrentPastItsDeadlineBeforeTheLossIsReported() {
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    assertTrue(node.isCurrent(first));
+    // The last successful heartbeat was sent at 2s; the deadline is at 2 + (N - safetyMargin) = 6s
+    assertEquals(Duration.ofMillis(3800), node.remainingValidity());
+
+    // Frozen past the deadline: the loss isn't reported yet, but the instance isn't current any more
+    a.crash();
+    advanceSeconds(4);
+    assertEquals(List.of("established " + first), recorder.events);
+    assertFalse(node.isCurrent(first));
+    assertNull(node.currentNodeId());
+    assertEquals(Duration.ZERO, node.remainingValidity());
+
+    // On resume the loss is reported, and the node continues with a new instance
+    a.resume();
+    assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events.subList(0, 2));
+    assertTrue(node.isCurrent(recorder.last()));
+  }
+
+  @Test
   void anInsertHandledAfterTheLossDeadlineIsntEstablished() {
     SimProcess a = new SimProcess("A");
     a.connection.holdInserts = true;
