@@ -8,6 +8,7 @@ import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.LostNode;
+import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.DeleteRequest;
 import java.time.Clock;
@@ -21,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -51,12 +53,20 @@ public final class NodeRuntime implements EphemeralNode {
   private final EphemeralNodeListener listener;
   private final Consumer<Anomaly> anomalyListener;
 
-  /** Why the node failed, if it did; see {@link #failed}. */
+  /** Why the node failed, if it did; see {@link #failed}. Set once, under this object's lock. */
   @Nullable private volatile Throwable failure;
+  /** Completes once a failed node's wrap-up is done and the listener is told; see {@link #failed}. */
+  @Nullable private volatile CompletableFuture<Void> failureHandled;
+  /**
+   * Listener callbacks, queued under this object's lock in the order of the state changes they report, and run one
+   * at a time outside it, so application code never runs under the lock; see {@link #notifyListener}.
+   */
+  private final Queue<Runnable> notifications = new ConcurrentLinkedQueue<>();
+  private final AtomicBoolean notifying = new AtomicBoolean();
 
   /** Completed by {@link #close()}; the node's Flows watch it on their event buses. */
   final CompletableFuture<Void> closeSignal = new CompletableFuture<>();
-  /** Futures of the node's Flows; see {@link #close()}. */
+  /** Futures that complete once a Flow has ended and its supervision has run; see {@link #trackFlow}. */
   private final Queue<CompletableFuture<?>> flows = new ConcurrentLinkedQueue<>();
 
   @Nullable private volatile EphemeralNodeInstance current;
@@ -187,11 +197,13 @@ public final class NodeRuntime implements EphemeralNode {
   @Override
   public CompletableFuture<Void> close() {
     closeSignal.complete(null);
-    List<CompletableFuture<?>> ended = new ArrayList<>();
-    for (CompletableFuture<?> flow : flows) {
-      ended.add(flow.handle((result, error) -> null));
-    }
-    return CompletableFuture.allOf(ended.toArray(new CompletableFuture<?>[0]))
+    return CompletableFuture.allOf(flows.toArray(new CompletableFuture<?>[0]))
+        .thenCompose(
+            v -> {
+              // Seen after supervision ran: the Flows' stages complete only then
+              CompletableFuture<Void> handled = failureHandled;
+              return handled == null ? CompletableFuture.completedFuture(null) : handled;
+            })
         .thenCompose(
             v -> {
               Throwable failed = failure;
@@ -212,37 +224,43 @@ public final class NodeRuntime implements EphemeralNode {
   }
 
   /**
-   * Keeps a Flow's future, so {@link #close()} can wait for it, and supervises the Flow: a Flow ends only after close
-   * is requested, and never with an exception. One that ends otherwise fails the node; see {@link #failed}.
+   * Supervises a Flow, and keeps it for {@link #close()}: a Flow ends only after close is requested, and never with
+   * an exception. One that ends otherwise fails the node; see {@link #failed}. {@code close()} waits for the stage
+   * that completes after this supervision, so it sees a failure that it records.
    */
   public void trackFlow(String flowName, CompletableFuture<?> flow) {
-    flows.add(flow);
-    CompletableFuture<?> unused =
-        flow.whenComplete(
+    flows.add(
+        flow.handle(
             (result, error) -> {
               if (error != null || !closing()) {
                 failed(flowName, error);
               }
-            });
+              return null;
+            }));
   }
 
   /**
-   * One of the node's Flows ended unexpectedly: the node fails closed. It stops, its instance is lost ({@link
-   * LossReason#FAILED}) so its id is no longer current, a voting node stops voting, {@link #established()} and
-   * {@link #close()} fail, and the listener is told.
+   * One of the node's Flows ended unexpectedly: the node fails closed. The failure is recorded first, so no instance
+   * is established after it. The node stops, and a voting node stops voting. An established instance is lost
+   * ({@link LossReason#FAILED}), so its id is no longer current, and its wrap-up runs. Once that wrap-up is done,
+   * under the same {@link WrapUpTimeoutPolicy} as any loss, the listener's {@code onFailed} is called, and
+   * {@link #close()} completes, failing with the cause.
    */
   private void failed(String flowName, @Nullable Throwable error) {
     Throwable cause =
         error == null
             ? new IllegalStateException(flowName + " ended without close")
             : error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+    CompletableFuture<Void> handled = new CompletableFuture<>();
     EphemeralNodeInstance instance;
     synchronized (this) {
       if (failure != null) {
         return;
       }
       failure = cause;
+      failureHandled = handled;
       instance = current;
+      nextEstablished.completeExceptionally(cause);
     }
     LOGGER.log(
         Level.SEVERE,
@@ -251,17 +269,18 @@ public final class NodeRuntime implements EphemeralNode {
     // Stops the other Flow
     closeSignal.complete(null);
     votingNow(false);
-    if (instance != null) {
-      CompletableFuture<Void> unusedWrapUp = lost(instance, LossReason.FAILED);
-    }
-    synchronized (this) {
-      nextEstablished.completeExceptionally(cause);
-    }
-    try {
-      listener.onFailed(cause);
-    } catch (RuntimeException e) {
-      LOGGER.log(Level.WARNING, "Ephemra listener onFailed failed", e);
-    }
+    CompletableFuture<Void> wrapUp =
+        instance == null ? CompletableFuture.completedFuture(null) : lost(instance, LossReason.FAILED);
+    CompletableFuture<Void> waited =
+        config.wrapUpTimeoutPolicy() == WrapUpTimeoutPolicy.KEEP_WAITING
+            ? wrapUp
+            : wrapUp.copy().completeOnTimeout(null, config.wrapUpTimeout().toNanos(), TimeUnit.NANOSECONDS);
+    CompletableFuture<?> unused =
+        waited.whenComplete(
+            (v, e) -> {
+              notifyListener("onFailed", () -> listener.onFailed(cause));
+              handled.complete(null);
+            });
   }
 
   // ---------------------------------------------------------------- for the Flows
@@ -321,66 +340,87 @@ public final class NodeRuntime implements EphemeralNode {
     lastLiveVoters = Set.copyOf(voters);
   }
 
-  void established(EphemeralNodeInstance instance) {
+  /**
+   * Publishes {@code instance} as established, and tells the listener.
+   *
+   * @return false if the node has failed: the instance isn't published, and its id is never exposed
+   */
+  boolean established(EphemeralNodeInstance instance) {
     synchronized (this) {
+      if (failure != null) {
+        return false;
+      }
       current = instance;
       nextEstablished.complete(instance);
+      enqueueNotification("onEstablished", () -> listener.onEstablished(instance.nodeId));
     }
-    try {
-      listener.onEstablished(instance.nodeId);
-    } catch (RuntimeException e) {
-      LOGGER.log(Level.WARNING, "Ephemra listener onEstablished failed", e);
-    }
+    drainNotifications();
+    return true;
   }
 
   /**
-   * Marks {@code instance} lost, tells the listener, and runs the loss hook.
+   * Marks {@code instance} lost, tells the listener, and runs the loss hook. An instance is lost once: losing it
+   * again, e.g. when the node failed and its other Flow closes it too, returns the same wrap-up.
    *
    * @return the wrap-up: the listener's, and the loss hook's transaction; never fails
    */
   CompletableFuture<Void> lost(EphemeralNodeInstance instance, LossReason reason) {
+    CompletableFuture<Void> listenerWrapUp = new CompletableFuture<>();
+    CompletableFuture<Void> lossHookDone = new CompletableFuture<>();
+    CompletableFuture<Void> wrapUp;
     synchronized (this) {
-      if (instance.ended.isDone()) {
-        // Already lost: the node failed, and its Flow is closing the instance too
-        return CompletableFuture.completedFuture(null);
+      CompletableFuture<Void> earlier = instance.wrapUp;
+      if (earlier != null) {
+        return earlier;
       }
+      wrapUp = CompletableFuture.allOf(listenerWrapUp, lossHookDone);
+      instance.wrapUp = wrapUp;
       current = null;
       // Before completing instance.ended, so whoever wakes on it gets the future for the next instance
       Throwable failed = failure;
       nextEstablished = failed == null ? new CompletableFuture<>() : CompletableFuture.failedFuture(failed);
       instance.ended.complete(reason);
+      enqueueNotification("onLost", () -> tellListenerLost(instance, reason, listenerWrapUp));
     }
     if (reason != LossReason.CLOSED) {
       LOGGER.warning("Ephemra: lost " + instance + " of " + ownerEntityId + " (" + reason + ")");
     }
-    CompletableFuture<Void> listenerWrapUp = tellListenerLost(instance, reason);
-    if (lossHookRunner != null) {
-      CompletableFuture<Void> lossHook =
-          runLossHook(lossHookRunner, new LostNode(instance.nodeId, ownerEntityId, voting, reason));
-      return CompletableFuture.allOf(listenerWrapUp, lossHook);
+    drainNotifications();
+    Function<LostNode, CompletableFuture<Void>> runner = lossHookRunner;
+    if (runner != null) {
+      CompletableFuture<?> unused =
+          runLossHook(runner, new LostNode(instance.nodeId, ownerEntityId, voting, reason))
+              .thenRun(() -> lossHookDone.complete(null));
     } else {
-      return listenerWrapUp;
+      lossHookDone.complete(null);
     }
+    return wrapUp;
   }
 
-  private CompletableFuture<Void> tellListenerLost(EphemeralNodeInstance instance, LossReason reason) {
+  /** Calls {@code onLost}, and completes {@code wrapUp} when the listener's wrap-up is done, successfully or not. */
+  private void tellListenerLost(
+      EphemeralNodeInstance instance, LossReason reason, CompletableFuture<Void> wrapUp) {
+    CompletableFuture<Void> listenerWrapUp;
     try {
-      CompletableFuture<Void> wrapUp = listener.onLost(instance.nodeId, reason);
-      if (wrapUp == null) {
-        return CompletableFuture.completedFuture(null);
-      }
-      // A failed wrap-up is over too, but its failure is reported
-      return wrapUp.handle(
-          (v, error) -> {
-            if (error != null) {
-              LOGGER.log(Level.WARNING, "Ephemra listener onLost wrap-up of " + instance + " failed", error);
-            }
-            return null;
-          });
+      listenerWrapUp = listener.onLost(instance.nodeId, reason);
     } catch (RuntimeException e) {
       LOGGER.log(Level.WARNING, "Ephemra listener onLost failed", e);
-      return CompletableFuture.completedFuture(null);
+      wrapUp.complete(null);
+      return;
     }
+    if (listenerWrapUp == null) {
+      wrapUp.complete(null);
+      return;
+    }
+    // A failed wrap-up is over too, but its failure is reported
+    CompletableFuture<?> unused =
+        listenerWrapUp.whenComplete(
+            (v, error) -> {
+              if (error != null) {
+                LOGGER.log(Level.WARNING, "Ephemra listener onLost wrap-up of " + instance + " failed", error);
+              }
+              wrapUp.complete(null);
+            });
   }
 
   private CompletableFuture<Void> runLossHook(
@@ -402,10 +442,40 @@ public final class NodeRuntime implements EphemeralNode {
 
   void attemptFailed(Throwable error) {
     warn("establishing a node failed; retrying", error);
-    try {
-      listener.onAttemptFailed(error);
-    } catch (RuntimeException e) {
-      LOGGER.log(Level.WARNING, "Ephemra listener onAttemptFailed failed", e);
+    notifyListener("onAttemptFailed", () -> listener.onAttemptFailed(error));
+  }
+
+  /** Queues a listener callback, and runs the queue; see {@link #notifications}. */
+  private void notifyListener(String callback, Runnable call) {
+    synchronized (this) {
+      enqueueNotification(callback, call);
+    }
+    drainNotifications();
+  }
+
+  /** Called under this object's lock, so callbacks are queued in the order of the state changes they report. */
+  private void enqueueNotification(String callback, Runnable call) {
+    notifications.add(
+        () -> {
+          try {
+            call.run();
+          } catch (RuntimeException e) {
+            LOGGER.log(Level.WARNING, "Ephemra listener " + callback + " failed", e);
+          }
+        });
+  }
+
+  /** Runs queued callbacks one at a time, on whichever thread gets to it, outside this object's lock. */
+  private void drainNotifications() {
+    while (!notifications.isEmpty() && notifying.compareAndSet(false, true)) {
+      try {
+        Runnable next;
+        while ((next = notifications.poll()) != null) {
+          next.run();
+        }
+      } finally {
+        notifying.set(false);
+      }
     }
   }
 

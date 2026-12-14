@@ -135,8 +135,12 @@ public class HeartbeatFlow {
       // The deadline decides, not the wait's timeout: the result may be handled late, e.g. after a freeze
       if (error == null && node.remainingNanos(instance) > 0) {
         failures.setOutValue(0);
-        node.established(instance);
-        return PAUSE;
+        if (node.established(instance)) {
+          return PAUSE;
+        } else {
+          // The node failed meanwhile: the instance is never exposed, and its row is left for voters to delete
+          return stop(node, END);
+        }
       }
       if (error == null) {
         // Voting nodes may already have deleted the row; if not, they will

@@ -1082,6 +1082,49 @@ public class EphemraSimulationTest {
   }
 
   @Test
+  void aFailedNodeWaitsForTheLostInstancesWrapUpBeforeOnFailedAndClose() {
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    CompletableFuture<Void> wrapUp = new CompletableFuture<>();
+    recorder.wrapUp = id -> wrapUp;
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+    CompletableFuture<Void> flow = new CompletableFuture<>();
+    node.trackFlow("SomeFlow", flow);
+
+    advanceSeconds(1.5);
+    flow.completeExceptionally(new IllegalStateException("boom"));
+    CompletableFuture<Void> closed = node.close();
+    advanceSeconds(20);
+    // Lost once, and the id is invalid at once; but with KEEP_WAITING, the restart notification and close() wait
+    assertEquals(List.of("established " + first, "lost " + first + " FAILED"), recorder.events);
+    assertNull(node.currentNodeId());
+    assertTrue(recorder.nodeFailures.isEmpty());
+    assertFalse(closed.isDone());
+
+    wrapUp.complete(null);
+    sim.runReady();
+    assertEquals(1, recorder.nodeFailures.size());
+    assertTrue(closed.isCompletedExceptionally());
+  }
+
+  @Test
+  void closeReportsAFailureOfTheLastFlowToEnd() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime node = a.node(new Recorder());
+    CompletableFuture<Void> flow = new CompletableFuture<>();
+    node.trackFlow("SomeFlow", flow);
+    advanceSeconds(1.5);
+
+    CompletableFuture<Void> closed = node.close();
+    sim.runReady();
+    // The node's heartbeat Flow has ended; the last Flow fails during shutdown
+    flow.completeExceptionally(new IllegalStateException("boom"));
+    sim.runReady();
+    assertTrue(closed.isCompletedExceptionally(), "close sees the failure that supervision recorded");
+  }
+
+  @Test
   void closingANodeStopsOnlyThatNode() {
     SimProcess a = new SimProcess("A");
     NodeRuntime va = a.voter();

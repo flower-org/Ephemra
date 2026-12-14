@@ -9,7 +9,9 @@ import java.util.concurrent.CompletableFuture;
  * a wrap-up outlasts {@link EphemraConfig#wrapUpTimeout()} under {@link WrapUpTimeoutPolicy#CONTINUE}. Scope
  * wrap-up work to the lost instance's id anyway, so it can't touch what the next instance does.
  *
- * <p>Called on a Flower thread. Methods must not block; they may return before the work is done.
+ * <p>Callbacks are made one at a time, in the order of the node's state changes, e.g. never {@code onLost} before
+ * the {@code onEstablished} it ends, though not always on the same thread. Methods must not block; they may return
+ * before the work is done.
  */
 public interface EphemeralNodeListener {
   /** A new node {@code nodeId} is established and being heartbeated. */
@@ -35,9 +37,11 @@ public interface EphemeralNodeListener {
 
   /**
    * The node failed and is stopped, e.g. on an exception a store threw where it should have returned a failed
-   * future. An established instance is lost first ({@link LossReason#FAILED}); {@link EphemeralNode#established()}
-   * and {@link EphemeralNode#close()} fail with {@code error}. A voting node stops voting. Start a new node to
-   * continue. Called once.
+   * future. A voting node stops voting, and no instance is established after the failure. An established instance
+   * is lost first ({@link LossReason#FAILED}), and this is called only once its wrap-up is done, under the same
+   * {@link EphemraConfig#wrapUpTimeoutPolicy()} as any loss, so a replacement node started from here doesn't
+   * overlap it. {@link EphemeralNode#established()} fails with {@code error}, and {@link EphemeralNode#close()}
+   * too, once this has been called. Start a new node to continue. Called once.
    */
   default void onFailed(Throwable error) {}
 }

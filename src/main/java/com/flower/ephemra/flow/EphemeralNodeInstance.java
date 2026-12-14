@@ -2,6 +2,7 @@ package com.flower.ephemra.flow;
 
 import com.flower.ephemra.LossReason;
 import java.util.concurrent.CompletableFuture;
+import javax.annotation.Nullable;
 
 /**
  * One instance of an ephemeral node: a row with its own id, heartbeated by the node's {@link HeartbeatFlow} until
@@ -15,6 +16,8 @@ final class EphemeralNodeInstance {
   final String nodeId;
   /** Completes when the instance is lost; it must not be relied on after that. */
   final CompletableFuture<LossReason> ended = new CompletableFuture<>();
+  /** Its wrap-up once it's lost: one per instance, however often the loss is reported. Guarded by the NodeRuntime. */
+  @Nullable CompletableFuture<Void> wrapUp;
 
   /** Monotonic send time of the last heartbeat (or insert) that succeeded. */
   private long lastSuccessSentNanos;
