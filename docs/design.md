@@ -366,9 +366,11 @@ closed; see its diagram in [flows/HeartbeatFlow.md](flows/HeartbeatFlow.md).
 - `START` starts the node's `ExpirySweepFlow` as a child Flow (`@FlowFactory`) if the node is voting.
 - `ESTABLISH` inserts a new instance and waits for it, at most `N - safetyMargin`; on failure, `BACKOFF`
   waits before the next attempt.
-- `HEARTBEAT` sends the heartbeat and waits with `next(time to deadline)` for it or the close signal. If the
-  deadline passes first, the instance is given up while the query is still in flight, so a hung connection
-  can't delay the decision. Ephemra doesn't rely on query timeouts for this.
+- `HEARTBEAT` sends the heartbeat and waits with `next(min(H, time to deadline))` for it or the close signal.
+  An attempt that doesn't complete within `H`, e.g. on a stuck connection, is abandoned and retried at once,
+  likely on another pooled connection, so one hung query can't use up the whole deadline. If the deadline passes
+  first, the instance is given up while the query is still in flight, so a hung connection can't delay the
+  decision. Ephemra doesn't rely on query timeouts for this.
 - `PAUSE` never sleeps past the deadline, and wakes on close.
 - On a loss, `EPHEMERAL_NODE_LOST` tells the listener and waits for its wrap-up, at most `wrapUpTimeout`, before
   `ESTABLISH` starts anew. Each instance's loss is a future, which `ExpirySweepFlow` watches.
@@ -488,6 +490,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 |----------|---------|
 | A process crashes | Its nodes' versions stop changing; after `N`, voters mark them; once `Q` marks match, one voter deletes each and runs the hook. |
 | A process pauses (GC, VM freeze) longer than `N` | Its instances are deleted; on resume their local deadlines have passed, so each node reports a loss and establishes a new instance. |
+| A heartbeat hangs | It's abandoned after `H` and retried at once; the instance is lost only if no heartbeat succeeds before the local deadline. |
 | A node can't reach the database | It reports its instance lost at its local deadline, retries establishing new ones with backoff, and succeeds once the database is back. |
 | Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is deleted by voters. |
 | A node heartbeats while being deleted | Either the heartbeat commits first (version changes, the delete matches no row) or the delete commits first (the heartbeat matches no row). Never both. |

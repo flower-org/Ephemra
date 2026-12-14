@@ -202,10 +202,13 @@ public class HeartbeatFlow {
     return onCloseWithInstance(node, fired.get(), lossReason, EPHEMERAL_NODE_LOST);
   }
 
-  /** Sends a heartbeat and waits for it, at most until the local loss deadline. */
+  /**
+   * Sends a heartbeat and waits for it at most {@code H}, and never past the local loss deadline: an attempt that
+   * hangs, e.g. on a stuck connection, is retried rather than allowed to use up the whole deadline.
+   */
   @StepFunction(
       transit = "AFTER_HEARTBEAT",
-      note = "Heartbeat; wait for it, the deadline or close, whichever comes first")
+      note = "Heartbeat; wait for it at most H, never past the deadline; or close")
   static CompletableFuture<Optional<CompletableFuture<?>>> HEARTBEAT(
       @In NodeRuntime node,
       @In EphemeralNodeInstance instance,
@@ -216,7 +219,8 @@ public class HeartbeatFlow {
     inFlight.setOutValue(new Heartbeat(heartbeat, sentNanos));
     bus.register(heartbeat);
     // If the deadline has already passed, this times out right away
-    return bus.next(NodeRuntime.nanos(node.remainingNanos(instance)));
+    long attemptNanos = Math.min(node.config.heartbeatInterval().toNanos(), node.remainingNanos(instance));
+    return bus.next(NodeRuntime.nanos(attemptNanos));
   }
 
   @TransitFunction
@@ -228,6 +232,7 @@ public class HeartbeatFlow {
       @EventBus FlowEventBus bus,
       @Out(out = Output.OPTIONAL) OutPrm<LossReason> lossReason,
       @StepRef(note = "heartbeat updated the node, or failed: keep going") Transition PAUSE,
+      @StepRef(note = "attempt didn't complete within H, before the deadline: retry") Transition HEARTBEAT,
       @StepRef(note = "loss deadline passed, node deleted, or close requested: instance lost")
           Transition EPHEMERAL_NODE_LOST) {
     if (fired.isPresent() && fired.get() == inFlight.future()) {
@@ -255,10 +260,20 @@ public class HeartbeatFlow {
       return PAUSE;
     }
     if (fired.isEmpty()) {
-      // The local loss deadline passed before the heartbeat completed: abandon it
+      // The attempt didn't complete in time: abandon it, so its late completion can't end a later wait
       bus.unregister(inFlight.future());
-      lossReason.setOutValue(LossReason.ABANDON);
-      return EPHEMERAL_NODE_LOST;
+      if (node.remainingNanos(instance) > 0) {
+        // Only this attempt timed out: retry, likely on another connection
+        node.warn(
+            "heartbeat of " + instance.nodeId + " didn't complete within " + node.config.heartbeatInterval()
+                + "; retrying",
+            null);
+        return HEARTBEAT;
+      } else {
+        // The local loss deadline passed before a heartbeat completed
+        lossReason.setOutValue(LossReason.ABANDON);
+        return EPHEMERAL_NODE_LOST;
+      }
     }
     bus.unregister(inFlight.future());
     return onCloseWithInstance(node, fired.get(), lossReason, EPHEMERAL_NODE_LOST);

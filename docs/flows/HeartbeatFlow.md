@@ -27,7 +27,8 @@ START -->|"<b>ESTABLISH:</b> <i>started</i>"| ESTABLISH
 START .->|"<i>voting nodes</i>"| Factory:ExpirySweepFlow>Factory:ExpirySweepFlow]
 EPHEMERAL_NODE_LOST[["<b>EPHEMERAL_NODE_LOST</b><br/><i>Instance lost: tell the<br/>listener, run the loss<br/>hook; wait for both, at<br/>most wrapUpTimeout</i><br/>in: node, instance, lossReason<br/>inout: wrapUp"]]
 EPHEMERAL_NODE_LOST -->|"<b>ESTABLISH:</b> <i>wrapped</i><br/><i>up, or timed out:</i><br/><i>start anew, or end</i><br/><i>if close requested</i>"| ESTABLISH
-HEARTBEAT[["<b>HEARTBEAT</b><br/><i>Heartbeat; wait for it,<br/>the deadline or close,<br/>whichever comes first</i><br/>in: node, instance<br/>out: lossReason<br/>inout: inFlight"]]
+HEARTBEAT[["<b>HEARTBEAT</b><br/><i>Heartbeat; wait for it<br/>at most H, never past<br/>the deadline; or close</i><br/>in: node, instance<br/>out: lossReason<br/>inout: inFlight"]]
 HEARTBEAT -->|"<b>PAUSE:</b> <i>heartbeat</i><br/><i>updated the node, or</i><br/><i>failed: keep going</i>"| PAUSE
+HEARTBEAT -->|"<b>HEARTBEAT:</b> <i>attempt</i><br/><i>didn't complete</i><br/><i>within H, before</i><br/><i>the deadline: retry</i>"| HEARTBEAT
 HEARTBEAT -->|"<b>EPHEMERAL_NODE_LOST:</b><br/><i>loss deadline passed,</i><br/><i>node deleted, or close</i><br/><i>requested: instance lost</i>"| EPHEMERAL_NODE_LOST
 ```

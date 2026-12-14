@@ -468,6 +468,26 @@ public class EphemraSimulationTest {
   }
 
   @Test
+  void aHungHeartbeatIsRetriedBeforeTheDeadline() {
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = b.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    // The heartbeat at 3s hangs, like a stuck connection. It's abandoned after H, at 4s, and the retry goes
+    // through, well before the loss deadline at 2 + (N - safetyMargin) = 6s
+    b.connection.heartbeatsToHang.set(1);
+    long version = store.row(first).version;
+    advanceSeconds(6);
+
+    assertEquals(List.of("established " + first), recorder.events);
+    assertEquals(first, node.currentNodeId());
+    assertTrue(store.row(first).version > version + 3, "the node keeps heartbeating");
+  }
+
+  @Test
   void heartbeatsCompletingAfterTheDeadlineDontDisturbTheNode() {
     new SimProcess("A").voter();
     SimProcess b = new SimProcess("B");

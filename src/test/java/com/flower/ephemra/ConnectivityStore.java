@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Wraps a store so one process's database connection can be cut, made to hang, slowed down, and restored. */
 final class ConnectivityStore<TX> implements EphemraStore<TX> {
@@ -15,6 +16,8 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   volatile boolean connected = true;
   /** Queries never complete, like a hung connection. */
   volatile boolean hang;
+  /** How many of the next heartbeats never complete, like a connection that got stuck. */
+  final AtomicInteger heartbeatsToHang = new AtomicInteger();
   /** Heartbeats are held until {@link #releaseHeartbeats()}, like a very slow connection. */
   volatile boolean holdHeartbeats;
   private final List<Runnable> heldHeartbeats = new ArrayList<>();
@@ -42,6 +45,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
 
   @Override
   public CompletableFuture<Boolean> heartbeat(String nodeId, Instant now) {
+    if (heartbeatsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+      return new CompletableFuture<>();
+    }
     if (holdHeartbeats) {
       CompletableFuture<Boolean> late = new CompletableFuture<>();
       synchronized (heldHeartbeats) {
