@@ -239,7 +239,6 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-07 | 🟠 Medium-high · partial | Failure during an existing wrap-up can notify a restart too early |
 | EPH-08 | 🟠 Medium-high | Abandoned database operations can accumulate |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
 | EPH-10 | 🟠 Medium | Delete hook invocation is not exactly once |
@@ -247,34 +246,6 @@ These are the findings I would prioritize.
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
-
-## EPH-07. Failure during an existing wrap-up can notify a restart too early
-
-**Partially resolved in `9155ead`.** `established(instance)` now rejects publication after failure,
-`trackFlow()` stores the supervised stage, and repeated calls to `lost()` share one wrap-up.
-The new tests cover failure **before** loss. The reverse order still matters.
-
-### Failure after loss has started
-
-`NodeRuntime.lost()` stores `instance.wrapUp` and clears `current` before cleanup completes.
-If another Flow fails now, `failed()` sees `current == null` and substitutes a completed future.
-Even with `KEEP_WAITING`, `onFailed` can restart the node while the old `onLost` future is
-pending. The heartbeat Flow may still hold `close()` open, but that does not delay `onFailed`.
-
-**Fix:** Retain the pending wrap-up independently of `current` and reuse its existing timeout
-decision. Test by calling `lost()` with an incomplete listener future, then failing a tracked
-Flow. Require exactly one `onLost` and defer `onFailed` until cleanup completes or `CONTINUE`
-permits proceeding.
-
-### Failure can be reported as a normal close
-
-`failed()` completes `closeSignal` before calling `lost(instance, FAILED)`. On another Flower
-thread, the heartbeat Flow can handle that signal and call `lost(instance, CLOSED)` first.
-The shared wrap-up then preserves `CLOSED` for both the listener and loss hook, even though
-failure was already recorded. Reserve the loss reason under the lifecycle lock before waking
-the sibling, or have `lost()` use `FAILED` when failure already won the transition.
-
----
 
 ## EPH-08. Abandoned database operations can accumulate
 
@@ -1344,8 +1315,6 @@ That's a strong foundation.
 | P1 | `oneEarlySchedulerTickPreservesOwnerLossOrderingWithDefaultMargin` |
 | P0 | `pausedVoterCannotDeleteBeforeProcessingItsOwnLoss` |
 | P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
-| P0 | `failureDuringPendingLossWaitsForExistingWrapUp` |
-| P0 | `failureRecordedBeforeSiblingCloseReportsFailedOnce` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
 | P1 | `immediateCloseAfterStartWaitsForAllFlows` |
 | P1 | `lateEnsureEntityDoesNotStartObsoleteInsert` |
@@ -1536,9 +1505,8 @@ I would do these before adding new features.
 2. Document the `fence_count` migration and the distinction between a matched fence and a committed claim.
 3. Check voter eligibility at sweep write submission.
 4. Verify transaction rollback and pool recovery after timeouts.
-5. Preserve pending wrap-up and the winning loss reason during terminal failure (EPH-07).
-6. Correct exactly-once guarantees.
-7. Add regression simulations for those behaviors.
+5. Correct exactly-once guarantees.
+6. Add regression simulations for those behaviors.
 
 ## Phase 2 — Galera verification
 
