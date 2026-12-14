@@ -36,25 +36,14 @@ Pool pool = MySQLBuilder.pool()
 
 Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemraStore(pool), "worker-1")
     .voting(true)
-    // In the transaction that inserts each new instance, with its entity row
-    .insertHook((tx, inserted) -> tx
-        .preparedQuery("UPDATE ephemeral_entity SET status = 'ONLINE' WHERE ephemeral_entity_id = ?")
-        .execute(Tuple.of(inserted.ownerEntityId()))
-        .<Void>mapEmpty()
-        .toCompletionStage().toCompletableFuture())
-    // In the transaction that deletes a dead node, with its entity row, before the node's row is deleted
+    // In the transaction that deletes a dead node, before the node's row is deleted:
+    // your rows referencing the node, deleted together with it
     .deleteHook((tx, deleted) -> tx
-        // Your rows referencing the node, deleted together with it
         .preparedQuery("DELETE FROM job_claim WHERE node_id = ?")
         .execute(Tuple.of(deleted.nodeId()))
-        // The entity may still have another node, e.g. a new instance of the deleted one
-        .compose(v -> tx
-            .preparedQuery("UPDATE ephemeral_entity SET status = 'OFFLINE' WHERE ephemeral_entity_id = ? "
-                + "AND NOT EXISTS (SELECT 1 FROM ephemeral_node "
-                + "WHERE owner_entity_id = ? AND ephemeral_node_id <> ?)")
-            .execute(Tuple.of(deleted.ownerEntityId(), deleted.ownerEntityId(), deleted.nodeId())))
         .<Void>mapEmpty()
         .toCompletionStage().toCompletableFuture())
+    // Optional: keep a status of the owner entity with insert and delete hooks; see "Owner entities" below
     .onAnomaly(anomaly -> alert(anomaly));
 
 EphemeralNode leadership = nodes.listener(new EphemeralNodeListener() {
@@ -78,7 +67,9 @@ leadership.close();
   read, mark and delete outcomes), and alert when voters stop completing ticks for a sustained period; see
   [Monitoring voting capacity](docs/design.md#monitoring-voting-capacity).
 - `start()` can be called again on the same builder; each call starts a new, independent node.
-- The owner entity id names who owns the node, e.g. the process; it can stay the same across restarts.
+- The owner entity id names who owns the node, e.g. the process; it can stay the same across restarts. It's an
+  opaque id of your application's: Ephemra stores it on the node, and never creates, checks or writes an
+  `ephemeral_entity` row for it. See [Owner entities](#owner-entities).
 - A node lives until it's closed. Whenever its current instance is lost (it couldn't heartbeat in time, or
   it was deleted), the listener's `onLost` runs, Ephemra waits for its wrap-up, and then establishes a new
   instance with a new id. A lost instance is never revived. `onEstablished` and `onLost` alternate, one pair per
@@ -93,12 +84,6 @@ leadership.close();
 - `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then delete its row. After
   `close()`, no new instance is established, not even one whose insert has just succeeded. It
   doesn't shut down the engine or close the pool.
-- Keep an entity's status in step with its nodes only from the insert and delete hooks: every insert and delete
-  of an entity's nodes also writes its `ephemeral_entity` row, so concurrent ones are serialized, also across
-  Galera members, and the loser is retried. Setting the status elsewhere, e.g. in `onEstablished`, can race with
-  them. Better still, derive it from the node rows. See [Entity membership](docs/design.md#entity-membership).
-- Upgrading from a schema without `ephemeral_entity.membership_version`: `ALTER TABLE ephemeral_entity ADD COLUMN
-  membership_version BIGINT NOT NULL DEFAULT 0`.
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT
   EXISTS` statements, if you'd rather run them from code than from the SQL file.
 - Ephemra stops waiting for a query that takes too long, but the query runs on: it keeps its connection until it
@@ -110,7 +95,7 @@ leadership.close();
   `abandonedSweepOperations()` report the counts, for metrics. See
   [Connections and timeouts](docs/design.md#connections-and-timeouts).
 - Hooks run in a transaction, on its Vert.x context, and must write through the `tx` connection they're given:
-  - `insertHook`: in the transaction that inserts each new instance, e.g. to set its entity `ONLINE`;
+  - `insertHook`: in the transaction that inserts each new instance, e.g. to set its owner entity `ONLINE`;
   - `deleteHook`: on the voting node that deletes a dead node, in the delete transaction, before the row is
     deleted, e.g. to delete your rows referencing it, or to mark its entity offline;
   - `lossHook`: on the node that lost an instance, in a transaction of its own; best effort, since the
@@ -121,6 +106,88 @@ leadership.close();
   attempt, which is retried with a new instance.
 
   Listeners run on Flower threads. None of them may block.
+
+## Owner entities
+
+`ephemeral_entity` is the base table your entities extend, and has only their id. Your application creates and
+retires entities; Ephemra only reads and writes nodes and marks. Your state goes in a table of your own, keyed by
+the same id:
+
+```sql
+CREATE TABLE worker (
+  ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY,
+  status              VARCHAR(32) NULL,
+  -- Written by every insert and delete of the worker's nodes, so that concurrent ones conflict
+  membership_version  BIGINT      NOT NULL DEFAULT 0,
+  FOREIGN KEY (ephemeral_entity_id) REFERENCES ephemeral_entity (ephemeral_entity_id)
+) ENGINE = InnoDB;
+```
+
+When you can, derive whether a worker is online from its nodes, e.g. `EXISTS (SELECT 1 FROM ephemeral_node WHERE
+owner_entity_id = ?)`: that can't go stale. To store a status instead, change it only in the insert and delete
+hooks, which run in the transactions that change the worker's nodes, and have both write the same `worker` row:
+
+```java
+.insertHook((tx, inserted) -> tx
+    .preparedQuery("UPDATE worker SET status = 'ONLINE', membership_version = membership_version + 1 "
+        + "WHERE ephemeral_entity_id = ?")
+    .execute(Tuple.of(inserted.ownerEntityId()))
+    // A retired or unknown worker: fail, so the instance isn't established; the node retries with backoff
+    .<Void>compose(rows -> rows.rowCount() == 1
+        ? Future.succeededFuture()
+        : Future.failedFuture(new IllegalStateException("no worker " + inserted.ownerEntityId())))
+    .toCompletionStage().toCompletableFuture())
+.deleteHook((tx, deleted) -> tx
+    // First, the worker's row: serializes with the worker's other inserts and deletes
+    .preparedQuery("UPDATE worker SET membership_version = membership_version + 1 WHERE ephemeral_entity_id = ?")
+    .execute(Tuple.of(deleted.ownerEntityId()))
+    // Then offline, unless the worker has another node, e.g. a new instance of the deleted one
+    .compose(v -> tx
+        .preparedQuery("UPDATE worker SET status = 'OFFLINE' WHERE ephemeral_entity_id = ? "
+            + "AND NOT EXISTS (SELECT 1 FROM ephemeral_node "
+            + "WHERE owner_entity_id = ? AND ephemeral_node_id <> ?)")
+        .execute(Tuple.of(deleted.ownerEntityId(), deleted.ownerEntityId(), deleted.nodeId())))
+    .<Void>mapEmpty()
+    .toCompletionStage().toCompletableFuture())
+```
+
+- **Why the shared row**: checking for another node isn't enough on Galera. When A and B are a worker's last two
+  nodes, deleted on different members, each delete hook can see the other's row and leave the status alone; the
+  two transactions write disjoint rows, so certification commits both, and the worker stays `ONLINE` with no node:
+  write skew. A replacement's insert racing the last delete is the same. With both hooks writing the worker's row,
+  certification commits one and aborts the other (`ER_LOCK_DEADLOCK`): a delete is retried on a later tick, an
+  insert as the node's next attempt. On a single server, the second waits for the first's row lock.
+- **Write first, then check, in the `UPDATE`**: the delete transaction's snapshot is taken before its hook, when
+  the node is locked. The check inside the `UPDATE` is a locking read, which sees changes committed since; a plain
+  `SELECT` would not. On MariaDB with `innodb_snapshot_isolation`, the first write fails with `ER_CHECKREAD`
+  instead if a concurrent change committed meanwhile, and the delete is retried the same way.
+- **A missing owner is yours to handle**: above, the insert hook fails, so a retired worker's node is never
+  established, and its delete hook updates nothing, so a dead node is still deleted. You could instead allow the
+  node, or create the worker. Ephemra never recreates it.
+- Don't change the status anywhere else, e.g. in `onEstablished`, which isn't in the insert's transaction. The
+  insert hook runs when the row is inserted, not when the instance is established. Nodes of one store should use
+  matching hooks. See [Entity membership](docs/design.md#entity-membership).
+
+### Upgrading from an earlier schema
+
+Earlier versions upserted an `ephemeral_entity` row on every insert, and kept `status` and `membership_version` on
+it. This version doesn't write the table, and works with either schema, but earlier versions don't work with the
+new one. So upgrade every node first, then move the columns to your table, keeping their data:
+
+```sql
+CREATE TABLE worker (...);  -- as above
+INSERT INTO worker (ephemeral_entity_id, status, membership_version)
+  SELECT ephemeral_entity_id, status, membership_version FROM ephemeral_entity;
+ALTER TABLE ephemeral_entity DROP COLUMN status, DROP COLUMN membership_version;
+```
+
+- Switch your hooks to `worker` in the same release as the upgrade: this version no longer writes
+  `membership_version` for them. Until every node runs it, hooks of old and new nodes write different tables and
+  don't serialize with each other; stop the nodes for the switch if that matters, or afterwards recompute the
+  status from the node rows, e.g. `UPDATE worker w SET status = IF(EXISTS (SELECT 1 FROM ephemeral_node n WHERE
+  n.owner_entity_id = w.ephemeral_entity_id), 'ONLINE', 'OFFLINE')`.
+- Without a status, just drop the two columns.
+- Rows that earlier versions created, e.g. for owners you had retired, remain; delete them if you don't want them.
 
 ## Several groups in one database
 
@@ -136,8 +203,8 @@ for (String statement : workers.createStatements()) {
 EphemeralNode node = Ephemra.node(flower, new MySqlEphemraStore(pool, workers), "worker-1").voting(true).start();
 ```
 
-Table names are validated before they're put into SQL. Delete hooks that update the entity table must use the
-group's name, e.g. `workers.entity()`.
+Table names are validated before they're put into SQL. Hooks must use the group's names, e.g. `workers.node()` in
+the delete hook's check, and your entity table should extend `workers.entity()`.
 
 ## Tests
 

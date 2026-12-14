@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -73,12 +74,6 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   /** {@code ER_NO_REFERENCED_ROW_2}: a foreign key's target doesn't exist. */
   static final int ER_NO_REFERENCED_ROW = 1452;
 
-  // Every membership change writes the entity row, in its transaction: see InsertHook
-  private static final String UPSERT_ENTITY_SQL =
-      "INSERT INTO {entity} (ephemeral_entity_id, membership_version) VALUES (?, 1) "
-          + "ON DUPLICATE KEY UPDATE membership_version = membership_version + 1";
-  private static final String BUMP_ENTITY_SQL =
-      "UPDATE {entity} SET membership_version = membership_version + 1 WHERE ephemeral_entity_id = ?";
   private static final String INSERT_NODE_SQL =
       "INSERT INTO {node} (ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at) "
           + "VALUES (?, ?, ?, 0, ?)";
@@ -117,8 +112,6 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   /** The expiry sweep, with delete hooks, and loss hooks. */
   private final Pool sweepPool;
   private final MySqlTables tables;
-  private final String upsertEntitySql;
-  private final String bumpEntitySql;
   private final String insertNodeSql;
   private final String heartbeatSql;
   private final String readEphemeralNodesSnapshotSql;
@@ -147,8 +140,6 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     this.heartbeatPool = heartbeatPool;
     this.sweepPool = sweepPool;
     this.tables = tables;
-    this.upsertEntitySql = tables.render(UPSERT_ENTITY_SQL);
-    this.bumpEntitySql = tables.render(BUMP_ENTITY_SQL);
     this.insertNodeSql = tables.render(INSERT_NODE_SQL);
     this.heartbeatSql = tables.render(HEARTBEAT_SQL);
     this.readEphemeralNodesSnapshotSql = tables.render(READ_EPHEMERAL_NODES_SNAPSHOT_SQL);
@@ -186,16 +177,12 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<Void> insertNodeVertx(InsertedNode node, Instant now, InsertHook<SqlConnection> hook) {
+    // Only the node row: the owner entity is the application's, written by its hooks if at all (see InsertHook)
     return heartbeatPool.withTransaction(
         connection ->
             connection
-                .preparedQuery(upsertEntitySql)
-                .execute(Tuple.of(node.ownerEntityId()))
-                .compose(
-                    v ->
-                        connection
-                            .preparedQuery(insertNodeSql)
-                            .execute(Tuple.of(node.nodeId(), node.ownerEntityId(), node.voting(), toDb(now))))
+                .preparedQuery(insertNodeSql)
+                .execute(Tuple.of(node.nodeId(), node.ownerEntityId(), node.voting(), toDb(now)))
                 .compose(v -> runHook(() -> hook.onInsert(connection, node))));
   }
 
@@ -291,15 +278,12 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     params.addInteger(request.quorum());
     Tuple id = Tuple.of(node.nodeId());
 
-    // The entity row first: serializes with the entity's other membership changes, and the transaction's snapshot,
-    // taken by its first plain read, then starts after the change it waited for committed. Rolled back with the
-    // rest if the node doesn't qualify
+    // Doesn't touch the owner entity: a hook that keeps its state writes it (see DeleteHook)
     return sweepPool.<Boolean>withTransaction(
             connection ->
                 connection
-                    .preparedQuery(bumpEntitySql)
-                    .execute(Tuple.of(node.ownerEntityId()))
-                    .compose(v -> connection.preparedQuery(lockSql).execute(params))
+                    .preparedQuery(lockSql)
+                    .execute(params)
                     .compose(
                         rows -> {
                           if (rows.size() == 1) {
@@ -322,7 +306,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                     : Future.failedFuture(err));
   }
 
-  /** The node doesn't qualify for the delete: rolls the transaction back, entity row included. */
+  /** The node doesn't qualify for the delete: rolls the transaction back. */
   private static final class NotDeleted extends RuntimeException {
     static final NotDeleted INSTANCE = new NotDeleted();
 
@@ -372,10 +356,14 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
         : Future.fromCompletionStage(result);
   }
 
-  /** A concurrent transaction won: retry the whole transaction. */
+  /**
+   * A concurrent transaction won: retry the whole transaction. Also when a hook's statement reports it, e.g. a delete
+   * hook writing an entity row that a concurrent membership change wrote first.
+   */
   static boolean isConflict(Throwable err) {
-    if (err instanceof MySQLException) {
-      int code = ((MySQLException) err).getErrorCode();
+    Throwable cause = unwrap(err);
+    if (cause instanceof MySQLException) {
+      int code = ((MySQLException) cause).getErrorCode();
       return code == ER_LOCK_DEADLOCK || code == ER_CHECKREAD;
     }
     return false;
@@ -383,7 +371,17 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   /** A mark's node, marked or marker, no longer exists. */
   static boolean isNodeGone(Throwable err) {
-    return err instanceof MySQLException && ((MySQLException) err).getErrorCode() == ER_NO_REFERENCED_ROW;
+    Throwable cause = unwrap(err);
+    return cause instanceof MySQLException && ((MySQLException) cause).getErrorCode() == ER_NO_REFERENCED_ROW;
+  }
+
+  /** The error itself, not a {@link CompletionException} wrapping it, as a hook's dependent stage reports it. */
+  private static Throwable unwrap(Throwable err) {
+    Throwable cause = err;
+    while (cause instanceof CompletionException && cause.getCause() != null) {
+      cause = cause.getCause();
+    }
+    return cause;
   }
 
   static LocalDateTime toDb(Instant instant) {

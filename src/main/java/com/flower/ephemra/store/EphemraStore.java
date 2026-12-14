@@ -17,9 +17,8 @@ import java.util.concurrent.CompletableFuture;
  */
 public interface EphemraStore<TX> {
   /**
-   * In one transaction: creates the owner's {@code ephemeral_entity} row, or bumps its {@code membership_version};
-   * inserts the node at {@code heartbeat_version = 0}; and runs {@code hook}. Rolls back if any of them fails.
-   * Writing the entity row serializes the change with every other change of the entity's membership; see
+   * In one transaction: inserts the node at {@code heartbeat_version = 0}, and runs {@code hook}. Rolls back if
+   * either fails. Never reads or writes the owner entity: {@code ownerEntityId} is an opaque application id; see
    * {@link InsertHook}.
    */
   CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<TX> hook);
@@ -44,13 +43,12 @@ public interface EphemraStore<TX> {
 
   /**
    * In one transaction: if the node is still at the requested version and has at least {@code quorum} marks at that
-   * version from {@code liveVoters}, bumps its owner entity's {@code membership_version}, runs {@code hook}, and
-   * then deletes the node with its marks: marks on it, and marks by it as a voter. The node is locked first, so it's
-   * deleted, and its hook committed, exactly once. Writing the entity row serializes the delete with every other
-   * change of the entity's membership; see {@link InsertHook}.
+   * version from {@code liveVoters}, runs {@code hook}, and then deletes the node with its marks: marks on it, and
+   * marks by it as a voter. The node is locked first, so it's deleted, and its hook committed, exactly once. Never
+   * reads or writes the owner entity; see {@link DeleteHook}.
    *
-   * @return true if this call deleted the node; false if another voter did, the node heartbeated, or the quorum
-   *     isn't met
+   * @return true if this call deleted the node; false if another voter did, the node heartbeated, the quorum isn't
+   *     met, or a concurrent transaction won a conflict, also one reported by the hook's statements
    */
   CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<TX> hook);
 

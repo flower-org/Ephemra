@@ -369,7 +369,7 @@ public final class NodeRuntime implements EphemeralNode {
     work.abandon(operation);
   }
 
-  /** Inserts a new instance of this node, with its entity row and the insert hook, in one transaction. */
+  /** Inserts a new instance of this node, with the insert hook, in one transaction. */
   CompletableFuture<Void> insert(String nodeId) {
     return inserter.apply(new InsertedNode(nodeId, ownerEntityId, voting));
   }

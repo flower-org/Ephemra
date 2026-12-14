@@ -4,7 +4,7 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * Logic run when voting nodes delete a node they judged dead, e.g. an entity status change, or deleting the rows of
- * your tables that reference the node.
+ * your tables that reference the node. Ephemra itself never writes the owner entity.
  *
  * <p>Runs inside the transaction that deletes the node, on the one voting node that deletes it, before the node's row
  * is deleted, so rows referencing it can be deleted first. It commits atomically with the delete and runs exactly
@@ -13,9 +13,12 @@ import java.util.concurrent.CompletableFuture;
  *
  * <p>A deleted node doesn't mean its entity is gone. The owner may already run a new instance of the node (it gives
  * a node up locally before others delete it, and starts anew), or own other nodes. A hook that changes an entity's
- * status should check, within {@code tx}, that the entity has no other node. That's sound because the transaction
- * first writes the entity's row, as every insert of its nodes does, so concurrent membership changes are serialized;
- * set the status on insert with an {@link InsertHook}.
+ * status should check, within {@code tx}, that the entity has no other node. That's sound only if the hook first
+ * writes a row of yours for the entity, as the {@link InsertHook} does on every insert, so concurrent membership
+ * changes are serialized, and then checks with a locking read, e.g. in the {@code UPDATE} itself: the transaction's
+ * snapshot was taken before the hook, when the node was locked. With MariaDB's {@code innodb_snapshot_isolation}, the
+ * first write fails with {@code ER_CHECKREAD} instead if a concurrent change committed meanwhile; the delete is then
+ * retried on a later tick. See "Entity membership" in docs/design.md.
  *
  * <p>Must never block: with {@link com.flower.ephemra.mysql.MySqlEphemraStore} it runs on the Vert.x context of the
  * transaction. Long-running work should be started after the commit or queued, not done here.

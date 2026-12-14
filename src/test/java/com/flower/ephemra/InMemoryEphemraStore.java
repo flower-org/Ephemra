@@ -7,7 +7,6 @@ import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.NodeMark;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,19 +35,27 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     }
   }
 
-  /** What hooks write through. */
-  final class Tx {
-    void setEntityStatus(String entityId, String status) {
-      synchronized (InMemoryEphemraStore.this) {
-        entityStatus.put(entityId, status);
-      }
+  /**
+   * What hooks write the application's state through. Like a database transaction, its writes take effect
+   * atomically with the node change if the hook succeeds, and not at all otherwise. The store keeps no application
+   * state itself, entities included.
+   */
+  static final class Tx {
+    private final List<Runnable> writes = new ArrayList<>();
+
+    /** Applies {@code write} when the transaction commits. */
+    synchronized void write(Runnable write) {
+      writes.add(write);
+    }
+
+    private synchronized void commit() {
+      writes.forEach(Runnable::run);
+      writes.clear();
     }
   }
 
   private final Map<String, NodeRow> nodes = new LinkedHashMap<>();
   private final Map<String, NodeMark> marks = new LinkedHashMap<>();
-  private final Map<String, String> entityStatus = new HashMap<>();
-  private final Map<String, Long> membershipVersion = new HashMap<>();
   /** Nodes whose delete transaction is running, like rows locked by {@code SELECT ... FOR UPDATE}. */
   private final Set<String> deleting = new HashSet<>();
 
@@ -56,16 +63,15 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
 
   @Override
   public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<Tx> hook) {
-    Map<String, String> entitiesBefore;
     synchronized (this) {
       if (nodes.containsKey(node.nodeId())) {
         return CompletableFuture.failedFuture(new IllegalStateException("duplicate node " + node.nodeId()));
       }
-      entitiesBefore = new HashMap<>(entityStatus);
     }
+    Tx tx = new Tx();
     CompletableFuture<Void> result;
     try {
-      result = hook.onInsert(new Tx(), node);
+      result = hook.onInsert(tx, node);
     } catch (RuntimeException e) {
       result = CompletableFuture.failedFuture(e);
     }
@@ -73,12 +79,10 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
         (v, err) -> {
           synchronized (this) {
             if (err == null) {
-              entityStatus.putIfAbsent(node.ownerEntityId(), null);
-              membershipVersion.merge(node.ownerEntityId(), 1L, Long::sum);
               nodes.put(node.nodeId(), new NodeRow(node.nodeId(), node.ownerEntityId(), node.voting(), now));
+              tx.commit();
               return null;
             } else {
-              rollbackEntities(entitiesBefore);
               throw err instanceof CompletionException ? (CompletionException) err : new CompletionException(err);
             }
           }
@@ -124,7 +128,6 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   @Override
   public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<Tx> hook) {
     String nodeId = request.node().nodeId();
-    Map<String, String> entitiesBefore;
     synchronized (this) {
       NodeRow row = nodes.get(nodeId);
       long version = request.node().heartbeatVersion();
@@ -143,11 +146,11 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
         return CompletableFuture.completedFuture(false);
       }
       deleting.add(nodeId);
-      entitiesBefore = new HashMap<>(entityStatus);
     }
+    Tx tx = new Tx();
     CompletableFuture<Void> result;
     try {
-      result = hook.onDelete(new Tx(), request.deletedNode());
+      result = hook.onDelete(tx, request.deletedNode());
     } catch (RuntimeException e) {
       result = CompletableFuture.failedFuture(e);
     }
@@ -156,11 +159,10 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
           synchronized (this) {
             deleting.remove(nodeId);
             if (err == null) {
-              membershipVersion.merge(request.node().ownerEntityId(), 1L, Long::sum);
               removeNode(nodeId);
+              tx.commit();
               return true;
             } else {
-              rollbackEntities(entitiesBefore);
               throw err instanceof CompletionException ? (CompletionException) err : new CompletionException(err);
             }
           }
@@ -169,22 +171,21 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
 
   @Override
   public CompletableFuture<Void> runLossHook(LostNode node, LossHook<Tx> hook) {
-    Map<String, String> entitiesBefore;
-    synchronized (this) {
-      entitiesBefore = new HashMap<>(entityStatus);
-    }
+    Tx tx = new Tx();
     CompletableFuture<Void> result;
     try {
-      result = hook.onLost(new Tx(), node);
+      result = hook.onLost(tx, node);
     } catch (RuntimeException e) {
       result = CompletableFuture.failedFuture(e);
     }
     return result.handle(
         (v, err) -> {
           if (err == null) {
+            synchronized (this) {
+              tx.commit();
+            }
             return null;
           } else {
-            rollbackEntities(entitiesBefore);
             throw err instanceof CompletionException ? (CompletionException) err : new CompletionException(err);
           }
         });
@@ -207,14 +208,6 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
         .toList();
   }
 
-  synchronized String entityStatus(String entityId) {
-    return entityStatus.get(entityId);
-  }
-
-  synchronized long membershipVersion(String entityId) {
-    return membershipVersion.getOrDefault(entityId, 0L);
-  }
-
   synchronized List<NodeMark> marks() {
     return new ArrayList<>(marks.values());
   }
@@ -228,11 +221,6 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   private synchronized void removeNode(String nodeId) {
     marks.values().removeIf(m -> m.markedNodeId().equals(nodeId) || m.markerNodeId().equals(nodeId));
     nodes.remove(nodeId);
-  }
-
-  private synchronized void rollbackEntities(Map<String, String> entitiesBefore) {
-    entityStatus.clear();
-    entityStatus.putAll(entitiesBefore);
   }
 
   private static String markKey(String nodeId, String markerNodeId) {

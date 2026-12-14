@@ -86,7 +86,7 @@ public class HeartbeatFlow {
   // ---------------------------------------------------------------- ESTABLISH
 
   /**
-   * Inserts a new instance, in one transaction with its entity row and the insert hook, and waits for it at most
+   * Inserts a new instance, in one transaction with the insert hook, and waits for it at most
    * {@code N - safetyMargin}.
    */
   @StepFunction(

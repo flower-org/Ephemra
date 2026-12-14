@@ -2,12 +2,11 @@
 -- Timestamps are UTC. These are the default table names; MySqlTables.createStatements() renders this file
 -- for other names, e.g. one set of tables per group of ephemeral nodes.
 
+-- The base table your entities extend: your own tables keyed by ephemeral_entity_id, with a foreign key to it, hold
+-- their state, e.g. a status. Ephemra never reads or writes it: your application creates and retires entities.
+-- ephemeral_node.owner_entity_id names one, but has no foreign key: you decide what a node of a missing owner means
 CREATE TABLE IF NOT EXISTS ephemeral_entity (
-  ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY,
-  status              VARCHAR(32) NULL,
-  -- Incremented by every insert and delete of the entity's nodes, in their transactions, so membership changes
-  -- serialize on this row; see InsertHook
-  membership_version  BIGINT      NOT NULL DEFAULT 0
+  ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY
 ) ENGINE = InnoDB;
 
 CREATE TABLE IF NOT EXISTS ephemeral_node (

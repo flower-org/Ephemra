@@ -15,8 +15,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -51,18 +53,24 @@ public class EphemraSimulationTest {
 
   private final Sim sim = new Sim();
   private final InMemoryEphemraStore store = new InMemoryEphemraStore();
+  /** The application's entity status, written by hooks only: the store keeps none. */
+  private final Map<String, String> workerStatus = new ConcurrentHashMap<>();
   private final List<Anomaly> anomalies = new ArrayList<>();
   private final List<Flower> engines = new ArrayList<>();
   private final List<DeletedNode> deleted = new ArrayList<>();
   private DeleteHook<InMemoryEphemraStore.Tx> deleteHook =
       (tx, node) -> {
         deleted.add(node);
-        tx.setEntityStatus(node.ownerEntityId(), "OFFLINE");
+        setStatus(tx, node.ownerEntityId(), "OFFLINE");
         return CompletableFuture.completedFuture(null);
       };
   /** Set by the tests of the loss hook only. */
   @Nullable private LossHook<InMemoryEphemraStore.Tx> lossHook;
   private InsertHook<InMemoryEphemraStore.Tx> insertHook = InsertHook.none();
+
+  private void setStatus(InMemoryEphemraStore.Tx tx, String entityId, String status) {
+    tx.write(() -> workerStatus.put(entityId, status));
+  }
 
   @AfterEach
   void tearDown() {
@@ -250,7 +258,7 @@ public class EphemraSimulationTest {
     assertEquals("DELETED", store.status(cVoter));
     assertEquals(2, deleted.size(), "the delete hook runs exactly once per node");
     assertEquals(Set.of(cNode, cVoter), Set.of(deleted.get(0).nodeId(), deleted.get(1).nodeId()));
-    assertEquals("OFFLINE", store.entityStatus("C"));
+    assertEquals("OFFLINE", workerStatus.get("C"));
     assertTrue(ids(va, vb).contains(deleted.get(0).deletedBy()));
     // A's and B's voters no longer count C's, and the deleted nodes' marks are gone with them
     assertEquals(ids(va, vb), va.lastLiveVoters());
@@ -1103,20 +1111,18 @@ public class EphemraSimulationTest {
   void insertAndDeleteHooksChangeTheEntityWithItsMembership() {
     insertHook =
         (tx, node) -> {
-          tx.setEntityStatus(node.ownerEntityId(), "ONLINE");
+          setStatus(tx, node.ownerEntityId(), "ONLINE");
           return CompletableFuture.completedFuture(null);
         };
     new SimProcess("A").voter();
     SimProcess c = new SimProcess("C");
     String cNode = c.node();
-    assertEquals("ONLINE", store.entityStatus("C"));
-    assertEquals(1, store.membershipVersion("C"));
+    assertEquals("ONLINE", workerStatus.get("C"));
 
     c.crash();
     advanceSeconds(10);
     assertEquals("DELETED", store.status(cNode));
-    assertEquals("OFFLINE", store.entityStatus("C"));
-    assertEquals(2, store.membershipVersion("C"), "the delete wrote the entity row too");
+    assertEquals("OFFLINE", workerStatus.get("C"));
   }
 
   @Test
@@ -1124,7 +1130,7 @@ public class EphemraSimulationTest {
     AtomicInteger calls = new AtomicInteger();
     insertHook =
         (tx, node) -> {
-          tx.setEntityStatus(node.ownerEntityId(), "ONLINE");
+          setStatus(tx, node.ownerEntityId(), "ONLINE");
           return calls.incrementAndGet() == 1
               ? CompletableFuture.failedFuture(new IllegalStateException("hook failed"))
               : CompletableFuture.completedFuture(null);
@@ -1133,17 +1139,15 @@ public class EphemraSimulationTest {
     Recorder recorder = new Recorder();
     NodeRuntime node = a.node(recorder);
 
-    // Rolled back: no row, no status, and the entity row isn't written
+    // Rolled back: no row, and no status
     assertNull(node.currentNodeId());
     assertEquals(1, recorder.failures.size());
     assertTrue(store.nodeIdsOwnedBy("A").isEmpty());
-    assertNull(store.entityStatus("A"));
-    assertEquals(0, store.membershipVersion("A"));
+    assertNull(workerStatus.get("A"));
 
     advanceSeconds(1.1);
     assertEquals(List.of(recorder.last()), store.nodeIdsOwnedBy("A"));
-    assertEquals("ONLINE", store.entityStatus("A"));
-    assertEquals(1, store.membershipVersion("A"));
+    assertEquals("ONLINE", workerStatus.get("A"));
   }
 
   @Test
@@ -1195,7 +1199,7 @@ public class EphemraSimulationTest {
     AtomicInteger calls = new AtomicInteger();
     deleteHook =
         (tx, node) -> {
-          tx.setEntityStatus(node.ownerEntityId(), "OFFLINE");
+          setStatus(tx, node.ownerEntityId(), "OFFLINE");
           if (calls.incrementAndGet() == 1) {
             return CompletableFuture.failedFuture(new RuntimeException("hook failed"));
           }
@@ -1213,12 +1217,12 @@ public class EphemraSimulationTest {
       advanceSeconds(0.1);
     }
     assertEquals("ACTIVE", store.status(bVoter));
-    assertNull(store.entityStatus("B"), "the failed hook's write is rolled back");
+    assertNull(workerStatus.get("B"), "the failed hook's write is rolled back");
 
     advanceSeconds(1);
     assertEquals(2, calls.get());
     assertEquals("DELETED", store.status(bVoter));
-    assertEquals("OFFLINE", store.entityStatus("B"));
+    assertEquals("OFFLINE", workerStatus.get("B"));
     assertEquals(List.of(bVoter), deleted.stream().map(DeletedNode::nodeId).toList());
     assertEquals(ids(va), va.lastLiveVoters());
   }
@@ -1229,7 +1233,7 @@ public class EphemraSimulationTest {
     lossHook =
         (tx, node) -> {
           lost.add(node);
-          tx.setEntityStatus(node.ownerEntityId(), "LOST " + node.reason());
+          setStatus(tx, node.ownerEntityId(), "LOST " + node.reason());
           return CompletableFuture.completedFuture(null);
         };
     SimProcess a = new SimProcess("A");
@@ -1241,7 +1245,7 @@ public class EphemraSimulationTest {
     store.forceDelete(first);
     advanceSeconds(1);
     assertEquals(List.of(new LostNode(first, "A", false, LossReason.RECORD_NOT_FOUND)), lost);
-    assertEquals("LOST RECORD_NOT_FOUND", store.entityStatus("A"));
+    assertEquals("LOST RECORD_NOT_FOUND", workerStatus.get("A"));
     String second = recorder.last();
     assertNotEquals(first, second);
 
@@ -1253,14 +1257,14 @@ public class EphemraSimulationTest {
             new LostNode(first, "A", false, LossReason.RECORD_NOT_FOUND),
             new LostNode(second, "A", false, LossReason.CLOSED)),
         lost);
-    assertEquals("LOST CLOSED", store.entityStatus("A"));
+    assertEquals("LOST CLOSED", workerStatus.get("A"));
   }
 
   @Test
   void failedLossHookDoesntStopTheNode() {
     lossHook =
         (tx, node) -> {
-          tx.setEntityStatus(node.ownerEntityId(), "ROLLED BACK");
+          setStatus(tx, node.ownerEntityId(), "ROLLED BACK");
           return CompletableFuture.failedFuture(new RuntimeException("hook failed"));
         };
     SimProcess a = new SimProcess("A");
@@ -1273,7 +1277,7 @@ public class EphemraSimulationTest {
     advanceSeconds(1);
     assertEquals(2, recorder.established.size());
     assertEquals("ACTIVE", store.status(recorder.last()));
-    assertNull(store.entityStatus("A"));
+    assertNull(workerStatus.get("A"));
   }
 
   @Test

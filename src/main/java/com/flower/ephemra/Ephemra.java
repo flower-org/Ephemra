@@ -47,6 +47,9 @@ public final class Ephemra {
    * A builder for nodes owned by {@code ownerEntityId}, stored in {@code store}, e.g.
    * {@code node(flower, new MySqlEphemraStore(pool), "worker-1")}. The engine must have Ephemra's Flows registered
    * (see {@link #registerFlows}) and be initialized.
+   *
+   * <p>{@code ownerEntityId} is an opaque id of your application's, stored on each node. Ephemra doesn't create,
+   * check or write an entity for it; hooks can, see {@link InsertHook}.
    */
   public static <TX> NodeBuilder<TX> node(FlowerEngine flower, EphemraStore<TX> store, String ownerEntityId) {
     return new NodeBuilder<>(flower, store, ownerEntityId);
@@ -93,8 +96,8 @@ public final class Ephemra {
     }
 
     /**
-     * Runs in the transaction that inserts each new instance of this node, with its entity row, e.g. to set the
-     * entity {@code ONLINE}; see {@link InsertHook}. Nodes of one store should use matching insert and delete hooks.
+     * Runs in the transaction that inserts each new instance of this node, e.g. to set its entity {@code ONLINE};
+     * see {@link InsertHook}. Nodes of one store should use matching insert and delete hooks.
      */
     public NodeBuilder<TX> insertHook(InsertHook<TX> value) {
       insertHook = value;

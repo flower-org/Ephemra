@@ -38,7 +38,7 @@ and talks to the database through the Vert.x reactive MySQL client; see
 
 | Term | Meaning |
 |------|---------|
-| **Entity** | The owner identity of nodes (`EphemeralEntity`), e.g. a process or a service instance. May be long-lived ("or not so ephemeral"); only its nodes are ephemeral. |
+| **Entity** | The owner identity of nodes (`EphemeralEntity`), e.g. a process or a service instance. May be long-lived ("or not so ephemeral"); only its nodes are ephemeral. Entities are the application's: Ephemra stores their id on nodes, and never creates, checks or writes them. |
 | **Ephemeral node** | A node kept alive by heartbeats until it's closed (`EphemeralNode`). Every node is created the same way, and is either voting or non-voting. |
 | **Instance** | One row of a node, with its own id. When an instance is lost, the node continues with a new one. |
 | **Voting node** | A node that also runs an expiry sweep: it marks other nodes that stopped heartbeating, and deletes them once a quorum agrees. Each voting node has one vote; an entity may have any number of them. |
@@ -61,10 +61,8 @@ EphemeralEntity 1 ──── * EphemeralNode
 ```
 
 ```sql
-CREATE TABLE ephemeral_entity (
-  ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY,
-  status              VARCHAR(32) NULL,             -- yours to define, e.g. ONLINE / OFFLINE
-  membership_version  BIGINT      NOT NULL DEFAULT 0 -- bumped by every insert and delete of its nodes
+CREATE TABLE ephemeral_entity (                    -- the base your entity tables extend; Ephemra never writes it
+  ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY
 ) ENGINE = InnoDB;
 
 CREATE TABLE ephemeral_node (
@@ -97,6 +95,9 @@ Notes:
 - `DATETIME(3)` in UTC avoids `TIMESTAMP` time-zone conversion and the 2038 limit.
 - A node exists while its row does: there's no status column. Voting nodes delete a dead node's row (see
   [Delete](#3-delete)).
+- `ephemeral_entity` has only the id. Your application creates and retires entities, and keeps their state, e.g. a
+  status, in tables of its own extending it (see [Entity membership](#entity-membership)). `owner_entity_id` has no
+  foreign key to it: a node of a missing owner is whatever your hooks make of it.
 - A mark exists only while both its nodes, marked and marker, do: foreign keys enforce it, without cascades.
   Deleting a node deletes its marks, the ones on it and the ones by it, in the same transaction (see
   [Delete](#3-delete)). A mark upsert that races with that delete fails the foreign key check, and is skipped.
@@ -115,8 +116,8 @@ Notes:
 A node is kept alive for as long as it isn't closed, as a sequence of **instances**, each a row with a new
 id. This is the same for voting and non-voting nodes:
 
-1. **Create**: insert an instance with a new id, `heartbeat_version = 0`, in one transaction with its entity
-   row and the insert hook (see [Entity membership](#entity-membership)).
+1. **Create**: insert an instance with a new id, `heartbeat_version = 0`, in one transaction with the insert hook
+   (see [Entity membership](#entity-membership)).
 2. **Heartbeat** every `H` seconds:
 
    ```sql
@@ -268,9 +269,7 @@ makes. The default stays 1 so that a lone surviving voter can always clean up.
 #### 3. Delete
 
 Delete each node that passed Check, in a transaction of its own, combined with the logic of the delete hook that
-frees its resources. The transaction first writes the owner's entity row (`UPDATE ephemeral_entity SET
-membership_version = membership_version + 1`; see [Entity membership](#entity-membership)). The node is then
-locked only if it's still at the version the marks are for, with a quorum of
+frees its resources. The node is locked only if it's still at the version the marks are for, with a quorum of
 marks from voters the checking voter sees as live (`:liveVoters`, excluding the node itself), so the delete can't
 race with heartbeats or with other voters:
 
@@ -289,14 +288,15 @@ DELETE FROM ephemeral_node WHERE ephemeral_node_id = :id;
 ```
 
 - Exactly one voter locks and deletes the node. The **delete hook runs in the same transaction**, so its logic
-  (e.g. setting the owner entity's `status`, deleting your rows that reference the node) commits atomically with
+  (e.g. setting your owner entity's `status`, deleting your rows that reference the node) commits atomically with
   the delete and runs exactly once.
 - Everyone else matches no row (the node is gone, or it heartbeated) or gets a Galera certification conflict
   (see below), and moves on.
 - A heartbeat either commits first, changing the version so the delete matches nothing, or waits for the
   delete's lock and then matches no row. A deleted node can't be revived.
 - A node that can't be deleted (a conflict, or a failing hook) doesn't stop the others, and is tried again on a
-  later tick. A node that no longer qualifies rolls the transaction back, entity write included.
+  later tick. A node that no longer qualifies rolls the transaction back. A conflict reported by the hook's own
+  statements counts as a conflict too.
 
 Hooks must be short. Long-running work should be queued from the hook, not executed inside the transaction.
 
@@ -373,15 +373,22 @@ removed with `ON DELETE CASCADE` foreign keys, without a hook.
 
 A deleted node doesn't mean its entity is gone. A node gives an instance up locally before voters delete it and
 starts anew, and the entity may own other nodes, so it may already have another node. A hook that changes an
-entity's status should check that within the transaction, e.g. `UPDATE ephemeral_entity SET status = 'OFFLINE'
+entity's status should check that within the transaction, e.g. `UPDATE worker SET status = 'OFFLINE'
 WHERE ephemeral_entity_id = ? AND NOT EXISTS (SELECT 1 FROM ephemeral_node WHERE owner_entity_id = ? AND
 ephemeral_node_id <> ?)`, passing the deleted node's id last: its row still exists while the hook runs. That check
-is sound only because every membership change writes the entity row; see [Entity membership](#entity-membership).
+is sound only if every membership change writes one row of the entity's first; see
+[Entity membership](#entity-membership).
 
 ## Entity membership
 
-An entity's membership is its set of node rows. Derive membership from them when you can, e.g. an entity is
-online while `EXISTS (SELECT 1 FROM ephemeral_node WHERE owner_entity_id = ?)`: that can't go stale.
+An entity's membership is its set of node rows. Ephemra keeps nothing else about entities: they're the
+application's, which creates and retires them, extending `ephemeral_entity` with tables of its own, e.g.
+`worker (ephemeral_entity_id PRIMARY KEY REFERENCES ephemeral_entity, status, membership_version)`. Ephemra never
+writes them, so a retired entity isn't recreated by a node still configured with its id, and an application
+without entity state needs no entity rows at all, and pays for no entity writes.
+
+Derive membership from the node rows when you can, e.g. an entity is online while `EXISTS (SELECT 1 FROM
+ephemeral_node WHERE owner_entity_id = ?)`: that can't go stale.
 
 A stored status derived from them, like `ONLINE` / `OFFLINE`, must change in the same transactions as the
 membership, and those transactions must conflict with each other. Checking for a sibling alone doesn't make them
@@ -391,35 +398,39 @@ commit, and the entity stays `ONLINE` with no node: write skew. A replacement's 
 the same. On a single server, row locks happen to serialize these reads, but Galera's certification only compares
 written rows.
 
-So every membership change writes the entity row, in its transaction:
+So the insert and delete hooks both write the same row of the application's, in the node's transaction:
 
 | Change | Transaction |
 |--------|-------------|
-| Insert | `INSERT INTO ephemeral_entity (ephemeral_entity_id, membership_version) VALUES (?, 1) ON DUPLICATE KEY UPDATE membership_version = membership_version + 1`, then the node row, then the **insert hook** |
-| Delete | `UPDATE ephemeral_entity SET membership_version = membership_version + 1 WHERE ephemeral_entity_id = ?` first, then the node's lock, then the **delete hook**, then the marks and the node row |
+| Insert | the node row, then the **insert hook**: `UPDATE worker SET status = 'ONLINE', membership_version = membership_version + 1 WHERE ephemeral_entity_id = ?` |
+| Delete | the node's lock, then the **delete hook**: `UPDATE worker SET membership_version = membership_version + 1 WHERE ephemeral_entity_id = ?` first, then the status `UPDATE ... NOT EXISTS` above; then the marks and the node row |
 
-The version always changes, so every such transaction has the entity row in its write-set. Concurrent changes of
+The version always changes, so every such transaction has the entity's row in its write-set. Concurrent changes of
 one entity are serialized: on one server, the second waits for the first's row lock; on Galera, certification
 lets one commit and aborts the other (`ER_LOCK_DEADLOCK`, 1213). The loser is retried as a whole: a delete on the
-voter's next tick, an insert as the node's next attempt. The entity write comes first in the delete, so the
-transaction's snapshot, taken by its first plain read, starts after the change it waited for; with MariaDB's
-`innodb_snapshot_isolation`, a transaction whose snapshot is older fails with `ER_CHECKREAD` (1020) instead, and
-is retried the same way.
+voter's next tick, an insert as the node's next attempt.
 
-Set the status in the hooks, which run in those transactions:
+The delete transaction's snapshot is taken by Ephemra's lock query, before the hook. So the delete hook checks for
+siblings with a locking read, the `UPDATE ... NOT EXISTS`, after its write: on one server, that sees the change it
+waited for; a plain `SELECT` would read the older snapshot. With MariaDB's `innodb_snapshot_isolation`, the write
+itself fails with `ER_CHECKREAD` (1020) if a concurrent change committed since the snapshot, and the delete is
+retried the same way. Ephemra treats either error as a conflict also when the hook's statements report it.
+
+What a missing owner means is the application's to decide: the README's insert hook fails, so a retired entity's
+node is never established, and its delete hook updates nothing, so a dead node is still deleted.
 
 ```java
-.insertHook((tx, inserted) -> setStatus(tx, inserted.ownerEntityId(), "ONLINE"))
-.deleteHook((tx, deleted) -> setStatusIfNoOtherNode(tx, deleted, "OFFLINE"))  // the UPDATE ... NOT EXISTS above
+.insertHook((tx, inserted) -> setOnlineOrFail(tx, inserted.ownerEntityId()))  // the insert's UPDATE above
+.deleteHook((tx, deleted) -> bumpThenSetOfflineIfNoOtherNode(tx, deleted))    // the delete's UPDATEs above
 ```
 
-Don't set it anywhere else, e.g. in `onEstablished`, which isn't in the insert's transaction. The insert hook
-runs when the row is inserted, not when the instance is established: an insert handled after the local deadline
-is never established, but its row exists until voters delete it, running the delete hook. Nodes of one store
-should use matching hooks.
+Don't set the status anywhere else, e.g. in `onEstablished`, which isn't in the insert's transaction. The insert
+hook runs when the row is inserted, not when the instance is established: an insert handled after the local
+deadline is never established, but its row exists until voters delete it, running the delete hook. Nodes of one
+store should use matching hooks. The README shows both hooks in full.
 
 The cost: on Galera, concurrent inserts and deletes of nodes of one entity conflict, and all but one are retried.
-Inserts and deletes of different entities, and heartbeats, don't touch the entity row.
+Changes of different entities, heartbeats, and applications that keep no entity state, don't write entity rows.
 
 ## Loss hooks
 
@@ -559,7 +570,7 @@ api 'io.vertx:vertx-core:4.5.10'
 closed; see its diagram in [flows/HeartbeatFlow.md](flows/HeartbeatFlow.md).
 
 - `START` starts the node's `ExpirySweepFlow` as a child Flow (`@FlowFactory`) if the node is voting.
-- `ESTABLISH` inserts a new instance, in one transaction with its entity row and the insert hook, and waits for
+- `ESTABLISH` inserts a new instance, in one transaction with the insert hook, and waits for
   it, at most `N - safetyMargin`; on failure, `BACKOFF` waits before the next attempt.
 - `HEARTBEAT` sends the heartbeat and waits with `next(min(H, time to deadline))` for it or the close signal.
   An attempt that doesn't complete within `H`, e.g. on a stuck connection, is abandoned and retried at once,
@@ -777,7 +788,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | Voters heartbeat, but their sweeps fail | They count in the quorum without voting; past `V - Q` such voters, nothing is deleted. `sweepHealth()` shows it, and each logs a warning; alert on it rather than lowering the quorum. |
 | Queries keep hanging, e.g. a degraded database | Each Flow abandons at most `maxAbandonedOperations` of them, then withholds new operations until they complete, e.g. failed by the connection idle timeout; the node's instance is lost at its deadline, and new attempts back off. |
 | A node can't reach the database | It reports its instance lost at its local deadline, retries establishing new ones with backoff, and succeeds once the database is back. |
-| The last two nodes of an entity are deleted on different Galera members, or a replacement's insert races the last delete | Both transactions write the entity row: certification commits one and aborts the other, which is retried; a status kept by the insert and delete hooks settles to match the rows. See [Entity membership](#entity-membership). |
+| The last two nodes of an entity are deleted on different Galera members, or a replacement's insert races the last delete | With hooks that keep a status, both transactions write the entity's row: certification commits one and aborts the other, which is retried; the status settles to match the rows. See [Entity membership](#entity-membership). |
 | Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is deleted by voters. |
 | A node heartbeats while being deleted | Either the heartbeat commits first (version changes, the delete matches no row) or the delete commits first (the heartbeat matches no row). Never both. |
 | A process's wall clock is skewed | Its timestamps are reported (`FUTURE_TIMESTAMP`, `MARK_TIME_MISMATCH`); its nodes' liveness and deletes are unaffected. |
