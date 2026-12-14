@@ -239,7 +239,6 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-06 | 🟠 Medium-high | Old and new instance logic can overlap after wrap-up timeout |
 | EPH-07 | 🟠 Medium-high | Unexpected Flow termination can leave a node appearing established |
 | EPH-08 | 🟠 Medium-high | Abandoned database operations can accumulate |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
@@ -248,81 +247,6 @@ These are the findings I would prioritize.
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
-
-## EPH-06. Wrap-up timeout does not prevent overlapping instance logic
-
-**Severity: Medium-high**
-
-**Locations:**
-- `flow/HeartbeatFlow.java:314-323`
-- `flow/NodeRuntime.java:245`
-- `EphemeralNodeListener.java`
-
-The documentation says:
-
-> The old and the new node's logic don't overlap.
-
-However, the implementation explicitly continues after a timeout.
-
-```java
-if (fired.isEmpty()) {
-  bus.unregister(wrapUp);
-  node.warn(...);
-  return ESTABLISH;
-}
-```
-
-Unregistering the future does not cancel the underlying application work.
-
-Consider:
-
-```text
-t=0    Instance A lost
-t=0    onLost(A) begins asynchronous shutdown
-t=10   Wrap-up timeout
-t=11   Instance B established
-t=20   Shutdown of A finally completes
-```
-
-The old and new instances have overlapped for nine seconds.
-
-Potential consequences include:
-
-- The old instance releases resources belonging to its replacement.
-- An old shutdown operation stops a newly started service.
-- Two generations of a worker execute simultaneously.
-- A late loss hook changes application state after re-establishment.
-
-There's a second concern here:
-
-```java
-wrapUp.handle((v, e) -> null);
-```
-
-An exceptionally completed listener future is silently converted into success. Synchronous listener exceptions are logged, but asynchronous ones are discarded.
-
-### Recommended fix
-
-Make the policy explicit:
-
-```text
-On wrap-up timeout:
-    CONTINUE
-    STOP
-    WAIT_INDEFINITELY
-```
-
-Depending on the application, all three are reasonable.
-
-For correctness-critical workloads, I would prefer stopping rather than proceeding after an unsuccessful shutdown.
-
-At a minimum:
-
-- Report asynchronous failures.
-- Document that timeout permits overlap.
-- Require cleanup to be scoped to the lost node ID.
-
----
 
 ## EPH-07. Unexpected Flow termination isn't supervised
 
@@ -1457,8 +1381,6 @@ That's a strong foundation.
 | P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
 | P0 | `unexpectedHeartbeatFlowFailureInvalidatesNode` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
-| P1 | `wrapUpTimeoutAllowsNoUnreportedOverlap` |
-| P1 | `failedAsyncListenerIsReported` |
 | P1 | `immediateCloseAfterStartWaitsForAllFlows` |
 | P1 | `lateEnsureEntityDoesNotStartObsoleteInsert` |
 | P1 | `differentExpiryConfigurationsAreRejected` |
@@ -1649,9 +1571,8 @@ I would do these before adding new features.
 3. Check voter eligibility at sweep write submission.
 4. Verify transaction rollback and pool recovery after timeouts.
 5. Supervise unexpected Flow termination.
-6. Correct exactly-once and non-overlap guarantees.
-7. Report asynchronous listener failures.
-8. Add regression simulations for those behaviors.
+6. Correct exactly-once guarantees.
+7. Add regression simulations for those behaviors.
 
 ## Phase 2 — Galera verification
 
