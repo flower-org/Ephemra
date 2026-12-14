@@ -8,9 +8,9 @@ import java.util.concurrent.CompletableFuture;
  *
  * <p>Runs in a transaction Ephemra opens for it, which commits when the returned future completes. All writes must
  * go through {@code tx}. If the future fails, the transaction rolls back; the failure is logged and not retried.
- * Ephemra waits for the hook together with the listener's {@link EphemeralNodeListener#onLost wrap-up}, at most
- * {@link EphemraConfig#wrapUpTimeout()}, before establishing a new instance; a transaction that takes longer may
- * still commit after that.
+ * Ephemra waits for the hook together with the listener's {@link EphemeralNodeListener#onLost wrap-up} before
+ * establishing a new instance. The hook is bounded by {@link EphemraConfig#wrapUpTimeout()}: one that takes longer
+ * fails, and its transaction rolls back.
  *
  * <p>Best effort: an instance is often lost because the database is unreachable ({@link LossReason#ABANDON}), and
  * then the hook fails or times out. Cleanup that must happen belongs in a {@link DeleteHook}, which voting nodes

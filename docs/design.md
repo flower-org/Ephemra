@@ -140,9 +140,19 @@ id. This is the same for voting and non-voting nodes:
    only ever goes from valid to expired.
 4. **Lost means gone**: on any loss, the node's listener is told (`EphemeralNodeListener.onLost`), and stops
    acting on anything the node represented (lock, leadership, membership). The node waits for that wrap-up,
-   at most `wrapUpTimeout`, and then starts again at step 1 with a **new** instance. A lost instance is
-   never revived, since voters may already have deleted it, and the old and new instances' logic
-   never overlap.
+   and then starts again at step 1 with a **new** instance. A lost instance is never revived, since voters may
+   already have deleted it. A failed wrap-up (its future completing exceptionally) is logged, and counts as
+   done.
+
+   Past `wrapUpTimeout`, `wrapUpTimeoutPolicy` decides:
+
+   | Policy | Behaviour | Trade-off |
+   |--------|-----------|-----------|
+   | `KEEP_WAITING` (default) | Keeps waiting, warning every `wrapUpTimeout`; the new instance comes only after the wrap-up | The old and new instances' logic never overlap; a wrap-up that never completes keeps the node from coming back, and `close()` waits for it |
+   | `CONTINUE` | Establishes the new instance anyway, with a warning | The node always comes back; the old wrap-up may still run while the new instance's logic starts |
+
+   Either way, scope wrap-up work to the lost instance's id, so it can't touch what the next instance does: e.g.
+   release only claims owned by that id.
 5. **Failed attempts**: if creating an instance fails, or doesn't complete within `N - safetyMargin`, it's
    lost too. It may still have been inserted, in which case voters delete it. The node retries with a new
    instance after `H`, doubling up to `N`, until it succeeds or the node is closed.
@@ -340,8 +350,8 @@ CompletableFuture<Void> onLost(SqlConnection tx, LostNode node);
 ```
 
 `LostNode` names the instance, its owner entity, whether the node votes, and the `LossReason`. Ephemra tells
-the listener and runs the loss hook together, and waits for both, at most `wrapUpTimeout`, before
-establishing a new instance. A failed hook rolls its transaction back, and is logged, not retried.
+the listener and runs the loss hook together, and waits for both before establishing a new instance. A failed
+hook rolls its transaction back, and is logged, not retried; a hook taking longer than `wrapUpTimeout` fails.
 
 A loss hook is best effort. An instance is often lost because the database is unreachable (`ABANDON`), and then
 the hook fails or times out. Cleanup that must happen belongs in a delete hook, which voting nodes run when they
@@ -476,8 +486,8 @@ closed; see its diagram in [flows/HeartbeatFlow.md](flows/HeartbeatFlow.md).
   first, the instance is given up while the query is still in flight, so a hung connection can't delay the
   decision. Ephemra doesn't rely on query timeouts for this.
 - `PAUSE` never sleeps past the deadline, and wakes on close.
-- On a loss, `EPHEMERAL_NODE_LOST` tells the listener and waits for its wrap-up, at most `wrapUpTimeout`, before
-  `ESTABLISH` starts anew. Each instance's loss is a future, which `ExpirySweepFlow` watches.
+- On a loss, `EPHEMERAL_NODE_LOST` tells the listener and waits for its wrap-up before `ESTABLISH` starts anew.
+  Past `wrapUpTimeout`, with `KEEP_WAITING`, `AWAIT_WRAP_UP` keeps waiting, one `wrapUpTimeout` at a time. Each instance's loss is a future, which `ExpirySweepFlow` watches.
 - Waits that end for reasons other than their own future (a deadline, close) unregister that future from the
   event bus, so its late completion can't wake a later wait.
 
@@ -590,7 +600,8 @@ against a real database when `EPHEMRA_MYSQL_HOST` is set; see the README.
 | | `safetyMargin` | A node gives an instance up this much earlier than `N` | 3 s |
 | | `minQuorum` | Lower bound on `Q`; 2 or more recommended in production (see [Check](#2-check)) | 1 |
 | | `timestampTolerance` | Allowed timestamp disagreement before an anomaly | 30 s |
-| | `wrapUpTimeout` | How long `onLost`'s wrap-up, and the loss hook, may take before a new instance is established anyway | 10 s |
+| | `wrapUpTimeout` | How long `onLost`'s wrap-up may take before `wrapUpTimeoutPolicy` applies; bounds the loss hook | 10 s |
+| | `wrapUpTimeoutPolicy` | Past `wrapUpTimeout`: keep waiting (`KEEP_WAITING`), or establish a new instance anyway (`CONTINUE`) | `KEEP_WAITING` |
 | | `sweepTimeout` | How long one sweep operation (the read, one mark, one delete with its hook) may take before the sweep abandons it | 5 s |
 
 Failed attempts to establish an instance are retried after `H`, doubling up to `N`

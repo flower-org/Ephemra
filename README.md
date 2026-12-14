@@ -65,9 +65,11 @@ leadership.close();
 - `start()` can be called again on the same builder; each call starts a new, independent node.
 - The owner entity id names who owns the node, e.g. the process; it can stay the same across restarts.
 - A node lives until it's closed. Whenever its current instance is lost (it couldn't heartbeat in time, or
-  it was deleted), the listener's `onLost` runs, Ephemra waits for its wrap-up (at most `wrapUpTimeout`), and
-  then establishes a new instance with a new id. A lost instance is never revived. `onEstablished` and
-  `onLost` alternate, one pair per instance.
+  it was deleted), the listener's `onLost` runs, Ephemra waits for its wrap-up, and then establishes a new
+  instance with a new id. A lost instance is never revived. `onEstablished` and `onLost` alternate, one pair per
+  instance. By default Ephemra keeps waiting for a wrap-up, however long it takes, so instances' logic never
+  overlaps; `wrapUpTimeoutPolicy(CONTINUE)` establishes the new instance after `wrapUpTimeout` anyway, and then
+  the two may overlap. Either way, scope wrap-up work to the lost instance's id.
 - A paused process (a long GC pause, a frozen VM) may act on an instance it has already lost before its
   listener is told. `isCurrent(nodeId)` and `remainingValidity()` check the local deadline right before acting,
   but for locks and leadership, fence the resource itself: fence acquisitions on the instance with

@@ -18,6 +18,9 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -37,6 +40,9 @@ public class EphemraSimulationTest {
           .wrapUpTimeout(Duration.ofSeconds(3))
           .sweepTimeout(Duration.ofSeconds(2))
           .build();
+
+  private static final EphemraConfig CONTINUE_AFTER_WRAP_UP_TIMEOUT =
+      CONFIG.toBuilder().wrapUpTimeoutPolicy(WrapUpTimeoutPolicy.CONTINUE).build();
 
   private final Sim sim = new Sim();
   private final InMemoryEphemraStore store = new InMemoryEphemraStore();
@@ -691,8 +697,67 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void wrapUpIsBoundedByWrapUpTimeout() {
+  void byDefaultANewInstanceWaitsForTheWrapUpPastWrapUpTimeout() {
     SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    CompletableFuture<Void> wrapUp = new CompletableFuture<>();
+    recorder.wrapUp = id -> wrapUp;
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    store.forceDelete(first);
+    // wrapUpTimeout is 3s: the node keeps waiting, so the old and the new instance's logic don't overlap
+    advanceSeconds(20);
+    assertEquals(List.of("established " + first, "lost " + first + " RECORD_NOT_FOUND"), recorder.events);
+    assertNull(node.currentNodeId());
+
+    wrapUp.complete(null);
+    sim.runReady();
+    assertEquals(2, recorder.established.size());
+  }
+
+  @Test
+  void aFailedWrapUpIsReportedAndTheNodeGoesOn() {
+    List<String> warnings = new ArrayList<>();
+    Handler handler =
+        new Handler() {
+          @Override
+          public void publish(LogRecord record) {
+            warnings.add(record.getMessage());
+          }
+
+          @Override
+          public void flush() {}
+
+          @Override
+          public void close() {}
+        };
+    Logger logger = Logger.getLogger("com.flower.ephemra");
+    logger.addHandler(handler);
+    try {
+      SimProcess a = new SimProcess("A");
+      Recorder recorder = new Recorder();
+      recorder.wrapUp = id -> CompletableFuture.failedFuture(new IllegalStateException("shutdown failed"));
+      NodeRuntime node = a.node(recorder);
+      String first = node.currentNodeId();
+
+      advanceSeconds(2.2);
+      store.forceDelete(first);
+      advanceSeconds(1);
+
+      assertTrue(
+          warnings.stream().anyMatch(w -> w.contains("onLost wrap-up of node " + first + " failed")),
+          warnings.toString());
+      assertEquals(2, recorder.established.size());
+    } finally {
+      logger.removeHandler(handler);
+    }
+  }
+
+  @Test
+  void withContinueAWrapUpIsBoundedByWrapUpTimeout() {
+    SimProcess a = new SimProcess("A", Duration.ZERO, CONTINUE_AFTER_WRAP_UP_TIMEOUT);
     Recorder recorder = new Recorder();
     recorder.wrapUp = id -> new CompletableFuture<>();
     NodeRuntime node = a.node(recorder);
@@ -945,9 +1010,9 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void hungLossHookIsBoundedByWrapUpTimeout() {
+  void withContinueAHungLossHookIsBoundedByWrapUpTimeout() {
     lossHook = (tx, node) -> new CompletableFuture<>();
-    SimProcess a = new SimProcess("A");
+    SimProcess a = new SimProcess("A", Duration.ZERO, CONTINUE_AFTER_WRAP_UP_TIMEOUT);
     Recorder recorder = new Recorder();
     NodeRuntime node = a.node(recorder);
     String first = node.currentNodeId();

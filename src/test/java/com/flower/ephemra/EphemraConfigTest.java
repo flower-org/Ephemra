@@ -19,6 +19,7 @@ public class EphemraConfigTest {
     assertEquals(Duration.ofSeconds(7), config.localLossTimeout());
     assertEquals(Duration.ofSeconds(10), config.wrapUpTimeout());
     assertEquals(Duration.ofSeconds(5), config.sweepTimeout());
+    assertEquals(WrapUpTimeoutPolicy.KEEP_WAITING, config.wrapUpTimeoutPolicy());
   }
 
   @Test

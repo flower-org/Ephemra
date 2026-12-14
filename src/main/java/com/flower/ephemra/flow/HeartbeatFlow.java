@@ -23,6 +23,7 @@ import com.flower.conf.OutPrm;
 import com.flower.conf.Transition;
 import com.flower.ephemra.Anomaly;
 import com.flower.ephemra.LossReason;
+import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.eventbus.FlowEventBus;
 import java.util.Optional;
 import java.util.UUID;
@@ -300,8 +301,9 @@ public class HeartbeatFlow {
   // ---------------------------------------------------------------- EPHEMERAL_NODE_LOST
 
   /**
-   * The current instance is lost: tells the listener and runs the loss hook, and waits for both to wrap up, at most
-   * {@code wrapUpTimeout}. Close doesn't interrupt a wrap-up; ESTABLISH ends the Flow afterwards.
+   * The current instance is lost: tells the listener and runs the loss hook, and waits for both to wrap up. Past
+   * {@code wrapUpTimeout}, {@code wrapUpTimeoutPolicy} decides. Close doesn't interrupt a wrap-up; ESTABLISH ends the
+   * Flow afterwards.
    */
   @StepFunction(
       transit = "AFTER_EPHEMERAL_NODE_LOST",
@@ -327,18 +329,61 @@ public class HeartbeatFlow {
       @In CompletableFuture<Void> wrapUp,
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
-      @StepRef(note = "wrapped up, or timed out: start anew, or end if close requested") Transition ESTABLISH) {
+      @StepRef(note = "wrapped up, or timed out with CONTINUE: start anew, or end if close requested")
+          Transition ESTABLISH,
+      @StepRef(note = "timed out with KEEP_WAITING: keep waiting") Transition AWAIT_WRAP_UP) {
+    return afterWrapUpWait(node, instance, wrapUp, fired, bus, ESTABLISH, AWAIT_WRAP_UP);
+  }
+
+  /** Keeps waiting for a wrap-up past {@code wrapUpTimeout}, with {@link WrapUpTimeoutPolicy#KEEP_WAITING}. */
+  @StepFunction(transit = "AFTER_AWAIT_WRAP_UP", note = "Keep waiting for the wrap-up; warn every wrapUpTimeout")
+  static CompletableFuture<Optional<CompletableFuture<?>>> AWAIT_WRAP_UP(
+      @In NodeRuntime node, @EventBus FlowEventBus bus) {
+    return bus.next(node.config.wrapUpTimeout());
+  }
+
+  @TransitFunction
+  static Transition AFTER_AWAIT_WRAP_UP(
+      @In NodeRuntime node,
+      @In EphemeralNodeInstance instance,
+      @In CompletableFuture<Void> wrapUp,
+      @InRet Optional<CompletableFuture<?>> fired,
+      @EventBus FlowEventBus bus,
+      @StepRef(note = "wrapped up: start anew, or end if close requested") Transition ESTABLISH,
+      @StepRef(note = "still not wrapped up: keep waiting") Transition AWAIT_WRAP_UP) {
+    return afterWrapUpWait(node, instance, wrapUp, fired, bus, ESTABLISH, AWAIT_WRAP_UP);
+  }
+
+  /** The wrap-up completed: start anew. Timed out: keep waiting, or continue, as the policy says. */
+  private static Transition afterWrapUpWait(
+      NodeRuntime node,
+      EphemeralNodeInstance instance,
+      CompletableFuture<Void> wrapUp,
+      Optional<CompletableFuture<?>> fired,
+      FlowEventBus bus,
+      Transition establish,
+      Transition awaitWrapUp) {
     if (fired.isPresent() && fired.get() == wrapUp) {
-      return ESTABLISH;
+      return establish;
     }
     if (fired.isEmpty()) {
-      bus.unregister(wrapUp);
-      node.warn(
-          "wrap-up of " + instance + " (listener, loss hook) didn't complete within "
-              + node.config.wrapUpTimeout()
-              + "; continuing",
-          new TimeoutException());
-      return ESTABLISH;
+      if (node.config.wrapUpTimeoutPolicy() == WrapUpTimeoutPolicy.KEEP_WAITING) {
+        node.warn(
+            "wrap-up of " + instance + " (listener, loss hook) hasn't completed within "
+                + node.config.wrapUpTimeout()
+                + "; a new instance waits for it",
+            null);
+        return awaitWrapUp;
+      } else {
+        // The wrap-up may still be running while the new instance's logic starts
+        bus.unregister(wrapUp);
+        node.warn(
+            "wrap-up of " + instance + " (listener, loss hook) didn't complete within "
+                + node.config.wrapUpTimeout()
+                + "; continuing with a new instance, which may overlap it",
+            null);
+        return establish;
+      }
     }
     throw new IllegalStateException("unexpected future on the event bus: " + fired.get());
   }

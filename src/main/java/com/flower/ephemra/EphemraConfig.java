@@ -15,8 +15,10 @@ import java.time.Duration;
  *     the voters the deleting voter sees as live, so with 1, a single erroneous voter can delete nodes alone; 2 or
  *     more, with voting nodes in independent processes, is recommended in production. See docs/design.md#2-check
  *   <li>{@code timestampTolerance}: how far timestamps may disagree with the reference time before it's an anomaly
- *   <li>{@code wrapUpTimeout}: how long a lost node's {@link EphemeralNodeListener#onLost} wrap-up may take before
- *     a new node is established anyway; also bounds the {@link LossHook}
+ *   <li>{@code wrapUpTimeout}: how long a lost instance's {@link EphemeralNodeListener#onLost} wrap-up may take
+ *     before {@code wrapUpTimeoutPolicy} applies; also bounds the {@link LossHook}
+ *   <li>{@code wrapUpTimeoutPolicy}: whether to keep waiting for a wrap-up past {@code wrapUpTimeout}, or establish
+ *     a new instance anyway; see {@link WrapUpTimeoutPolicy}
  *   <li>{@code sweepTimeout}: how long one expiry sweep operation (the read, one mark, one delete with its
  *     {@link DeleteHook}) may take before the sweep abandons it and goes on
  * </ul>
@@ -31,7 +33,8 @@ public record EphemraConfig(
     int minQuorum,
     Duration timestampTolerance,
     Duration wrapUpTimeout,
-    Duration sweepTimeout) {
+    Duration sweepTimeout,
+    WrapUpTimeoutPolicy wrapUpTimeoutPolicy) {
 
   public static final EphemraConfig DEFAULTS = builder().build();
 
@@ -43,6 +46,9 @@ public record EphemraConfig(
     requirePositive(timestampTolerance, "timestampTolerance");
     requirePositive(wrapUpTimeout, "wrapUpTimeout");
     requirePositive(sweepTimeout, "sweepTimeout");
+    if (wrapUpTimeoutPolicy == null) {
+      throw new IllegalArgumentException("wrapUpTimeoutPolicy must be set");
+    }
     if (safetyMargin.compareTo(expiryThreshold) >= 0) {
       throw new IllegalArgumentException("safetyMargin must be less than expiryThreshold");
     }
@@ -83,7 +89,8 @@ public record EphemraConfig(
         .minQuorum(minQuorum)
         .timestampTolerance(timestampTolerance)
         .wrapUpTimeout(wrapUpTimeout)
-        .sweepTimeout(sweepTimeout);
+        .sweepTimeout(sweepTimeout)
+        .wrapUpTimeoutPolicy(wrapUpTimeoutPolicy);
   }
 
   private static void requirePositive(Duration value, String name) {
@@ -101,6 +108,7 @@ public record EphemraConfig(
     private Duration timestampTolerance = Duration.ofSeconds(30);
     private Duration wrapUpTimeout = Duration.ofSeconds(10);
     private Duration sweepTimeout = Duration.ofSeconds(5);
+    private WrapUpTimeoutPolicy wrapUpTimeoutPolicy = WrapUpTimeoutPolicy.KEEP_WAITING;
 
     private Builder() {}
 
@@ -144,6 +152,11 @@ public record EphemraConfig(
       return this;
     }
 
+    public Builder wrapUpTimeoutPolicy(WrapUpTimeoutPolicy value) {
+      wrapUpTimeoutPolicy = value;
+      return this;
+    }
+
     public EphemraConfig build() {
       return new EphemraConfig(
           heartbeatInterval,
@@ -153,7 +166,8 @@ public record EphemraConfig(
           minQuorum,
           timestampTolerance,
           wrapUpTimeout,
-          sweepTimeout);
+          sweepTimeout,
+          wrapUpTimeoutPolicy);
     }
   }
 }

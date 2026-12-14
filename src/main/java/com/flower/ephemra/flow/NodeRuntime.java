@@ -301,7 +301,17 @@ public final class NodeRuntime implements EphemeralNode {
   private CompletableFuture<Void> tellListenerLost(EphemeralNodeInstance instance, LossReason reason) {
     try {
       CompletableFuture<Void> wrapUp = listener.onLost(instance.nodeId, reason);
-      return wrapUp == null ? CompletableFuture.completedFuture(null) : wrapUp.handle((v, e) -> null);
+      if (wrapUp == null) {
+        return CompletableFuture.completedFuture(null);
+      }
+      // A failed wrap-up is over too, but its failure is reported
+      return wrapUp.handle(
+          (v, error) -> {
+            if (error != null) {
+              LOGGER.log(Level.WARNING, "Ephemra listener onLost wrap-up of " + instance + " failed", error);
+            }
+            return null;
+          });
     } catch (RuntimeException e) {
       LOGGER.log(Level.WARNING, "Ephemra listener onLost failed", e);
       return CompletableFuture.completedFuture(null);

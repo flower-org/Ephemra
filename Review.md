@@ -589,6 +589,8 @@ In required mode, initialization failure should prevent that connection from bei
 
 ## EPH-12. Configuration consistency is assumed rather than enforced
 
+TODO: add config to Node itself in store?
+
 **Severity: Low-medium for managed deployments; potentially high for mixed deployments**
 
 **Location:** `EphemraConfig.java`
