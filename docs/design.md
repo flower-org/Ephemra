@@ -23,6 +23,8 @@ and talks to the database through the Vert.x reactive MySQL client; see
 - Deleting a node can trigger custom logic exactly once (e.g. an entity status change, or deleting your rows
   that reference it).
 - The same protocol works on a single MySQL server and on a Galera cluster.
+- No clock synchronization: liveness and deletes depend only on local monotonic clocks, never on wall clocks
+  agreeing across processes or database nodes.
 - Anomalies (clock skew, false expiry, inconsistent marks) are detected and reported, not silently ignored.
 - Fully non-blocking: no thread ever waits on I/O or sleeps.
 
@@ -189,19 +191,23 @@ decision. A voter's new instance starts with an empty map and measures again, wh
 
 #### 2. Check
 
-A node is deleted only if:
+A node is deleted only if **a quorum agrees**: at least `Q` marks exist whose `observed_version` equals the
+node's **current** `heartbeat_version`, from markers that the checking voter sees as live, excluding the node
+itself. A heartbeat bumps the version, which invalidates all older marks automatically.
 
-- **A quorum agrees**: at least `Q` marks exist whose `observed_version` equals the node's **current**
-  `heartbeat_version`, from markers that the checking voter sees as live, excluding the node itself. A
-  heartbeat bumps the version, which invalidates all older marks automatically.
-- **The timestamps are consistent with the reference time**, as seen by the checking voter's clock:
-  - `last_heartbeat_at` and every counted mark's `marked_at` are not ahead of the reference time by more
-    than `timestampTolerance`;
-  - every counted mark's `marked_at` is no earlier than `last_heartbeat_at + elapsed_ms`, within
-    `timestampTolerance`. A marker that claims a longer stall than its own timestamp allows has a broken
-    clock or a bug.
+The timestamps are checked against the reference time too, as seen by the checking voter's clock, but they're
+only **reported**, never block a delete:
 
-  A violation is an anomaly. It is reported and blocks deleting that node until the timestamps change.
+- `last_heartbeat_at` and every counted mark's `marked_at` should not be ahead of the reference time by more
+  than `timestampTolerance`;
+- every counted mark's `marked_at` should be no earlier than `last_heartbeat_at + elapsed_ms`, within
+  `timestampTolerance`: a marker that claims a longer stall than the timestamps allow has a skewed clock, or
+  measures wrong.
+
+Wall clocks never decide whether a node is deleted, so Ephemra doesn't need them synchronized. A skewed clock
+can't keep a dead node alive: blocking on these timestamps would, for good, since a dead node's
+`last_heartbeat_at` and its marks never change again. The protocol relies only on local monotonic clocks running
+at about the same rate: their drift over `N` must stay within `safetyMargin`.
 
 **Quorum**: a majority of the voting nodes the checking voter currently sees as live, itself included and the
 node being checked excluded, but never below `minQuorum`:
@@ -569,6 +575,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | A node can't reach the database | It reports its instance lost at its local deadline, retries establishing new ones with backoff, and succeeds once the database is back. |
 | Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is deleted by voters. |
 | A node heartbeats while being deleted | Either the heartbeat commits first (version changes, the delete matches no row) or the delete commits first (the heartbeat matches no row). Never both. |
+| A process's wall clock is skewed | Its timestamps are reported (`FUTURE_TIMESTAMP`, `MARK_TIME_MISMATCH`); its nodes' liveness and deletes are unaffected. |
 | One voter has a fast clock or a bug | It marks early, but can't reach `Q` alone while other voters are live. Mark/timestamp disagreements are reported. |
 | Two voters delete the same node | One commits; the other matches no row or gets a Galera certification conflict. Hooks commit once. |
 | A voter's instance is lost | Its sweep stops marking and deleting, clears its stall map, and votes as the new instance once established. |
@@ -582,7 +589,9 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 1. **Reference time.** What is the "precise time signal" (сигнал точного времени): NTP-synchronized host
    clocks, the time of one designated database node, or something external? This doc uses it only for
    anomaly checks, not for liveness.
-2. **Should timestamp anomalies block deletes** (proposed) or only be reported?
+2. **Should timestamp anomalies block deletes?** Answered: no, they're only reported (see [Check](#2-check)).
+   Blocking would make deletes depend on synchronized wall clocks, and a dead node with a skewed timestamp
+   could never be deleted.
 3. **Named nodes.** Locks and leader election need unique names. A dead node's row blocks re-creating the same
    name until voters delete it, `N` after its last heartbeat. Should names live in a separate unique table?
 4. **References.** Answered: your tables' references to ephemeral nodes are deleted by a delete hook (see

@@ -704,7 +704,7 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void futureHeartbeatTimestampIsReportedOnceAndBlocksExpiry() {
+  void futureHeartbeatTimestampIsReportedOnceButDoesntBlockTheDelete() {
     new SimProcess("A").voter();
     new SimProcess("B").voter();
     SimProcess d = new SimProcess("D", Duration.ofMinutes(1), CONFIG);
@@ -714,7 +714,8 @@ public class EphemraSimulationTest {
     d.crash();
     advanceSeconds(20);
 
-    assertEquals("ACTIVE", store.status(dVoter));
+    // Wall clocks never decide: D's clock being a minute ahead doesn't keep it alive
+    assertEquals("DELETED", store.status(dVoter));
     List<Anomaly> reported = anomalies(Anomaly.Type.FUTURE_TIMESTAMP);
     assertEquals(2, reported.size(), "once by A's voter and once by B's: " + reported);
     for (Anomaly anomaly : reported) {
@@ -724,7 +725,7 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void markInconsistentWithHeartbeatTimeIsReportedAndBlocksExpiry() {
+  void markInconsistentWithHeartbeatTimeIsReportedButDoesntBlockTheDelete() {
     // A's clock is a minute behind, so its voter's marks claim a stall that ended before the heartbeat
     String aVoter = new SimProcess("A", Duration.ofMinutes(-1), CONFIG).voter().currentNodeId();
     new SimProcess("B").voter();
@@ -735,7 +736,8 @@ public class EphemraSimulationTest {
     c.crash();
     advanceSeconds(20);
 
-    assertEquals("ACTIVE", store.status(cVoter));
+    // Wall clocks never decide: A's clock being a minute behind doesn't keep C alive
+    assertEquals("DELETED", store.status(cVoter));
     List<Anomaly> reported = anomalies(Anomaly.Type.MARK_TIME_MISMATCH);
     assertFalse(reported.isEmpty());
     for (Anomaly anomaly : reported) {

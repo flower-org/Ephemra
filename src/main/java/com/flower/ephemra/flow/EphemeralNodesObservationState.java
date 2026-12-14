@@ -148,7 +148,7 @@ final class EphemeralNodesObservationState {
     Deque<DeleteRequest> toDelete = new ArrayDeque<>();
     for (EphemeralNodeRecord node : stalled) {
       DeleteRequest request =
-          check(env, self, node, marksByNode.getOrDefault(node.nodeId(), List.of()), liveVoters, wallNow);
+          check(env, self, node, marksByNode.getOrDefault(node.nodeId(), List.of()), liveVoters);
       if (request != null) {
         toDelete.add(request);
       }
@@ -156,15 +156,17 @@ final class EphemeralNodesObservationState {
     return new TickPlan(newMarks, toDelete);
   }
 
-  /** Returns the delete request if {@code node} passes the quorum and timestamp checks, else null. */
+  /**
+   * Returns the delete request if a quorum of live voters marked {@code node} at its current version, else null.
+   * Timestamps are checked too, but only reported: wall clocks never decide whether a node is deleted.
+   */
   @Nullable
   private DeleteRequest check(
       NodeRuntime env,
       String self,
       EphemeralNodeRecord node,
       List<NodeMark> nodeMarks,
-      Set<String> liveVoters,
-      Instant wallNow) {
+      Set<String> liveVoters) {
     // A node doesn't vote on itself
     List<String> live = new ArrayList<>(liveVoters);
     live.remove(node.nodeId());
@@ -173,20 +175,16 @@ final class EphemeralNodesObservationState {
       return null;
     }
 
-    boolean blocked = isFuture(env, node.lastHeartbeatAt(), wallNow);
     int matching = 0;
     for (NodeMark mark : nodeMarks) {
       if (mark.observedVersion() != node.heartbeatVersion() || !live.contains(mark.markerNodeId())) {
         continue;
       }
       matching++;
-      if (isFuture(env, mark.markedAt(), wallNow)) {
-        blocked = true;
-      }
-      // The marker saw the node stall for elapsedMs after a heartbeat stamped lastHeartbeatAt
+      // The marker saw the node stall for elapsedMs after a heartbeat stamped lastHeartbeatAt. A mismatch means a
+      // skewed wall clock, or a marker measuring wrong: reported, but it doesn't block, as wall clocks may disagree
       Instant earliestPlausible = node.lastHeartbeatAt().plusMillis(mark.elapsedMs());
       if (mark.markedAt().plus(env.config.timestampTolerance()).isBefore(earliestPlausible)) {
-        blocked = true;
         report(
             env,
             new Anomaly(
@@ -203,10 +201,11 @@ final class EphemeralNodesObservationState {
             mark.markerNodeId());
       }
     }
-    if (blocked || matching < quorum) {
+    if (matching >= quorum) {
+      return new DeleteRequest(node, live, quorum, self);
+    } else {
       return null;
     }
-    return new DeleteRequest(node, live, quorum, self);
   }
 
   /** "Someone marked me expired, but I'm OK": marks at the voter's own current version while it heartbeats fine. */

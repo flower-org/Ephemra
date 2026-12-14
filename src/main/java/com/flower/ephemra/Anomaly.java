@@ -15,11 +15,11 @@ import javax.annotation.Nullable;
  */
 public record Anomaly(Type type, String nodeId, @Nullable String suspectNodeId, String detail) {
   public enum Type {
-    /** A timestamp is ahead of the observing voter's reference time by more than the tolerance. Blocks expiry. */
+    /** A timestamp is ahead of the observing voter's reference time by more than the tolerance. */
     FUTURE_TIMESTAMP,
     /**
      * A mark's {@code marked_at} is inconsistent with the node's {@code last_heartbeat_at} plus the
-     * marker's measured stall. Blocks expiry.
+     * marker's measured stall.
      */
     MARK_TIME_MISMATCH,
     /** "Someone marked me expired, but I'm OK": a mark on a voting node, seen by itself while it heartbeats fine. */
