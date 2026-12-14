@@ -30,18 +30,7 @@ public class EphemeralNodesObservationStateTest {
 
   private final AtomicLong nanos = new AtomicLong(Duration.ofHours(1).toNanos());
   /** N = 10 s, T = 2 s, minQuorum = 1. */
-  private final NodeRuntime env =
-      NodeRuntime.create(
-          "A",
-          true,
-          EphemraConfig.DEFAULTS,
-          new UnusedStore(),
-          DeleteHook.none(),
-          null,
-          Clock.fixed(T0, ZoneOffset.UTC),
-          nanos::get,
-          new EphemeralNodeListener() {},
-          anomaly -> {});
+  private NodeRuntime env = runtime(EphemraConfig.DEFAULTS);
   private final EphemeralNodesObservationState state = new EphemeralNodesObservationState();
   private final EphemeralNodeInstance voter = new EphemeralNodeInstance("a");
   /** Voting nodes a (this voter), b and c, and a non-voting node d, none heartbeating. */
@@ -92,6 +81,38 @@ public class EphemeralNodesObservationStateTest {
     }
     advance(Duration.ofSeconds(5));
     assertEquals(3, read().newMarks.size());
+  }
+
+  @Test
+  void stallsNeedCeilingOfNOverTReads() {
+    // N / T = 10 / 6 isn't whole: 2 further reads are needed, not 1
+    env = runtime(EphemraConfig.DEFAULTS.toBuilder().tickInterval(Duration.ofSeconds(6)).build());
+    read();
+    // The clock jumps 5 s ahead just before the next read, 6 s later in real time: it measures 11 s
+    advance(Duration.ofSeconds(11));
+    EphemeralNodesObservationState.TickPlan plan = read();
+    assertTrue(plan.newMarks.isEmpty(), plan.newMarks.toString());
+    assertEquals(Set.of("a", "b", "c"), env.lastLiveVoters());
+
+    advance(Duration.ofSeconds(6));
+    plan = read();
+    assertEquals(
+        Set.of("b", "c", "d"), plan.newMarks.stream().map(NodeMark::markedNodeId).collect(Collectors.toSet()));
+    assertEquals(Set.of("a"), env.lastLiveVoters());
+  }
+
+  private NodeRuntime runtime(EphemraConfig config) {
+    return NodeRuntime.create(
+        "A",
+        true,
+        config,
+        new UnusedStore(),
+        DeleteHook.none(),
+        null,
+        Clock.fixed(T0, ZoneOffset.UTC),
+        nanos::get,
+        new EphemeralNodeListener() {},
+        anomaly -> {});
   }
 
   private EphemeralNodesObservationState.TickPlan read() {

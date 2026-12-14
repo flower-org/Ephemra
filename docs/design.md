@@ -42,7 +42,7 @@ and talks to the database through the Vert.x reactive MySQL client; see
 | **Ephemeral node** | A node kept alive by heartbeats until it's closed (`EphemeralNode`). Every node is created the same way, and is either voting or non-voting. |
 | **Instance** | One row of a node, with its own id. When an instance is lost, the node continues with a new one. |
 | **Voting node** | A node that also runs an expiry sweep: it marks other nodes that stopped heartbeating, and deletes them once a quorum agrees. Each voting node has one vote; an entity may have any number of them. |
-| **Live voter** | A voting node that the *observing* voting node hasn't seen stall: its version changed within the last `N` seconds, or `N / T` reads. Each voter keeps its own view; there's no shared "live" flag or membership. |
+| **Live voter** | A voting node that the *observing* voting node hasn't seen stall: its version changed within the last `N` seconds, or `ceil(N / T)` reads. Each voter keeps its own view; there's no shared "live" flag or membership. |
 | **Heartbeat** | An update proving a node's instance is still alive. |
 | **Mark** | One voting node's vote that a node has been without a heartbeat for at least `N` seconds (`EphemeralNodeMark`). |
 | **Quorum** | The number of matching marks required before a node may be deleted. |
@@ -163,7 +163,7 @@ established, voting as that instance:
   number of voting nodes, and each counts.
 - **Liveness is local**: each voting node decides which other voting nodes are live by watching them in its own
   stall map (see [Mark](#1-mark)). A voter is live in that view while its row exists and it isn't stalled: its
-  version changed within the last `N` seconds, or within the last `N / T` reads. A voter seen for the first time
+  version changed within the last `N` seconds, or within the last `ceil(N / T)` reads. A voter seen for the first time
   counts as live until it stalls. A voter always counts itself as live, within its own loss deadline.
 - **Dead voters are voted out** like any node: marked and deleted by the live voters.
 - **Instance loss**: when a voting node's instance is lost, or its loss deadline passes, its sweep stops
@@ -185,9 +185,13 @@ Mark ephemeral nodes that have gone `N` seconds without activity.
   Every node but the voter itself is observed, whoever owns it.
 - Keep an in-memory map `node → (version, firstSeenMonotonic)`. When the version changes, reset the entry.
 - If a node's version has stayed the same for `elapsed ≥ N` on the voter's **monotonic** clock, **and** through
-  at least `N / T` further reads, upsert a mark `(node, self, observed_version = version, elapsed_ms, marked_at)`.
-  Reads are a tick apart in real time, so a jump of the voter's monotonic clock can't fake a stall. Normally both
-  hold at the same time; slow ticks only delay marking.
+  at least `ceil(N / T)` further reads, upsert a mark `(node, self, observed_version = version, elapsed_ms,
+  marked_at)`. Reads are a tick apart in real time, so a jump of the voter's monotonic clock alone can't fake a
+  stall. Normally both hold at the same time; slow ticks only delay marking.
+
+  This assumes the scheduler spaces reads by `T`. The scheduler runs on the same monotonic clock, so if it jumps,
+  a pending tick fires early, once: the real observation can then fall short of `N` by up to about `T`. Keep `T`
+  at most `safetyMargin` (the defaults are 2 s and 3 s), so that an owner still gives its instance up first.
 
 The same stall map gives the voter its view of which voting nodes are live (see [Voting nodes](#voting-nodes)).
 
@@ -609,7 +613,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is deleted by voters. |
 | A node heartbeats while being deleted | Either the heartbeat commits first (version changes, the delete matches no row) or the delete commits first (the heartbeat matches no row). Never both. |
 | A process's wall clock is skewed | Its timestamps are reported (`FUTURE_TIMESTAMP`, `MARK_TIME_MISMATCH`); its nodes' liveness and deletes are unaffected. |
-| One voter has a fast clock or a bug | If it still sees the other voters as live, it can't reach `Q` alone. A jump of its monotonic clock can't make them look stalled (marks need `N / T` reads too). But a voter that does see the others as stalled can delete alone when `minQuorum` is 1: use `minQuorum(2)` or more to guard against it. Timestamp disagreements are reported. |
+| One voter has a fast clock or a bug | If it still sees the other voters as live, it can't reach `Q` alone. A jump of its monotonic clock can't make them look stalled (marks need `ceil(N / T)` reads too, and `T ≤ safetyMargin` covers a tick that fires early). But a voter that does see the others as stalled can delete alone when `minQuorum` is 1: use `minQuorum(2)` or more to guard against it. Timestamp disagreements are reported. |
 | Two voters delete the same node | One commits; the other matches no row or gets a Galera certification conflict. Hooks commit once. |
 | A voter's instance is lost | Its sweep stops marking and deleting, clears its stall map, and votes as the new instance once established. |
 | A node is closed | Its listener is told it's lost (`CLOSED`); the row is left for voters to delete. |

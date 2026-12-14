@@ -52,11 +52,13 @@ final class EphemeralNodesObservationState {
 
     /**
      * Stalled: the version stayed the same for {@code N} on this voter's monotonic clock, and through at least
-     * {@code N / T} further reads. Reads are a tick apart in real time, so a jump of the clock can't fake a stall.
+     * {@code ceil(N / T)} further reads. Reads are a tick apart in real time, so a jump of the clock can't fake a
+     * stall on its own.
      */
     boolean stalled(long now, NodeRuntime env) {
-      long minReads = env.expiryNanos() / env.config.tickInterval().toNanos();
-      return now - sinceNanos >= env.expiryNanos() && reads - 1 >= minReads;
+      long n = env.expiryNanos();
+      long minReads = 1 + (n - 1) / env.config.tickInterval().toNanos();
+      return now - sinceNanos >= n && reads - 1 >= minReads;
     }
   }
 
