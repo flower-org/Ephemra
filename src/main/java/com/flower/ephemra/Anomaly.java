@@ -24,7 +24,7 @@ public record Anomaly(Type type, String nodeId, @Nullable String suspectNodeId, 
     MARK_TIME_MISMATCH,
     /** "Someone marked me expired, but I'm OK": a mark on a voting node, seen by itself while it heartbeats fine. */
     MARKED_WHILE_HEALTHY,
-    /** A node was expired or deleted while its own local loss deadline hadn't passed yet. */
+    /** A node's heartbeat matched no {@code ACTIVE} row while its own local loss deadline hadn't passed yet. */
     EXPIRED_WHILE_HEALTHY
   }
 }

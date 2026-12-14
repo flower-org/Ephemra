@@ -116,13 +116,13 @@ public class ExpirySweepFlow {
       @StepRef(note = "tick interval elapsed") Transition READ,
       @StepRef(note = "voter's instance lost: stop voting") Transition AWAIT_INSTANCE,
       @Terminal(note = "close requested") Transition END) {
-    if (fired.isPresent() && fired.get() == voter.ended) {
+    if (fired.isEmpty()) {
+      return READ;
+    }
+    if (fired.get() == voter.ended) {
       // The others already count the lost instance as dead: stop voting until a new one is established
       observedNodes.clear();
       return stopVoting(node, AWAIT_INSTANCE);
-    }
-    if (fired.isEmpty()) {
-      return READ;
     }
     return onClose(node, fired.get(), END);
   }
@@ -213,10 +213,11 @@ public class ExpirySweepFlow {
     CompletableFuture<Integer> deleted =
         node.store.deleteExpired(
             plan.wallNow.minus(node.config.tombstoneGrace()), node.config.deleteBatchSize());
-    if (!plan.hasStaleMarks) {
+    if (plan.hasStaleMarks) {
+      return deleted.thenComposeAsync(count -> node.store.deleteStaleMarks(), exec).thenApply(count -> null);
+    } else {
       return deleted.thenApply(count -> null);
     }
-    return deleted.thenComposeAsync(count -> node.store.deleteStaleMarks(), exec).thenApply(count -> null);
   }
 
   @TransitFunction
@@ -233,11 +234,14 @@ public class ExpirySweepFlow {
   /** Whether EXPIRE should run: candidates are left, and this node still votes as {@code voter}. */
   private static boolean mayExpire(
       NodeRuntime node, EphemeralNodeInstance voter, ObservedEphemeralNodes.TickPlan plan) {
-    // A node whose instance is lost stops voting immediately
-    if (voter.ended.isDone() || node.closing()) {
+    boolean stillVoting = !voter.ended.isDone() && !node.closing();
+    if (stillVoting) {
+      return !plan.toExpire.isEmpty();
+    } else {
+      // A node whose instance is lost stops voting immediately
       plan.toExpire.clear();
+      return false;
     }
-    return !plan.toExpire.isEmpty();
   }
 
   private static Transition stopVoting(NodeRuntime node, Transition next) {

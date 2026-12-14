@@ -22,7 +22,7 @@ public interface EphemraStore<TX> {
   /**
    * Bumps {@code heartbeat_version} of an {@code ACTIVE} node.
    *
-   * @return false if no {@code ACTIVE} node was updated, i.e. it was expired or deleted
+   * @return false if no {@code ACTIVE} row with this id was updated
    */
   CompletableFuture<Boolean> heartbeat(String nodeId, Instant now);
 

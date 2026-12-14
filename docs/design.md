@@ -116,7 +116,7 @@ id. This is the same for voting and non-voting nodes:
     WHERE ephemeral_node_id = :id AND status = 'ACTIVE';
    ```
 
-   If this updates 0 rows, the instance has been expired or deleted: it's **lost** (and an anomaly, if the
+   If this updates 0 rows, there's no `ACTIVE` row with the instance's id: it's **lost** (and an anomaly, if the
    node believed itself healthy).
 3. **Local loss deadline**: if no heartbeat completes for `N - safetyMargin` seconds, measured on the node's
    monotonic clock from when it *sent* its last successful heartbeat, the instance is lost, even if the
@@ -261,7 +261,7 @@ The notes list three anomalies. Each is reported through a callback and logged; 
 | A timestamp is in the future relative to the reference time by more than ±30 s | `FUTURE_TIMESTAMP` | Any voter reading `last_heartbeat_at` or `marked_at` | Clock skew on the node or marker |
 | A mark doesn't match the reference time signal for delete/expire | `MARK_TIME_MISMATCH` | Check step | Marker clock skew or a buggy/stalled marker |
 | "Someone marked me expired, but I'm OK" | `MARKED_WHILE_HEALTHY` | A voting node: marks exist at its own current version while it heartbeats fine | A slow or faulty marker |
-| ... and the node was actually expired | `EXPIRED_WHILE_HEALTHY` | Any node: heartbeat updates 0 rows before its local loss deadline | False expiry: monotonic clock drift, a voter bug, or someone else deleting rows |
+| ... and its heartbeat matches no `ACTIVE` row | `EXPIRED_WHILE_HEALTHY` | Any node: heartbeat updates 0 rows before its local loss deadline | False expiry: monotonic clock drift, a voter bug, or someone else deleting rows |
 
 `Anomaly.suspectNodeId` names the node whose clock or behaviour is suspect. Each anomaly is reported once per
 node, anomaly type and suspect, not on every tick.

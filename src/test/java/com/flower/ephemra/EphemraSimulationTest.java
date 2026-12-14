@@ -369,7 +369,7 @@ public class EphemraSimulationTest {
     assertNotNull(second);
     assertNotEquals(first, second);
     assertEquals(
-        List.of("established " + first, "lost " + first + " DEADLINE", "established " + second),
+        List.of("established " + first, "lost " + first + " ABANDON", "established " + second),
         recorder.events);
     assertEquals("ACTIVE", store.status(second));
     assertTrue(vc.isVotingNow());
@@ -397,7 +397,7 @@ public class EphemraSimulationTest {
     advanceSeconds(3.7);
     assertEquals(List.of("established " + first), recorder.events);
     advanceSeconds(0.2);
-    assertEquals(List.of("established " + first, "lost " + first + " DEADLINE"), recorder.events);
+    assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events);
     assertNull(node.currentNodeId());
     assertFalse(node.established().isDone());
     // ...while voters can't expire it before 2 + N = 7s
@@ -456,7 +456,7 @@ public class EphemraSimulationTest {
     advanceSeconds(3.7);
     assertEquals(1, recorder.events.size());
     advanceSeconds(0.2);
-    assertEquals(List.of("established " + first, "lost " + first + " DEADLINE"), recorder.events);
+    assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events);
 
     // A hung insert times out after N - safetyMargin and counts as a failed attempt
     advanceSeconds(4.2);
@@ -482,7 +482,7 @@ public class EphemraSimulationTest {
     String second = node.currentNodeId();
     assertNotNull(second);
     assertEquals(
-        List.of("established " + first, "lost " + first + " DEADLINE", "established " + second),
+        List.of("established " + first, "lost " + first + " ABANDON", "established " + second),
         recorder.events);
 
     // The abandoned heartbeat now completes; the node must not mistake it for anything it waits for
@@ -508,7 +508,7 @@ public class EphemraSimulationTest {
     advanceSeconds(2.2);
     store.forceExpire(first, sim.realNow());
     advanceSeconds(1);
-    assertEquals(List.of("established " + first, "lost " + first + " EXPIRED"), recorder.events);
+    assertEquals(List.of("established " + first, "lost " + first + " RECORD_NOT_FOUND"), recorder.events);
 
     CompletableFuture<Void> closed = node.close();
     advanceSeconds(1);
@@ -538,7 +538,7 @@ public class EphemraSimulationTest {
     String second = recorder.last();
     assertNotEquals(first, second);
     assertEquals(
-        List.of("established " + first, "lost " + first + " EXPIRED", "established " + second),
+        List.of("established " + first, "lost " + first + " RECORD_NOT_FOUND", "established " + second),
         recorder.events);
     assertEquals("ACTIVE", store.status(second));
   }
@@ -575,7 +575,7 @@ public class EphemraSimulationTest {
     advanceSeconds(2.2);
     store.forceExpire(first, sim.realNow());
     advanceSeconds(2);
-    assertEquals(List.of("established " + first, "lost " + first + " EXPIRED"), recorder.events);
+    assertEquals(List.of("established " + first, "lost " + first + " RECORD_NOT_FOUND"), recorder.events);
     assertNull(node.currentNodeId());
 
     wrapUp.complete(null);

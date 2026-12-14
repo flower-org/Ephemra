@@ -195,7 +195,7 @@ public class HeartbeatFlow {
         return HEARTBEAT;
       } else {
         // The pause ends at the heartbeat interval, or at the loss deadline if that's sooner
-        lossReason.setOutValue(LossReason.DEADLINE);
+        lossReason.setOutValue(LossReason.ABANDON);
         return EPHEMERAL_NODE_LOST;
       }
     }
@@ -238,16 +238,16 @@ public class HeartbeatFlow {
         return PAUSE;
       }
       if (error == null) {
-        // The heartbeat matched no ACTIVE row: the instance was expired or deleted
+        // The heartbeat matched no ACTIVE row with this instance's id
         if (node.remainingNanos(instance) > 0) {
           node.report(
               new Anomaly(
                   Anomaly.Type.EXPIRED_WHILE_HEALTHY,
                   instance.nodeId,
                   null,
-                  "node was expired or deleted before its local loss deadline"));
+                  "heartbeat matched no ACTIVE row before the local loss deadline"));
         }
-        lossReason.setOutValue(LossReason.EXPIRED);
+        lossReason.setOutValue(LossReason.RECORD_NOT_FOUND);
         return EPHEMERAL_NODE_LOST;
       }
       // The heartbeat failed. Not lost yet: the local loss deadline decides
@@ -257,7 +257,7 @@ public class HeartbeatFlow {
     if (fired.isEmpty()) {
       // The local loss deadline passed before the heartbeat completed: abandon it
       bus.unregister(inFlight.future());
-      lossReason.setOutValue(LossReason.DEADLINE);
+      lossReason.setOutValue(LossReason.ABANDON);
       return EPHEMERAL_NODE_LOST;
     }
     bus.unregister(inFlight.future());
