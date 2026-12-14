@@ -224,7 +224,16 @@ public final class NodeRuntime implements EphemeralNode {
 
   /** Time left before {@code instance}'s local loss deadline; zero or less once it has passed. */
   long remainingNanos(EphemeralNodeInstance instance) {
-    return lossTimeoutNanos() - (nanoTime() - instance.lastSuccessSentNanos.get());
+    return remainingNanos(instance, nanoTime());
+  }
+
+  long remainingNanos(EphemeralNodeInstance instance, long now) {
+    return instance.remainingNanos(now, lossTimeoutNanos());
+  }
+
+  /** A heartbeat sent at {@code sentNanos} succeeded; see {@link EphemeralNodeInstance#renew}. */
+  boolean renew(EphemeralNodeInstance instance, long sentNanos) {
+    return instance.renew(sentNanos, nanoTime(), lossTimeoutNanos());
   }
 
   @Nullable

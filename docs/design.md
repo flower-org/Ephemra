@@ -133,8 +133,10 @@ id. This is the same for voting and non-voting nodes:
    The deadline is authoritative; a wait's timeout only wakes the node up. A result can be handled late, e.g.
    after a GC pause, so the deadline is checked again when an insert or a heartbeat result is handled, before a
    heartbeat is sent, and before the node votes. An insert handled past the deadline counts as a failed attempt,
-   even if it succeeded, and a successful heartbeat extends the instance only if its new deadline, counted from
-   when it was sent, hasn't passed.
+   even if it succeeded. A successful heartbeat moves the deadline to count from when it was sent, but only if
+   the deadline it renews hasn't passed yet: **expiry is final**. Once anyone has seen the instance expired,
+   including through `isCurrent` or `currentNodeId`, it never becomes valid again, so the local validity signal
+   only ever goes from valid to expired.
 4. **Lost means gone**: on any loss, the node's listener is told (`EphemeralNodeListener.onLost`), and stops
    acting on anything the node represented (lock, leadership, membership). The node waits for that wrap-up,
    at most `wrapUpTimeout`, and then starts again at step 1 with a **new** instance. A lost instance is

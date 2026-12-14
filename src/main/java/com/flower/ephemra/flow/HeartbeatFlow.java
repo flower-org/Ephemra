@@ -98,7 +98,7 @@ public class HeartbeatFlow {
     EphemeralNodeInstance next = new EphemeralNodeInstance(UUID.randomUUID().toString());
     instance.setOutValue(next);
     if (!node.closing()) {
-      next.lastSuccessSentNanos.set(node.nanoTime());
+      next.start(node.nanoTime());
       CompletableFuture<Void> inserting =
           node.store
               .ensureEntity(node.ownerEntityId)
@@ -219,9 +219,11 @@ public class HeartbeatFlow {
       @In EphemeralNodeInstance instance,
       @EventBus FlowEventBus bus,
       @Out OutPrm<Heartbeat> inFlight) {
-    long remaining = node.remainingNanos(instance);
+    // One sample both decides whether to send, and is the send time
+    long now = node.nanoTime();
+    long remaining = node.remainingNanos(instance, now);
     if (remaining > 0) {
-      long sentNanos = node.nanoTime();
+      long sentNanos = now;
       CompletableFuture<Boolean> heartbeat = node.store.heartbeat(instance.nodeId, node.clock.instant());
       inFlight.setOutValue(new Heartbeat(heartbeat, sentNanos));
       bus.register(heartbeat);
@@ -249,10 +251,9 @@ public class HeartbeatFlow {
     if (fired.isPresent() && fired.get() == inFlight.future()) {
       Throwable error = NodeRuntime.failure(inFlight.future());
       if (error == null && inFlight.future().getNow(false)) {
-        // The heartbeat updated the row: it existed when the heartbeat committed. The new deadline counts from
-        // when the heartbeat was sent, and decides, as the result may be handled late, e.g. after a freeze
-        instance.lastSuccessSentNanos.accumulateAndGet(inFlight.sentNanos(), Math::max);
-        if (node.remainingNanos(instance) > 0) {
+        // The heartbeat updated the row: the deadline counts from when it was sent, unless the deadline it renews
+        // has already passed, e.g. when this is handled late, after a freeze. Expiry is final
+        if (node.renew(instance, inFlight.sentNanos())) {
           return PAUSE;
         } else {
           lossReason.setOutValue(LossReason.ABANDON);

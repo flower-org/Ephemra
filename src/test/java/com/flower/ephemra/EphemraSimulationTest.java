@@ -521,6 +521,32 @@ public class EphemraSimulationTest {
   }
 
   @Test
+  void aHeartbeatSuccessHandledPastTheDeadlineDoesntMakeTheInstanceCurrentAgain() {
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    // The last successful heartbeat is sent at 2s: the deadline is at 6s. The one sent at 3s is slow
+    advanceSeconds(2.5);
+    a.connection.holdHeartbeats = true;
+    advanceSeconds(1);
+    // The process freezes, so the attempt's timeout doesn't fire, and the deadline passes
+    a.crash();
+    advanceSeconds(2.7);
+    assertFalse(node.isCurrent(first));
+
+    // The heartbeat sent at 3s succeeds now, at 6.2s. It would move the deadline to 7s, but expiry is final
+    a.connection.holdHeartbeats = false;
+    a.connection.releaseHeld();
+    assertFalse(node.isCurrent(first));
+    assertNull(node.currentNodeId());
+
+    a.resume();
+    assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events.subList(0, 2));
+  }
+
+  @Test
   void anInsertHandledAfterTheLossDeadlineIsntEstablished() {
     SimProcess a = new SimProcess("A");
     a.connection.holdInserts = true;
