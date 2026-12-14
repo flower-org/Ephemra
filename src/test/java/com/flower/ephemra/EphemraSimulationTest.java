@@ -632,7 +632,7 @@ public class EphemraSimulationTest {
 
     advanceSeconds(2.2);
     long version = store.row(aVoter).version;
-    store.upsertMarks(List.of(new NodeMark(aVoter, someone, version, 5000, sim.realNow()))).join();
+    assertTrue(store.upsertMark(new NodeMark(aVoter, someone, version, 5000, sim.realNow())).join());
     advanceSeconds(0.5);
 
     List<Anomaly> reported = anomalies(Anomaly.Type.MARKED_WHILE_HEALTHY);
@@ -686,6 +686,29 @@ public class EphemraSimulationTest {
       assertEquals(aVoter, anomaly.suspectNodeId());
       assertEquals(cVoter, anomaly.nodeId());
     }
+  }
+
+  @Test
+  void aMarkThatFailsDoesntStopTheTick() {
+    SimProcess a = new SimProcess("A");
+    a.voter();
+    SimProcess c = new SimProcess("C");
+    String first = c.node();
+    String second = c.node();
+
+    advanceSeconds(2);
+    c.crash();
+    // A alone is the quorum. One of its two marks fails: it still writes the other, and deletes that node
+    a.connection.marksToFail.set(1);
+    while (deleted.isEmpty()) {
+      advanceSeconds(0.1);
+    }
+    assertEquals(1, deleted.size());
+    assertEquals(0, a.connection.marksToFail.get());
+
+    // The next tick marks the other node again, and deletes it
+    advanceSeconds(1);
+    assertEquals(Set.of(first, second), Set.copyOf(deleted.stream().map(DeletedNode::nodeId).toList()));
   }
 
   @Test

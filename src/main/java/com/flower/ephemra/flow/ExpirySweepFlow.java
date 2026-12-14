@@ -18,6 +18,7 @@ import com.flower.conf.OutPrm;
 import com.flower.conf.ReturnValueOrException;
 import com.flower.conf.Transition;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
+import com.flower.ephemra.store.NodeMark;
 import com.flower.ephemra.store.DeleteRequest;
 import com.flower.eventbus.FlowEventBus;
 import java.util.Optional;
@@ -47,6 +48,8 @@ public class ExpirySweepFlow {
   /** The future AWAIT_INSTANCE waits for: the node's next established instance. */
   @State(init = Init.INITIALIZED)
   CompletableFuture<EphemeralNodeInstance> awaited = new CompletableFuture<>();
+  /** The node WRITE_MARK is marking. */
+  @State(init = Init.INITIALIZED) String marking = "";
   /** The candidate DELETE is deleting. */
   @State(init = Init.INITIALIZED) String deleting = "";
 
@@ -137,33 +140,45 @@ public class ExpirySweepFlow {
       @In EphemeralNodesObservationState observedNodes,
       @InRetOrException ReturnValueOrException<EphemeralNodesSnapshot> read,
       @Out(out = Output.OPTIONAL) OutPrm<EphemeralNodesObservationState.TickPlan> plan,
-      @StepRef(note = "tick planned") Transition WRITE_MARKS,
-      @StepRef(note = "read failed, or node lost") Transition WAIT) {
+      @StepRef(note = "new marks to write") Transition WRITE_MARK,
+      @StepRef(note = "no new mark; candidates to delete") Transition DELETE,
+      @StepRef(note = "nothing to do, read failed, or node lost") Transition WAIT) {
     if (read.exception().isEmpty() && !voter.ended.isDone()) {
       EphemeralNodesSnapshot snapshot = read.returnValue().orElseThrow();
-      plan.setOutValue(observedNodes.process(node, voter, snapshot.records(), snapshot.marks()));
-      return WRITE_MARKS;
+      EphemeralNodesObservationState.TickPlan planned =
+          observedNodes.process(node, voter, snapshot.records(), snapshot.marks());
+      plan.setOutValue(planned);
+      return next(node, voter, planned, WRITE_MARK, DELETE, WAIT);
     }
     read.exception().ifPresent(error -> node.warn("tick read failed", error));
     return WAIT;
   }
 
-  @StepFunction(transit = "AFTER_WRITE_MARKS", note = "Upsert this voter's new marks, one by one")
-  static CompletableFuture<Void> WRITE_MARKS(@In NodeRuntime node, @In EphemeralNodesObservationState.TickPlan plan) {
-    return node.store.upsertMarks(plan.newMarks);
+  /** Writes one of this voter's new marks. */
+  @StepFunction(transit = "AFTER_WRITE_MARK", note = "Upsert one of this voter's new marks")
+  static CompletableFuture<Boolean> WRITE_MARK(
+      @In NodeRuntime node,
+      @In EphemeralNodesObservationState.TickPlan plan,
+      @Out OutPrm<String> marking) {
+    NodeMark mark = plan.newMarks.remove();
+    marking.setOutValue(mark.markedNodeId());
+    return node.store.upsertMark(mark);
   }
 
   @TransitFunction
-  static Transition AFTER_WRITE_MARKS(
+  static Transition AFTER_WRITE_MARK(
       @In NodeRuntime node,
       @In EphemeralNodeInstance voter,
       @In EphemeralNodesObservationState.TickPlan plan,
-      @InRetOrException ReturnValueOrException<Void> written,
-      @StepRef(note = "candidates to delete") Transition DELETE,
-      @StepRef(note = "no candidate") Transition WAIT) {
-    // Marks that weren't written don't stop the tick: DELETE counts the marks in the database
-    written.exception().ifPresent(error -> node.warn("writing marks failed; the next tick writes them again", error));
-    return mayDelete(node, voter, plan) ? DELETE : WAIT;
+      @In String marking,
+      @InRetOrException ReturnValueOrException<Boolean> written,
+      @StepRef(note = "next mark") Transition WRITE_MARK,
+      @StepRef(note = "no mark left; candidates to delete") Transition DELETE,
+      @StepRef(note = "nothing left, or stopped voting") Transition WAIT) {
+    // Not written: a conflict, or the node is gone; or it failed. Either way the tick goes on: the next tick
+    // writes the mark again, and DELETE counts the marks in the database
+    written.exception().ifPresent(error -> node.warn("marking " + marking + " failed", error));
+    return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
   }
 
   /** Deletes one candidate, with the delete hook, if it's still at its version with a quorum of marks. */
@@ -195,20 +210,40 @@ public class ExpirySweepFlow {
     }
     // Not deleted by this voter: another voter deleted it, it heartbeated, the quorum isn't met, or it failed
     deleted.exception().ifPresent(error -> node.warn("delete of " + deleting + " failed", error));
-    return mayDelete(node, voter, plan) ? DELETE : WAIT;
+    return stillVoting(node, voter, plan) && !plan.toDelete.isEmpty() ? DELETE : WAIT;
   }
 
-  /** Whether DELETE should run: candidates are left, and this node still votes as {@code voter}. */
-  private static boolean mayDelete(
+  /** The tick's next step: this voter's new marks first, then the candidates to delete, while it still votes. */
+  private static Transition next(
+      NodeRuntime node,
+      EphemeralNodeInstance voter,
+      EphemeralNodesObservationState.TickPlan plan,
+      Transition writeMark,
+      Transition delete,
+      Transition waitForNextTick) {
+    if (stillVoting(node, voter, plan)) {
+      if (!plan.newMarks.isEmpty()) {
+        return writeMark;
+      } else if (!plan.toDelete.isEmpty()) {
+        return delete;
+      } else {
+        return waitForNextTick;
+      }
+    } else {
+      return waitForNextTick;
+    }
+  }
+
+  /** Whether this node still votes as {@code voter}; if not, the rest of the tick's plan is dropped. */
+  private static boolean stillVoting(
       NodeRuntime node, EphemeralNodeInstance voter, EphemeralNodesObservationState.TickPlan plan) {
     boolean stillVoting = !voter.ended.isDone() && !node.closing();
-    if (stillVoting) {
-      return !plan.toDelete.isEmpty();
-    } else {
+    if (!stillVoting) {
       // A node whose instance is lost stops voting immediately
+      plan.newMarks.clear();
       plan.toDelete.clear();
-      return false;
     }
+    return stillVoting;
   }
 
   private static Transition stopVoting(NodeRuntime node, Transition next) {

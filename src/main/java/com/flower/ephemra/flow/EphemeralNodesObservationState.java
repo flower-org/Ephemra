@@ -25,14 +25,15 @@ final class EphemeralNodesObservationState {
   /** What a tick decided, from one read of nodes and marks. */
   static final class TickPlan {
     static TickPlan empty() {
-      return new TickPlan(List.of(), new ArrayDeque<>());
+      return new TickPlan(new ArrayDeque<>(), new ArrayDeque<>());
     }
 
-    final List<NodeMark> newMarks;
+    /** This voter's new marks; consumed by WRITE_MARK. */
+    final Deque<NodeMark> newMarks;
     /** Nodes that pass the quorum and timestamp checks in this voter's view; consumed by DELETE. */
     final Deque<DeleteRequest> toDelete;
 
-    TickPlan(List<NodeMark> newMarks, Deque<DeleteRequest> toDelete) {
+    TickPlan(Deque<NodeMark> newMarks, Deque<DeleteRequest> toDelete) {
       this.newMarks = newMarks;
       this.toDelete = toDelete;
     }
@@ -117,7 +118,7 @@ final class EphemeralNodesObservationState {
     env.liveVoters(liveVoters);
 
     // 1. Mark
-    List<NodeMark> newMarks = new ArrayList<>();
+    Deque<NodeMark> newMarks = new ArrayDeque<>();
     List<EphemeralNodeRecord> stalled = new ArrayList<>();
     for (EphemeralNodeRecord node : nodes) {
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());

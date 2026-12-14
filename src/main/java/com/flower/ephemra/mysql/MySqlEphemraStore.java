@@ -205,44 +205,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   @Override
-  public CompletableFuture<Void> upsertMarks(List<NodeMark> marks) {
-    return toCompletable(upsertMarksVertx(marks));
+  public CompletableFuture<Boolean> upsertMark(NodeMark mark) {
+    return toCompletable(upsertMarkVertx(mark));
   }
 
-  /** One statement per mark, one after another; a mark that fails doesn't stop the others. */
-  private Future<Void> upsertMarksVertx(List<NodeMark> marks) {
-    List<Throwable> errors = new ArrayList<>();
-    Future<Void> upserts = Future.succeededFuture();
-    for (NodeMark mark : marks) {
-      upserts =
-          upserts.compose(
-              v ->
-                  upsertMarkVertx(mark)
-                      .otherwise(
-                          err -> {
-                            // A conflict is left for the next tick, which marks the node again. A node that
-                            // was deleted meanwhile, marked or marker, takes its marks with it
-                            if (!isConflict(err) && !isNodeGone(err)) {
-                              errors.add(err);
-                            }
-                            return null;
-                          }));
-    }
-    return upserts.compose(
-        v -> {
-          if (errors.isEmpty()) {
-            return Future.succeededFuture();
-          } else {
-            Exception failed =
-                new IllegalStateException(
-                    errors.size() + " of " + marks.size() + " marks weren't written", errors.get(0));
-            errors.subList(1, errors.size()).forEach(failed::addSuppressed);
-            return Future.failedFuture(failed);
-          }
-        });
-  }
-
-  private Future<Void> upsertMarkVertx(NodeMark mark) {
+  private Future<Boolean> upsertMarkVertx(NodeMark mark) {
     return pool.preparedQuery(upsertMarkSql)
         .execute(
             Tuple.of(
@@ -251,7 +218,9 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                 mark.observedVersion(),
                 mark.elapsedMs(),
                 toDb(mark.markedAt())))
-        .mapEmpty();
+        .map(true)
+        // A node deleted meanwhile, marked or marker, fails the foreign key: its marks are gone with it
+        .recover(err -> isConflict(err) || isNodeGone(err) ? Future.succeededFuture(false) : Future.failedFuture(err));
   }
 
   @Override

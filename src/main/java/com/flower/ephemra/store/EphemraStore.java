@@ -4,7 +4,6 @@ import com.flower.ephemra.DeleteHook;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LostNode;
 import java.time.Instant;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -32,12 +31,12 @@ public interface EphemraStore<TX> {
   CompletableFuture<EphemeralNodesSnapshot> readEphemeralNodesSnapshot();
 
   /**
-   * Inserts or replaces marks, keyed by {@code (markedNodeId, markerEntityId)}, each in its own statement: a mark that
-   * can't be written doesn't stop the others. A mark exists only while both its nodes do; one whose marked or marker
-   * node is gone is skipped. Fails, once all were tried, if any couldn't be written for another reason than that,
-   * or a conflict.
+   * Inserts or replaces one mark, keyed by {@code (markedNodeId, markerNodeId)}.
+   *
+   * @return false if it wasn't written because of a conflict, or because its marked or marker node is gone: a mark
+   *     exists only while both its nodes do
    */
-  CompletableFuture<Void> upsertMarks(List<NodeMark> marks);
+  CompletableFuture<Boolean> upsertMark(NodeMark mark);
 
   /**
    * In one transaction: if the node is still at the requested version and has at least {@code quorum} marks at that

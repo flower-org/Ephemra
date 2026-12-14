@@ -169,13 +169,14 @@ public class MySqlEphemraStoreIT {
   void marksAreUpsertedPerMarker() throws Exception {
     insertVoters("B", "C");
     await(store.insertNode("n1", "A", false, T0));
-    await(store.upsertMarks(List.of()));
+    await(upsertMarks(store, List.of()));
     await(
-        store.upsertMarks(
+        upsertMarks(
+            store,
             List.of(
                 new NodeMark("n1", "B", 0, 5000, T0.plusSeconds(5)),
                 new NodeMark("n1", "C", 0, 6000, T0.plusSeconds(6)))));
-    await(store.upsertMarks(List.of(new NodeMark("n1", "B", 3, 7000, T0.plusSeconds(9)))));
+    await(upsertMarks(store, List.of(new NodeMark("n1", "B", 3, 7000, T0.plusSeconds(9)))));
 
     List<NodeMark> marks = await(store.readEphemeralNodesSnapshot()).marks();
     assertEquals(2, marks.size());
@@ -184,24 +185,18 @@ public class MySqlEphemraStoreIT {
   }
 
   @Test
-  void aMarkThatFailsDoesntStopTheOthers() throws Exception {
-    insertVoters("B", "C");
+  void upsertMarkReportsWhetherItWrote() throws Exception {
+    insertVoters("B");
     await(store.insertNode("n1", "A", false, T0));
-    NodeMark tooLong = new NodeMark("n1", "x".repeat(65), 0, 5000, T0);
 
-    ExecutionException failed =
-        assertThrows(
-            ExecutionException.class,
-            () ->
-                await(
-                    store.upsertMarks(
-                        List.of(
-                            new NodeMark("n1", "B", 0, 5000, T0), tooLong, new NodeMark("n1", "C", 0, 6000, T0)))));
-    assertTrue(failed.getCause().getMessage().startsWith("1 of 3 marks weren't written"), failed.toString());
-
-    assertEquals(
-        List.of("B", "C"),
-        await(store.readEphemeralNodesSnapshot()).marks().stream().map(NodeMark::markerNodeId).sorted().toList());
+    assertTrue(await(store.upsertMark(new NodeMark("n1", "B", 0, 5000, T0))));
+    // A mark exists only while both its nodes do
+    assertFalse(await(store.upsertMark(new NodeMark("gone", "B", 0, 5000, T0))));
+    assertFalse(await(store.upsertMark(new NodeMark("n1", "gone", 0, 5000, T0))));
+    // Any other failure fails the future
+    assertThrows(
+        ExecutionException.class, () -> await(store.upsertMark(new NodeMark("n1", "x".repeat(65), 0, 5000, T0))));
+    assertEquals(List.of("n1/B"), markIds());
   }
 
   @Test
@@ -209,7 +204,7 @@ public class MySqlEphemraStoreIT {
     await(store.ensureEntity("A"));
     insertVoters("B", "C");
     await(store.insertNode("n1", "A", false, T0));
-    await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+    await(upsertMarks(store, List.of(new NodeMark("n1", "B", 0, 5000, T0))));
     EphemeralNodeRecord node = record("n1");
     List<DeletedNode> hooked = new CopyOnWriteArrayList<>();
     DeleteHook<SqlConnection> hook =
@@ -221,10 +216,10 @@ public class MySqlEphemraStoreIT {
     // Quorum 2 of {B, C}, only B marked
     assertFalse(await(store.delete(request(node, List.of("B", "C"), 2), hook)));
     // C's mark is at an older version
-    await(store.upsertMarks(List.of(new NodeMark("n1", "C", 7, 5000, T0))));
+    await(upsertMarks(store, List.of(new NodeMark("n1", "C", 7, 5000, T0))));
     assertFalse(await(store.delete(request(node, List.of("B", "C"), 2), hook)));
     // Marks from voters outside the live set don't count
-    await(store.upsertMarks(List.of(new NodeMark("n1", "C", 0, 5000, T0))));
+    await(upsertMarks(store, List.of(new NodeMark("n1", "C", 0, 5000, T0))));
     assertFalse(await(store.delete(request(node, List.of("B", "D"), 2), hook)));
     // The node heartbeated since it was read
     await(store.heartbeat("n1", T0));
@@ -234,7 +229,8 @@ public class MySqlEphemraStoreIT {
 
     node = record("n1");
     await(
-        store.upsertMarks(
+        upsertMarks(
+            store,
             List.of(new NodeMark("n1", "B", 1, 5000, T0), new NodeMark("n1", "C", 1, 5000, T0))));
     assertTrue(await(store.delete(request(node, List.of("B", "C"), 2), hook)));
     assertFalse(await(store.delete(request(node, List.of("B", "C"), 2), hook)), "only once");
@@ -252,7 +248,7 @@ public class MySqlEphemraStoreIT {
     await(store.ensureEntity("A"));
     insertVoters("B");
     await(store.insertNode("n1", "A", false, T0));
-    await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+    await(upsertMarks(store, List.of(new NodeMark("n1", "B", 0, 5000, T0))));
     EphemeralNodeRecord node = record("n1");
 
     DeleteHook<SqlConnection> failing =
@@ -276,7 +272,7 @@ public class MySqlEphemraStoreIT {
   void deleteHookRunsBeforeTheNodeIsDeleted() throws Exception {
     insertVoters("B");
     await(store.insertNode("n1", "A", false, T0));
-    await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+    await(upsertMarks(store, List.of(new NodeMark("n1", "B", 0, 5000, T0))));
     sql("INSERT INTO " + REFERENCES + " (ref_id, node_id) VALUES ('r1', 'n1')");
     EphemeralNodeRecord node = record("n1");
 
@@ -297,7 +293,8 @@ public class MySqlEphemraStoreIT {
     insertVoters("B", "C");
     await(store.insertNode("n1", "A", false, T0));
     await(
-        store.upsertMarks(
+        upsertMarks(
+            store,
             List.of(new NodeMark("n1", "B", 0, 5000, T0), new NodeMark("n1", "C", 0, 5000, T0))));
     EphemeralNodeRecord node = record("n1");
     AtomicInteger hookRuns = new AtomicInteger();
@@ -358,7 +355,8 @@ public class MySqlEphemraStoreIT {
     await(store.insertNode("n1", "A", true, T0));
     await(store.insertNode("n2", "A", false, T0));
     await(
-        store.upsertMarks(
+        upsertMarks(
+            store,
             List.of(new NodeMark("n1", "B", 0, 5000, T0), new NodeMark("n1", "C", 0, 6000, T0))));
 
     EphemeralNodesSnapshot snapshot = await(store.readEphemeralNodesSnapshot());
@@ -378,7 +376,8 @@ public class MySqlEphemraStoreIT {
     await(store.insertNode("n1", "A", false, T0));
     // Marks on a node, or by a voter, that no longer exist are skipped, without failing the others
     await(
-        store.upsertMarks(
+        upsertMarks(
+            store,
             List.of(
                 new NodeMark("gone", "B", 0, 5000, T0),
                 new NodeMark("n1", "gone", 0, 5000, T0),
@@ -495,7 +494,7 @@ public class MySqlEphemraStoreIT {
     }
     await(store2.insertNode("B", "V", true, T0));
     await(store2.heartbeat("n1", T0));
-    await(store2.upsertMarks(List.of(new NodeMark("n1", "B", 1, 5000, T0))));
+    await(upsertMarks(store2, List.of(new NodeMark("n1", "B", 1, 5000, T0))));
     EphemeralNodeRecord n1InGroup2 =
         await(store2.readEphemeralNodesSnapshot()).records().stream()
             .filter(n -> n.nodeId().equals("n1"))
@@ -583,9 +582,27 @@ public class MySqlEphemraStoreIT {
 
   private static void deleteWithQuorum(String nodeId, long version, String marker) throws Exception {
     insertVoters(marker);
-    await(store.upsertMarks(List.of(new NodeMark(nodeId, marker, version, 5000, T0))));
+    await(upsertMarks(store, List.of(new NodeMark(nodeId, marker, version, 5000, T0))));
     EphemeralNodeRecord node = record(nodeId);
     assertTrue(await(store.delete(new DeleteRequest(node, List.of(marker), 1, marker), DeleteHook.none())));
+  }
+
+  /** Upserts the marks one by one, as the sweep does; completes with whether each was written. */
+  private static CompletableFuture<List<Boolean>> upsertMarks(MySqlEphemraStore groupStore, List<NodeMark> marks) {
+    CompletableFuture<List<Boolean>> written = CompletableFuture.completedFuture(new ArrayList<>());
+    for (NodeMark mark : marks) {
+      written =
+          written.thenCompose(
+              results ->
+                  groupStore
+                      .upsertMark(mark)
+                      .thenApply(
+                          result -> {
+                            results.add(result);
+                            return results;
+                          }));
+    }
+    return written;
   }
 
   /** Voting nodes, to be markers: a mark exists only while both its nodes do. */

@@ -16,6 +16,8 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   volatile boolean connected = true;
   /** Queries never complete, like a hung connection. */
   volatile boolean hang;
+  /** How many of the next mark writes fail. */
+  final AtomicInteger marksToFail = new AtomicInteger();
   /** How many of the next heartbeats never complete, like a connection that got stuck. */
   final AtomicInteger heartbeatsToHang = new AtomicInteger();
   /** Heartbeats are held until {@link #releaseHeartbeats()}, like a very slow connection. */
@@ -87,8 +89,11 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<Void> upsertMarks(List<NodeMark> marks) {
-    return connected && !hang ? delegate.upsertMarks(marks) : unavailable();
+  public CompletableFuture<Boolean> upsertMark(NodeMark mark) {
+    if (marksToFail.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+      return CompletableFuture.failedFuture(new IllegalStateException("mark write failed"));
+    }
+    return connected && !hang ? delegate.upsertMark(mark) : unavailable();
   }
 
   @Override

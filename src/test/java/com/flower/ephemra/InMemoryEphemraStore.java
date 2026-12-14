@@ -90,14 +90,14 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   @Override
-  public synchronized CompletableFuture<Void> upsertMarks(List<NodeMark> newMarks) {
-    for (NodeMark mark : newMarks) {
-      // Like the foreign keys: a mark exists only while both its nodes do
-      if (nodes.containsKey(mark.markedNodeId()) && nodes.containsKey(mark.markerNodeId())) {
-        marks.put(markKey(mark.markedNodeId(), mark.markerNodeId()), mark);
-      }
+  public synchronized CompletableFuture<Boolean> upsertMark(NodeMark mark) {
+    // Like the foreign keys: a mark exists only while both its nodes do
+    if (nodes.containsKey(mark.markedNodeId()) && nodes.containsKey(mark.markerNodeId())) {
+      marks.put(markKey(mark.markedNodeId(), mark.markerNodeId()), mark);
+      return CompletableFuture.completedFuture(true);
+    } else {
+      return CompletableFuture.completedFuture(false);
     }
-    return CompletableFuture.completedFuture(null);
   }
 
   @Override
