@@ -27,6 +27,7 @@ import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.eventbus.FlowEventBus;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeoutException;
@@ -44,7 +45,8 @@ import java.util.concurrent.TimeoutException;
  * <p>Each waiting step registers what it waits for on the event bus, next to the node's close signal, and returns
  * {@code bus.next(timeout)} as is. Its transit then checks what fired: empty (the wait timed out), the step's own
  * future (whose result it reads), or the close signal, handled the same way everywhere. A future that's no longer
- * awaited is unregistered, so its late completion can't end a later wait.
+ * awaited is abandoned: unregistered, so its late completion can't end a later wait, and counted against
+ * {@code maxAbandonedOperations} until it completes.
  */
 @FlowType(
     firstStep = "START",
@@ -101,11 +103,12 @@ public class HeartbeatFlow {
     if (!node.closing()) {
       next.start(node.nanoTime());
       CompletableFuture<Void> inserting =
-          node.store
-              .ensureEntity(node.ownerEntityId)
-              .thenComposeAsync(
-                  v -> node.store.insertNode(next.nodeId, node.ownerEntityId, node.voting, node.clock.instant()),
-                  exec);
+          node.heartbeatWork.issue(
+              "insert of " + next.nodeId,
+              () ->
+                  node.store
+                      .ensureEntity(node.ownerEntityId)
+                      .thenComposeAsync(v -> insertIfStillWanted(node, next), exec));
       insert.setOutValue(inserting);
       bus.register(inserting);
       // No effect while registered; a fired close signal is consumed only on the way to END
@@ -118,6 +121,18 @@ public class HeartbeatFlow {
     }
   }
 
+  /**
+   * Inserts the instance, unless its attempt was given up while ensuring the entity, e.g. on a slow connection: an
+   * insert then would only add a row for voters to delete, and load to a degraded database.
+   */
+  private static CompletableFuture<Void> insertIfStillWanted(NodeRuntime node, EphemeralNodeInstance next) {
+    if (node.closing() || node.remainingNanos(next) <= 0) {
+      return CompletableFuture.failedFuture(
+          new CancellationException("insert of " + next.nodeId + " not sent: its attempt was given up"));
+    }
+    return node.store.insertNode(next.nodeId, node.ownerEntityId, node.voting, node.clock.instant());
+  }
+
   @TransitFunction
   static Transition AFTER_ESTABLISH(
       @In NodeRuntime node,
@@ -127,7 +142,7 @@ public class HeartbeatFlow {
       @EventBus FlowEventBus bus,
       @InOut InOutPrm<Integer> failures,
       @StepRef(note = "inserted, within the loss deadline: established") Transition PAUSE,
-      @StepRef(note = "insert failed, timed out, or handled past the deadline: instance lost, retry")
+      @StepRef(note = "insert failed, withheld, timed out, or handled past the deadline: instance lost, retry")
           Transition BACKOFF,
       @Terminal(note = "close requested") Transition END) {
     if (fired.isPresent() && fired.get() == insert) {
@@ -152,14 +167,14 @@ public class HeartbeatFlow {
     }
     if (fired.isEmpty()) {
       // The insert may still go through; voting nodes would then delete the row
-      bus.unregister(insert);
+      NodeRuntime.abandon(bus, node.heartbeatWork, insert);
       return retry(
           node,
           failures,
           new TimeoutException("insert didn't complete within " + node.config.localLossTimeout()),
           BACKOFF);
     }
-    bus.unregister(insert);
+    NodeRuntime.abandon(bus, node.heartbeatWork, insert);
     return onCloseWithoutInstance(node, fired.get(), END);
   }
 
@@ -229,14 +244,16 @@ public class HeartbeatFlow {
     long remaining = node.remainingNanos(instance, now);
     if (remaining > 0) {
       long sentNanos = now;
-      CompletableFuture<Boolean> heartbeat = node.store.heartbeat(instance.nodeId, node.clock.instant());
+      CompletableFuture<Boolean> heartbeat =
+          node.heartbeatWork.issue(
+              "heartbeat of " + instance.nodeId, () -> node.store.heartbeat(instance.nodeId, node.clock.instant()));
       inFlight.setOutValue(new Heartbeat(heartbeat, sentNanos));
       bus.register(heartbeat);
       return bus.next(NodeRuntime.nanos(Math.min(node.config.heartbeatInterval().toNanos(), remaining)));
     } else {
       // The deadline passed before this step ran, e.g. after a freeze: a heartbeat sent now mustn't extend the
       // instance. Nothing is sent, and the wait counts as timed out
-      inFlight.setOutValue(new Heartbeat(new CompletableFuture<>(), node.nanoTime()));
+      inFlight.setOutValue(Heartbeat.NONE);
       return CompletableFuture.completedFuture(Optional.empty());
     }
   }
@@ -249,7 +266,7 @@ public class HeartbeatFlow {
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
       @Out(out = Output.OPTIONAL) OutPrm<LossReason> lossReason,
-      @StepRef(note = "heartbeat updated the node, or failed: keep going") Transition PAUSE,
+      @StepRef(note = "heartbeat updated the node, failed, or was withheld: keep going") Transition PAUSE,
       @StepRef(note = "attempt didn't complete within H, before the deadline: retry") Transition HEARTBEAT,
       @StepRef(note = "loss deadline passed, node deleted, or close requested: instance lost")
           Transition EPHEMERAL_NODE_LOST) {
@@ -278,13 +295,13 @@ public class HeartbeatFlow {
         lossReason.setOutValue(LossReason.RECORD_NOT_FOUND);
         return EPHEMERAL_NODE_LOST;
       }
-      // The heartbeat failed. Not lost yet: the local loss deadline decides
+      // The heartbeat failed, or was withheld. Not lost yet: the local loss deadline decides
       node.warn("heartbeat of " + instance.nodeId + " failed", error);
       return PAUSE;
     }
     if (fired.isEmpty()) {
       // The attempt didn't complete in time: abandon it, so its late completion can't end a later wait
-      bus.unregister(inFlight.future());
+      NodeRuntime.abandon(bus, node.heartbeatWork, inFlight.future());
       if (node.remainingNanos(instance) > 0) {
         // Only this attempt timed out: retry, likely on another connection
         node.warn(
@@ -298,7 +315,7 @@ public class HeartbeatFlow {
         return EPHEMERAL_NODE_LOST;
       }
     }
-    bus.unregister(inFlight.future());
+    NodeRuntime.abandon(bus, node.heartbeatWork, inFlight.future());
     return onCloseWithInstance(node, fired.get(), lossReason, EPHEMERAL_NODE_LOST);
   }
 

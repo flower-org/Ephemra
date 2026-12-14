@@ -40,6 +40,23 @@ import java.util.logging.Logger;
  *
  * <p>On Galera, enable causal reads on every pooled connection so ticks see heartbeats committed on other
  * nodes, e.g. {@code MySQLBuilder.pool().withConnectHandler(MySqlEphemraStore::enableCausalReads)}.
+ *
+ * <p>Ephemra abandons a wait that times out, not its query: the query keeps its connection, or its place in the
+ * pool's wait queue, until it completes. Configure the pool so every operation does complete, and the queue stays
+ * bounded; see "Connections and timeouts" in docs/design.md:
+ *
+ * <ul>
+ *   <li>{@code MySQLConnectOptions.setIdleTimeout}: closes a connection stuck without traffic, failing its query.
+ *     Required: an operation stuck on a dead connection is outstanding until then, and counts against
+ *     {@code maxAbandonedOperations};
+ *   <li>{@code PoolOptions.setMaxWaitQueueSize} and {@code setConnectionTimeout}: bound how many operations wait
+ *     for a connection, and how long;
+ *   <li>a server-side statement timeout (MariaDB {@code max_statement_time}, MySQL {@code max_execution_time} for
+ *     reads) and {@code innodb_lock_wait_timeout}, e.g. set in the pool's connect handler.
+ * </ul>
+ *
+ * <p>Heartbeats can have a pool of their own, so that a slow sweep or hook can't take the connections they need:
+ * {@link #MySqlEphemraStore(Pool, Pool, MySqlTables)}.
  */
 public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private static final Logger LOGGER = Logger.getLogger("com.flower.ephemra");
@@ -85,7 +102,10 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private static final String FENCE_SQL =
       "UPDATE {node} SET fence_count = fence_count + 1 WHERE ephemeral_node_id = ?";
 
-  private final Pool pool;
+  /** Establishment and heartbeats. */
+  private final Pool heartbeatPool;
+  /** The expiry sweep, with delete hooks, and loss hooks. */
+  private final Pool sweepPool;
   private final MySqlTables tables;
   private final String ensureEntitySql;
   private final String insertNodeSql;
@@ -102,8 +122,19 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     this(pool, MySqlTables.DEFAULT);
   }
 
+  /** A store using one pool for everything. */
   public MySqlEphemraStore(Pool pool, MySqlTables tables) {
-    this.pool = pool;
+    this(pool, pool, tables);
+  }
+
+  /**
+   * A store with separate connection capacity: {@code heartbeatPool} for establishing instances and heartbeats, and
+   * {@code sweepPool} for the expiry sweep with its delete hooks, and for loss hooks. Stuck or slow sweeps and
+   * hooks then can't starve heartbeats of connections.
+   */
+  public MySqlEphemraStore(Pool heartbeatPool, Pool sweepPool, MySqlTables tables) {
+    this.heartbeatPool = heartbeatPool;
+    this.sweepPool = sweepPool;
     this.tables = tables;
     this.ensureEntitySql = tables.render(ENSURE_ENTITY_SQL);
     this.insertNodeSql = tables.render(INSERT_NODE_SQL);
@@ -143,7 +174,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<Void> ensureEntityVertx(String entityId) {
-    return pool.preparedQuery(ensureEntitySql).execute(Tuple.of(entityId)).mapEmpty();
+    return heartbeatPool.preparedQuery(ensureEntitySql).execute(Tuple.of(entityId)).mapEmpty();
   }
 
   @Override
@@ -152,7 +183,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<Void> insertNodeVertx(String nodeId, String ownerEntityId, boolean voting, Instant now) {
-    return pool.preparedQuery(insertNodeSql)
+    return heartbeatPool.preparedQuery(insertNodeSql)
         .execute(Tuple.of(nodeId, ownerEntityId, voting, toDb(now)))
         .mapEmpty();
   }
@@ -163,7 +194,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<Boolean> heartbeatVertx(String nodeId, Instant now) {
-    return pool.preparedQuery(heartbeatSql)
+    return heartbeatPool.preparedQuery(heartbeatSql)
         .execute(Tuple.of(toDb(now), nodeId))
         .map(rows -> rows.rowCount() == 1);
   }
@@ -174,7 +205,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<EphemeralNodesSnapshot> readEphemeralNodesSnapshotVertx() {
-    return pool.query(readEphemeralNodesSnapshotSql)
+    return sweepPool.query(readEphemeralNodesSnapshotSql)
         .execute()
         .map(
             rows -> {
@@ -214,7 +245,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<Boolean> upsertMarkVertx(NodeMark mark) {
-    return pool.preparedQuery(upsertMarkSql)
+    return sweepPool.preparedQuery(upsertMarkSql)
         .execute(
             Tuple.of(
                 mark.markedNodeId(),
@@ -249,7 +280,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     params.addInteger(request.quorum());
     Tuple id = Tuple.of(node.nodeId());
 
-    return pool.<Boolean>withTransaction(
+    return sweepPool.<Boolean>withTransaction(
             connection ->
                 connection
                     .preparedQuery(lockSql)
@@ -292,7 +323,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   @Override
   public CompletableFuture<Void> runLossHook(LostNode node, LossHook<SqlConnection> hook) {
-    return toCompletable(pool.<Void>withTransaction(connection -> runHook(() -> hook.onLost(connection, node))));
+    return toCompletable(sweepPool.<Void>withTransaction(connection -> runHook(() -> hook.onLost(connection, node))));
   }
 
   private static <T> CompletableFuture<T> toCompletable(Future<T> future) {

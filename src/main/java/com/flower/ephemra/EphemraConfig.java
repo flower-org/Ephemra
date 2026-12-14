@@ -21,6 +21,11 @@ import java.time.Duration;
  *     a new instance anyway; see {@link WrapUpTimeoutPolicy}
  *   <li>{@code sweepTimeout}: how long one expiry sweep operation (the read, one mark, one delete with its
  *     {@link DeleteHook}) may take before the sweep abandons it and goes on
+ *   <li>{@code maxAbandonedOperations}: how many database operations each of a node's Flows (its heartbeats, its
+ *     expiry sweep) may have abandoned and still running; past that, it issues no new one until one of them
+ *     completes. Abandoning a wait doesn't cancel the query, so this bounds the load a node adds to a degraded
+ *     database. It relies on the connection idle timeout to fail operations stuck on a dead connection; see
+ *     {@link AbandonedOperations}
  * </ul>
  *
  * <p>Failed attempts to establish a node are retried after {@code H}, doubling up to {@code N}.
@@ -34,7 +39,8 @@ public record EphemraConfig(
     Duration timestampTolerance,
     Duration wrapUpTimeout,
     Duration sweepTimeout,
-    WrapUpTimeoutPolicy wrapUpTimeoutPolicy) {
+    WrapUpTimeoutPolicy wrapUpTimeoutPolicy,
+    int maxAbandonedOperations) {
 
   public static final EphemraConfig DEFAULTS = builder().build();
 
@@ -59,6 +65,9 @@ public record EphemraConfig(
     }
     if (minQuorum < 1) {
       throw new IllegalArgumentException("minQuorum must be at least 1");
+    }
+    if (maxAbandonedOperations < 0) {
+      throw new IllegalArgumentException("maxAbandonedOperations must not be negative");
     }
   }
 
@@ -90,7 +99,8 @@ public record EphemraConfig(
         .timestampTolerance(timestampTolerance)
         .wrapUpTimeout(wrapUpTimeout)
         .sweepTimeout(sweepTimeout)
-        .wrapUpTimeoutPolicy(wrapUpTimeoutPolicy);
+        .wrapUpTimeoutPolicy(wrapUpTimeoutPolicy)
+        .maxAbandonedOperations(maxAbandonedOperations);
   }
 
   private static void requirePositive(Duration value, String name) {
@@ -109,6 +119,7 @@ public record EphemraConfig(
     private Duration wrapUpTimeout = Duration.ofSeconds(10);
     private Duration sweepTimeout = Duration.ofSeconds(5);
     private WrapUpTimeoutPolicy wrapUpTimeoutPolicy = WrapUpTimeoutPolicy.KEEP_WAITING;
+    private int maxAbandonedOperations = 2;
 
     private Builder() {}
 
@@ -157,6 +168,11 @@ public record EphemraConfig(
       return this;
     }
 
+    public Builder maxAbandonedOperations(int value) {
+      maxAbandonedOperations = value;
+      return this;
+    }
+
     public EphemraConfig build() {
       return new EphemraConfig(
           heartbeatInterval,
@@ -167,7 +183,8 @@ public record EphemraConfig(
           timestampTolerance,
           wrapUpTimeout,
           sweepTimeout,
-          wrapUpTimeoutPolicy);
+          wrapUpTimeoutPolicy,
+          maxAbandonedOperations);
     }
   }
 }

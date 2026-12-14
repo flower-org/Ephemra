@@ -2,6 +2,7 @@ package com.flower.ephemra;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -16,6 +17,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.logging.Handler;
@@ -479,12 +482,74 @@ public class EphemraSimulationTest {
     advanceSeconds(0.2);
     assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events);
 
-    // A hung insert times out after N - safetyMargin and counts as a failed attempt
-    advanceSeconds(4.2);
-    assertEquals(1, recorder.failures.size());
+    // The database recovers, but the hung heartbeats keep their connections until the idle timeout closes them
     b.connection.hang = false;
+    b.connection.closeIdleConnections();
+    advanceSeconds(10);
+    assertEquals(2, recorder.established.size());
+  }
+
+  @Test
+  void abandonedHeartbeatsAreBoundedAndWithholdNewOperationsUntilTheyComplete() {
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = b.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    // Every heartbeat from now on gets stuck on its connection
+    b.connection.heartbeatsToHang.set(1000);
+    int heartbeats = b.connection.heartbeatsSent.get();
+    int inserts = b.connection.insertsSent.get();
+    advanceSeconds(8);
+
+    // The heartbeats at 3s and 4s are abandoned, and still running; the next ones are withheld, and so is every
+    // attempt to establish a new instance after the loss, which fails at once and backs off
+    assertEquals(heartbeats + 2, b.connection.heartbeatsSent.get());
+    assertEquals(inserts, b.connection.insertsSent.get(), "no insert while 2 operations are outstanding");
+    assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events);
+    assertFalse(recorder.failures.isEmpty());
+    recorder.failures.forEach(error -> assertInstanceOf(RejectedExecutionException.class, error));
+    AbandonedOperations abandoned = node.abandonedHeartbeatOperations();
+    assertEquals(2, abandoned.outstanding());
+    assertEquals(2, abandoned.abandoned());
+    assertTrue(abandoned.withheld() >= 1 + recorder.failures.size());
+
+    // The idle timeout closes the stuck connections: their heartbeats fail, and the node comes back
+    b.connection.heartbeatsToHang.set(0);
+    b.connection.closeIdleConnections();
+    assertEquals(0, node.abandonedHeartbeatOperations().outstanding());
     advanceSeconds(6);
     assertEquals(2, recorder.established.size());
+    assertEquals(node.currentNodeId(), recorder.last());
+  }
+
+  @Test
+  void anAttemptGivenUpWhileCreatingTheEntityDoesntInsertItsInstance() {
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    // Creating the entity is slower than the attempt's deadline, N - safetyMargin = 4s
+    b.connection.holdEnsureEntity = true;
+    Recorder recorder = new Recorder();
+    NodeRuntime node = b.node(recorder);
+    advanceSeconds(4.2);
+    assertEquals(1, recorder.failures.size());
+    assertInstanceOf(TimeoutException.class, recorder.failures.get(0));
+    assertEquals(1, node.abandonedHeartbeatOperations().outstanding());
+
+    // The retry goes through
+    b.connection.holdEnsureEntity = false;
+    advanceSeconds(1.5);
+    assertEquals(1, recorder.established.size());
+    assertEquals(1, b.connection.insertsSent.get());
+
+    // The given-up attempt's entity is created late: its insert is never sent
+    b.connection.releaseHeld();
+    advanceSeconds(1);
+    assertEquals(1, b.connection.insertsSent.get());
+    assertEquals(0, node.abandonedHeartbeatOperations().outstanding());
+    assertEquals(List.of("established " + recorder.last()), recorder.events);
   }
 
   @Test
@@ -588,7 +653,8 @@ public class EphemraSimulationTest {
   @Test
   void heartbeatsCompletingAfterTheDeadlineDontDisturbTheNode() {
     new SimProcess("A").voter();
-    SimProcess b = new SimProcess("B");
+    // Room for the 3 slow heartbeats, and the next insert, so they can complete while the next instance runs
+    SimProcess b = new SimProcess("B", Duration.ZERO, CONFIG.toBuilder().maxAbandonedOperations(4).build());
     Recorder recorder = new Recorder();
     NodeRuntime node = b.node(recorder);
     String first = node.currentNodeId();
@@ -884,6 +950,39 @@ public class EphemraSimulationTest {
     advanceSeconds(10);
 
     assertEquals("DELETED", store.status(cNode));
+  }
+
+  @Test
+  void abandonedSweepReadsAreBoundedSeparatelyFromHeartbeats() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    String aNode = voter.currentNodeId();
+    SimProcess c = new SimProcess("C");
+    String cNode = c.node();
+
+    advanceSeconds(1);
+    // Every read of A's gets stuck on its connection
+    a.connection.readsToHang.set(1000);
+    int reads = a.connection.readsSent.get();
+    c.crash();
+    advanceSeconds(12);
+
+    // 2 reads are abandoned and still running; the next ones are withheld, so nothing is deleted. A's own
+    // heartbeats have a budget of their own, and go on
+    assertEquals(reads + 2, a.connection.readsSent.get());
+    AbandonedOperations abandoned = voter.abandonedSweepOperations();
+    assertEquals(2, abandoned.outstanding());
+    assertTrue(abandoned.withheld() > 0);
+    assertEquals("ACTIVE", store.status(cNode));
+    assertEquals(aNode, voter.currentNodeId());
+    assertEquals(0, voter.abandonedHeartbeatOperations().abandoned());
+
+    // The idle timeout closes the stuck connections; the sweep reads again, and expires C
+    a.connection.readsToHang.set(0);
+    a.connection.closeIdleConnections();
+    advanceSeconds(10);
+    assertEquals("DELETED", store.status(cNode));
+    assertEquals(0, voter.abandonedSweepOperations().outstanding());
   }
 
   @Test

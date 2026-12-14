@@ -1,5 +1,6 @@
 package com.flower.ephemra.flow;
 
+import com.flower.ephemra.AbandonedOperations;
 import com.flower.ephemra.Anomaly;
 import com.flower.ephemra.DeleteHook;
 import com.flower.ephemra.EphemeralNode;
@@ -11,6 +12,7 @@ import com.flower.ephemra.LostNode;
 import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.DeleteRequest;
+import com.flower.eventbus.FlowEventBus;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -80,6 +82,10 @@ public final class NodeRuntime implements EphemeralNode {
   private volatile CompletableFuture<EphemeralNodeInstance> nextEstablished = new CompletableFuture<>();
   /** Voting nodes: whether the sweep currently votes, and the live voters its last tick saw. */
   private volatile boolean votingNow;
+  /** The HeartbeatFlow's abandoned database operations: inserts and heartbeats. */
+  final AbandonedWork heartbeatWork;
+  /** The ExpirySweepFlow's abandoned database operations: reads, marks and deletes. */
+  final AbandonedWork sweepWork;
   private volatile Set<String> lastLiveVoters = Set.of();
 
   private NodeRuntime(
@@ -96,6 +102,8 @@ public final class NodeRuntime implements EphemeralNode {
     this.ownerEntityId = ownerEntityId;
     this.voting = voting;
     this.config = config;
+    this.heartbeatWork = new AbandonedWork(config.maxAbandonedOperations());
+    this.sweepWork = new AbandonedWork(config.maxAbandonedOperations());
     this.store = store;
     this.deleter = deleter;
     this.lossHookRunner = lossHookRunner;
@@ -217,6 +225,16 @@ public final class NodeRuntime implements EphemeralNode {
             });
   }
 
+  @Override
+  public AbandonedOperations abandonedHeartbeatOperations() {
+    return heartbeatWork.snapshot();
+  }
+
+  @Override
+  public AbandonedOperations abandonedSweepOperations() {
+    return sweepWork.snapshot();
+  }
+
   // ---------------------------------------------------------------- diagnostics
 
   /** Voting nodes: whether the expiry sweep currently votes, i.e. an instance is established. */
@@ -303,6 +321,15 @@ public final class NodeRuntime implements EphemeralNode {
 
   boolean closing() {
     return closeSignal.isDone();
+  }
+
+  /**
+   * Stops awaiting {@code operation}: unregistered, so its late completion can't end a later wait, and counted as
+   * outstanding until it completes, since abandoning the wait doesn't cancel the query.
+   */
+  static void abandon(FlowEventBus bus, AbandonedWork work, CompletableFuture<?> operation) {
+    bus.unregister(operation);
+    work.abandon(operation);
   }
 
   CompletableFuture<Boolean> delete(DeleteRequest request) {

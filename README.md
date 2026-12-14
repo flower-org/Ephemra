@@ -23,8 +23,12 @@ Pool pool = MySQLBuilder.pool()
     .connectingTo(new MySQLConnectOptions()
         .setHost("db").setDatabase("app").setUser("app").setPassword(password)
         .setCachePreparedStatements(true)
-        // Closes a connection stuck without traffic, so its query fails and its transaction rolls back
+        // Required: closes a connection stuck without traffic, so its query fails and its transaction rolls back
         .setIdleTimeout(30).setIdleTimeoutUnit(TimeUnit.SECONDS))
+    .with(new PoolOptions().setMaxSize(8)
+        // Bounds how many queries wait for a connection, and how long
+        .setMaxWaitQueueSize(64)
+        .setConnectionTimeout(5).setConnectionTimeoutUnit(TimeUnit.SECONDS))
     // Galera only: causal reads, so ticks see heartbeats committed on other nodes
     // .withConnectHandler(MySqlEphemraStore::enableCausalReads)
     .using(vertx)
@@ -80,6 +84,14 @@ leadership.close();
   doesn't shut down the engine or close the pool.
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT
   EXISTS` statements, if you'd rather run them from code than from the SQL file.
+- Ephemra stops waiting for a query that takes too long, but the query runs on: it keeps its connection until it
+  completes. Each of a node's Flows lets at most `maxAbandonedOperations` (default 2) such queries run, then
+  holds back new ones until they complete. So the connection idle timeout above is required: it ends queries stuck
+  on a dead connection. Also bound the pool's wait queue, and set a server-side statement timeout. To keep
+  heartbeats off connections a slow sweep or hook holds, give them their own pool:
+  `new MySqlEphemraStore(heartbeatPool, sweepPool, tables)`. `abandonedHeartbeatOperations()` and
+  `abandonedSweepOperations()` report the counts, for metrics. See
+  [Connections and timeouts](docs/design.md#connections-and-timeouts).
 - Hooks run in a transaction, on its Vert.x context, and must write through the `tx` connection they're given:
   - `deleteHook`: on the voting node that deletes a dead node, in the delete transaction, before the row is
     deleted, e.g. to delete your rows referencing it, or to mark its entity offline;

@@ -30,7 +30,15 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   volatile boolean holdHeartbeats;
   /** Inserts are held until {@link #releaseHeld()}, like a very slow connection. */
   volatile boolean holdInserts;
+  /** Creating entities is held until {@link #releaseHeld()}, like a very slow connection. */
+  volatile boolean holdEnsureEntity;
   private final List<Runnable> held = new ArrayList<>();
+  /** Queries that never complete, until {@link #closeIdleConnections()}. */
+  private final List<CompletableFuture<?>> hung = new ArrayList<>();
+  /** Queries sent to the database, hung or not. */
+  final AtomicInteger insertsSent = new AtomicInteger();
+  final AtomicInteger heartbeatsSent = new AtomicInteger();
+  final AtomicInteger readsSent = new AtomicInteger();
 
   ConnectivityStore(EphemraStore<TX> delegate) {
     this.delegate = delegate;
@@ -38,18 +46,41 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
 
   private <T> CompletableFuture<T> unavailable() {
     if (hang) {
-      return new CompletableFuture<>();
+      return hung();
     }
     return CompletableFuture.failedFuture(new IllegalStateException("database unreachable"));
   }
 
+  /** A query stuck on a dead connection: it completes only when the connection's idle timeout closes it. */
+  private <T> CompletableFuture<T> hung() {
+    CompletableFuture<T> query = new CompletableFuture<>();
+    synchronized (hung) {
+      hung.add(query);
+    }
+    return query;
+  }
+
+  /** The connections' idle timeout: closes the stuck connections, failing their queries. */
+  void closeIdleConnections() {
+    List<CompletableFuture<?>> queries;
+    synchronized (hung) {
+      queries = new ArrayList<>(hung);
+      hung.clear();
+    }
+    queries.forEach(query -> query.completeExceptionally(new IllegalStateException("connection idle timeout")));
+  }
+
   @Override
   public CompletableFuture<Void> ensureEntity(String entityId) {
+    if (holdEnsureEntity) {
+      return held(() -> delegate.ensureEntity(entityId));
+    }
     return connected && !hang ? delegate.ensureEntity(entityId) : unavailable();
   }
 
   @Override
   public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
+    insertsSent.incrementAndGet();
     if (holdInserts) {
       return held(() -> delegate.insertNode(nodeId, ownerEntityId, voting, now));
     }
@@ -61,8 +92,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
     if (heartbeatsThrow) {
       throw new IllegalStateException("store bug");
     }
+    heartbeatsSent.incrementAndGet();
     if (heartbeatsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
-      return new CompletableFuture<>();
+      return hung();
     }
     if (holdHeartbeats) {
       return held(() -> delegate.heartbeat(nodeId, now));
@@ -107,8 +139,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
     if (readsThrow) {
       throw new IllegalStateException("store bug");
     }
+    readsSent.incrementAndGet();
     if (readsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
-      return new CompletableFuture<>();
+      return hung();
     }
     return connected && !hang ? delegate.readEphemeralNodesSnapshot() : unavailable();
   }

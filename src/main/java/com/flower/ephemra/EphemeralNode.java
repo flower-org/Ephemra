@@ -52,6 +52,12 @@ public interface EphemeralNode {
    */
   CompletableFuture<String> established();
 
+  /** Database operations this node's heartbeats abandoned: inserts and heartbeats; see {@link AbandonedOperations}. */
+  AbandonedOperations abandonedHeartbeatOperations();
+
+  /** Database operations this node's expiry sweep abandoned: reads, marks and deletes; empty if it doesn't vote. */
+  AbandonedOperations abandonedSweepOperations();
+
   /**
    * Stops this node: if an instance is established, the listener is told it's {@link LossReason#CLOSED lost}. The
    * row is left in the database for voting nodes to delete.

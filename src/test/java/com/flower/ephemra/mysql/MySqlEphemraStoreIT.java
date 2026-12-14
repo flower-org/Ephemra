@@ -71,6 +71,7 @@ public class MySqlEphemraStoreIT {
           .build();
 
   private static Vertx vertx;
+  @Nullable private static MySQLConnectOptions connectOptions;
   private static Pool pool;
   private static MySqlEphemraStore store;
   /** A second, independent group of ephemeral nodes in the same database. */
@@ -94,6 +95,7 @@ public class MySqlEphemraStoreIT {
             .setUser(env("EPHEMRA_MYSQL_USER", "ephemra"))
             .setPassword(env("EPHEMRA_MYSQL_PASSWORD", "ephemra"))
             .setCachePreparedStatements(true);
+    connectOptions = options;
     pool =
         MySQLBuilder.pool()
             .with(new PoolOptions().setMaxSize(8))
@@ -145,6 +147,44 @@ public class MySqlEphemraStoreIT {
         sql("DELETE FROM " + table);
       }
     }
+  }
+
+  @Test
+  void heartbeatsUseTheirOwnPoolWhenGiven() throws Exception {
+    Pool heartbeatPool = singleConnectionPool();
+    Pool sweepPool = singleConnectionPool();
+    try {
+      MySqlEphemraStore separate = new MySqlEphemraStore(heartbeatPool, sweepPool, MySqlTables.DEFAULT);
+      // A stuck sweep holds the sweep pool's only connection
+      SqlConnection stuck = await(sweepPool.getConnection());
+      CompletableFuture<EphemeralNodesSnapshot> read;
+      try {
+        await(separate.ensureEntity("A"));
+        await(separate.insertNode("n1", "A", true, T0));
+        assertTrue(await(separate.heartbeat("n1", T0.plusSeconds(1))), "heartbeats don't wait for the sweep");
+        read = separate.readEphemeralNodesSnapshot();
+        Thread.sleep(300);
+        assertFalse(read.isDone(), "the sweep waits for its own pool");
+      } finally {
+        await(stuck.close());
+      }
+      assertEquals(1, await(read).records().size());
+    } finally {
+      await(heartbeatPool.close());
+      await(sweepPool.close());
+    }
+  }
+
+  private static Pool singleConnectionPool() {
+    MySQLConnectOptions options = connectOptions;
+    if (options == null) {
+      throw new IllegalStateException("not set up");
+    }
+    return MySQLBuilder.pool()
+        .with(new PoolOptions().setMaxSize(1))
+        .connectingTo(options)
+        .using(vertx)
+        .build();
   }
 
   @Test

@@ -20,6 +20,7 @@ public class EphemraConfigTest {
     assertEquals(Duration.ofSeconds(10), config.wrapUpTimeout());
     assertEquals(Duration.ofSeconds(5), config.sweepTimeout());
     assertEquals(WrapUpTimeoutPolicy.KEEP_WAITING, config.wrapUpTimeoutPolicy());
+    assertEquals(2, config.maxAbandonedOperations());
   }
 
   @Test
@@ -42,6 +43,8 @@ public class EphemraConfigTest {
         () -> EphemraConfig.builder().heartbeatInterval(Duration.ofSeconds(8)).build());
     assertThrows(
         IllegalArgumentException.class, () -> EphemraConfig.builder().minQuorum(0).build());
+    assertThrows(
+        IllegalArgumentException.class, () -> EphemraConfig.builder().maxAbandonedOperations(-1).build());
     assertThrows(
         IllegalArgumentException.class,
         () -> EphemraConfig.builder().tickInterval(Duration.ZERO).build());
