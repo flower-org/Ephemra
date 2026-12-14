@@ -26,12 +26,9 @@ import com.flower.ephemra.LossReason;
 import com.flower.eventbus.FlowEventBus;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeoutException;
-import javax.annotation.Nullable;
 
 /**
  * Keeps one ephemeral node alive until it's closed: a daemon. See docs/design.md#keeping-a-node-alive.
@@ -133,7 +130,7 @@ public class HeartbeatFlow {
           Transition BACKOFF,
       @Terminal(note = "close requested") Transition END) {
     if (fired.isPresent() && fired.get() == insert) {
-      Throwable error = failure(insert);
+      Throwable error = NodeRuntime.failure(insert);
       // The deadline decides, not the wait's timeout: the result may be handled late, e.g. after a freeze
       if (error == null && node.remainingNanos(instance) > 0) {
         failures.setOutValue(0);
@@ -250,7 +247,7 @@ public class HeartbeatFlow {
       @StepRef(note = "loss deadline passed, node deleted, or close requested: instance lost")
           Transition EPHEMERAL_NODE_LOST) {
     if (fired.isPresent() && fired.get() == inFlight.future()) {
-      Throwable error = failure(inFlight.future());
+      Throwable error = NodeRuntime.failure(inFlight.future());
       if (error == null && inFlight.future().getNow(false)) {
         // The heartbeat updated the row: it existed when the heartbeat committed. The new deadline counts from
         // when the heartbeat was sent, and decides, as the result may be handled late, e.g. after a freeze
@@ -380,18 +377,5 @@ public class HeartbeatFlow {
     failures.setOutValue(failures.getInValue() + 1);
     node.attemptFailed(error);
     return backoff;
-  }
-
-  /** The failure of a completed future, or null if it succeeded. */
-  @Nullable
-  private static Throwable failure(CompletableFuture<?> completed) {
-    try {
-      completed.getNow(null);
-      return null;
-    } catch (CompletionException e) {
-      return e.getCause() != null ? e.getCause() : e;
-    } catch (CancellationException e) {
-      return e;
-    }
   }
 }

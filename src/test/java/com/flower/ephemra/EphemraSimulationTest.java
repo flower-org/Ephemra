@@ -35,6 +35,7 @@ public class EphemraSimulationTest {
           .safetyMargin(Duration.ofSeconds(1))
           .timestampTolerance(Duration.ofSeconds(30))
           .wrapUpTimeout(Duration.ofSeconds(3))
+          .sweepTimeout(Duration.ofSeconds(2))
           .build();
 
   private final Sim sim = new Sim();
@@ -738,6 +739,66 @@ public class EphemraSimulationTest {
     // The next tick marks the other node again, and deletes it
     advanceSeconds(1);
     assertEquals(Set.of(first, second), Set.copyOf(deleted.stream().map(DeletedNode::nodeId).toList()));
+  }
+
+  @Test
+  void aHungSweepReadIsAbandonedAndTheNextTickReadsAgain() {
+    SimProcess a = new SimProcess("A");
+    a.voter();
+    SimProcess c = new SimProcess("C");
+    String cNode = c.node();
+
+    advanceSeconds(1);
+    // A's next read hangs, like on a stuck connection, while its heartbeats go through
+    a.connection.readsToHang.set(1);
+    c.crash();
+    advanceSeconds(10);
+
+    assertEquals("DELETED", store.status(cNode));
+  }
+
+  @Test
+  void aHungDeleteHookDoesntStopTheSweep() {
+    SimProcess a = new SimProcess("A");
+    a.voter();
+    SimProcess c = new SimProcess("C");
+    String hung = c.node();
+    String other = c.node();
+    deleteHook =
+        (tx, node) -> {
+          if (node.nodeId().equals(hung)) {
+            return new CompletableFuture<>();
+          }
+          deleted.add(node);
+          return CompletableFuture.completedFuture(null);
+        };
+
+    advanceSeconds(1);
+    c.crash();
+    advanceSeconds(12);
+    // The hung delete is abandoned after sweepTimeout, and the sweep goes on with the next candidate
+    assertEquals(List.of(other), deleted.stream().map(DeletedNode::nodeId).toList());
+    assertEquals("ACTIVE", store.status(hung), "a delete whose hook never completes never commits");
+
+    // ... and keeps sweeping in later ticks
+    SimProcess d = new SimProcess("D");
+    String dNode = d.node();
+    advanceSeconds(1);
+    d.crash();
+    advanceSeconds(12);
+    assertEquals("DELETED", store.status(dNode));
+  }
+
+  @Test
+  void closeDuringAHungSweepReadCompletes() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    a.connection.readsToHang.set(Integer.MAX_VALUE);
+    advanceSeconds(1);
+
+    CompletableFuture<Void> closed = voter.close();
+    sim.runReady();
+    assertTrue(closed.isDone(), "close doesn't wait for a hung query");
   }
 
   @Test

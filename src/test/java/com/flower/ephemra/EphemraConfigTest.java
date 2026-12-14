@@ -18,6 +18,7 @@ public class EphemraConfigTest {
     assertEquals(Duration.ofSeconds(30), config.timestampTolerance());
     assertEquals(Duration.ofSeconds(7), config.localLossTimeout());
     assertEquals(Duration.ofSeconds(10), config.wrapUpTimeout());
+    assertEquals(Duration.ofSeconds(5), config.sweepTimeout());
   }
 
   @Test
@@ -46,5 +47,8 @@ public class EphemraConfigTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> EphemraConfig.builder().wrapUpTimeout(Duration.ZERO).build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> EphemraConfig.builder().sweepTimeout(Duration.ZERO).build());
   }
 }

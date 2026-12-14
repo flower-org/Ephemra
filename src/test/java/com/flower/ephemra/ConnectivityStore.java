@@ -17,6 +17,8 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   volatile boolean connected = true;
   /** Queries never complete, like a hung connection. */
   volatile boolean hang;
+  /** How many of the next snapshot reads never complete, like a connection that got stuck. */
+  final AtomicInteger readsToHang = new AtomicInteger();
   /** How many of the next mark writes fail. */
   final AtomicInteger marksToFail = new AtomicInteger();
   /** How many of the next heartbeats never complete, like a connection that got stuck. */
@@ -96,6 +98,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
 
   @Override
   public CompletableFuture<EphemeralNodesSnapshot> readEphemeralNodesSnapshot() {
+    if (readsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+      return new CompletableFuture<>();
+    }
     return connected && !hang ? delegate.readEphemeralNodesSnapshot() : unavailable();
   }
 

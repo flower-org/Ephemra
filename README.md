@@ -22,7 +22,9 @@ flower.initialize();
 Pool pool = MySQLBuilder.pool()
     .connectingTo(new MySQLConnectOptions()
         .setHost("db").setDatabase("app").setUser("app").setPassword(password)
-        .setCachePreparedStatements(true))
+        .setCachePreparedStatements(true)
+        // Closes a connection stuck without traffic, so its query fails and its transaction rolls back
+        .setIdleTimeout(30).setIdleTimeoutUnit(TimeUnit.SECONDS))
     // Galera only: causal reads, so ticks see heartbeats committed on other nodes
     // .withConnectHandler(MySqlEphemraStore::enableCausalReads)
     .using(vertx)
@@ -72,6 +74,9 @@ leadership.close();
     deleted, e.g. to delete your rows referencing it, or to mark its entity offline;
   - `lossHook`: on the node that lost an instance, in a transaction of its own; best effort, since the
     database is often unreachable then.
+
+  A delete hook taking longer than `sweepTimeout`, or a loss hook taking longer than `wrapUpTimeout`, fails, and its
+  transaction rolls back.
 
   Listeners run on Flower threads. None of them may block.
 

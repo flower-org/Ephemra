@@ -14,7 +14,9 @@ import java.time.Duration;
  *   <li>{@code minQuorum}: lower bound on the quorum, however few voting nodes are live
  *   <li>{@code timestampTolerance}: how far timestamps may disagree with the reference time before it's an anomaly
  *   <li>{@code wrapUpTimeout}: how long a lost node's {@link EphemeralNodeListener#onLost} wrap-up may take before
- *     a new node is established anyway
+ *     a new node is established anyway; also bounds the {@link LossHook}
+ *   <li>{@code sweepTimeout}: how long one expiry sweep operation (the read, one mark, one delete with its
+ *     {@link DeleteHook}) may take before the sweep abandons it and goes on
  * </ul>
  *
  * <p>Failed attempts to establish a node are retried after {@code H}, doubling up to {@code N}.
@@ -26,7 +28,8 @@ public record EphemraConfig(
     Duration safetyMargin,
     int minQuorum,
     Duration timestampTolerance,
-    Duration wrapUpTimeout) {
+    Duration wrapUpTimeout,
+    Duration sweepTimeout) {
 
   public static final EphemraConfig DEFAULTS = builder().build();
 
@@ -37,6 +40,7 @@ public record EphemraConfig(
     requirePositive(safetyMargin, "safetyMargin");
     requirePositive(timestampTolerance, "timestampTolerance");
     requirePositive(wrapUpTimeout, "wrapUpTimeout");
+    requirePositive(sweepTimeout, "sweepTimeout");
     if (safetyMargin.compareTo(expiryThreshold) >= 0) {
       throw new IllegalArgumentException("safetyMargin must be less than expiryThreshold");
     }
@@ -76,7 +80,8 @@ public record EphemraConfig(
         .safetyMargin(safetyMargin)
         .minQuorum(minQuorum)
         .timestampTolerance(timestampTolerance)
-        .wrapUpTimeout(wrapUpTimeout);
+        .wrapUpTimeout(wrapUpTimeout)
+        .sweepTimeout(sweepTimeout);
   }
 
   private static void requirePositive(Duration value, String name) {
@@ -93,6 +98,7 @@ public record EphemraConfig(
     private int minQuorum = 1;
     private Duration timestampTolerance = Duration.ofSeconds(30);
     private Duration wrapUpTimeout = Duration.ofSeconds(10);
+    private Duration sweepTimeout = Duration.ofSeconds(5);
 
     private Builder() {}
 
@@ -131,6 +137,11 @@ public record EphemraConfig(
       return this;
     }
 
+    public Builder sweepTimeout(Duration value) {
+      sweepTimeout = value;
+      return this;
+    }
+
     public EphemraConfig build() {
       return new EphemraConfig(
           heartbeatInterval,
@@ -139,7 +150,8 @@ public record EphemraConfig(
           safetyMargin,
           minQuorum,
           timestampTolerance,
-          wrapUpTimeout);
+          wrapUpTimeout,
+          sweepTimeout);
     }
   }
 }

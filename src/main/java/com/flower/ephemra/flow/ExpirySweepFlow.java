@@ -48,10 +48,15 @@ public class ExpirySweepFlow {
   /** The future AWAIT_INSTANCE waits for: the node's next established instance. */
   @State(init = Init.INITIALIZED)
   CompletableFuture<EphemeralNodeInstance> awaited = new CompletableFuture<>();
-  /** The node WRITE_MARK is marking. */
+  /** READ's query. */
+  @State(init = Init.INITIALIZED)
+  CompletableFuture<EphemeralNodesSnapshot> reading = new CompletableFuture<>();
+  /** The node WRITE_MARK is marking, and its write. */
   @State(init = Init.INITIALIZED) String marking = "";
-  /** The candidate DELETE is deleting. */
+  @State(init = Init.INITIALIZED) CompletableFuture<Boolean> markWrite = new CompletableFuture<>();
+  /** The candidate DELETE is deleting, and its delete. */
   @State(init = Init.INITIALIZED) String deleting = "";
+  @State(init = Init.INITIALIZED) CompletableFuture<Boolean> nodeDelete = new CompletableFuture<>();
 
   public ExpirySweepFlow(NodeRuntime node) {
     this.node = node;
@@ -119,17 +124,21 @@ public class ExpirySweepFlow {
     if (fired.isEmpty()) {
       return READ;
     }
-    if (fired.get() == voter.ended) {
-      // The others already count the lost instance as dead: stop voting until a new one is established
-      observedNodes.clear();
-      return stopVoting(node, AWAIT_INSTANCE);
-    }
-    return onClose(node, fired.get(), END);
+    return onLostOrClose(node, observedNodes, voter, fired.get(), AWAIT_INSTANCE, END);
   }
 
-  @StepFunction(transit = "AFTER_READ", note = "Read nodes and all marks in one query, then Mark and Check")
-  static CompletableFuture<EphemeralNodesSnapshot> READ(@In NodeRuntime node) {
-    return node.store.readEphemeralNodesSnapshot();
+  /** Reads nodes and marks, waiting at most {@code sweepTimeout}; the voter's instance being lost, or close, end it. */
+  @StepFunction(
+      transit = "AFTER_READ",
+      note = "Read nodes and all marks in one query, at most sweepTimeout; then Mark and Check")
+  static CompletableFuture<Optional<CompletableFuture<?>>> READ(
+      @In NodeRuntime node,
+      @EventBus FlowEventBus bus,
+      @Out OutPrm<CompletableFuture<EphemeralNodesSnapshot>> reading) {
+    CompletableFuture<EphemeralNodesSnapshot> read = node.store.readEphemeralNodesSnapshot();
+    reading.setOutValue(read);
+    bus.register(read);
+    return bus.next(node.config.sweepTimeout());
   }
 
   /** Mark and Check, on this voter's stall map. */
@@ -138,60 +147,109 @@ public class ExpirySweepFlow {
       @In NodeRuntime node,
       @In EphemeralNodeInstance voter,
       @In EphemeralNodesObservationState observedNodes,
-      @InRetOrException ReturnValueOrException<EphemeralNodesSnapshot> read,
+      @In CompletableFuture<EphemeralNodesSnapshot> reading,
+      @InRet Optional<CompletableFuture<?>> fired,
+      @EventBus FlowEventBus bus,
       @Out(out = Output.OPTIONAL) OutPrm<EphemeralNodesObservationState.TickPlan> plan,
       @StepRef(note = "new marks to write") Transition WRITE_MARK,
       @StepRef(note = "no new mark; candidates to delete") Transition DELETE,
-      @StepRef(note = "nothing to do, read failed, or not voting: node lost or past its deadline") Transition WAIT) {
-    if (read.exception().isEmpty() && votesAs(node, voter)) {
-      EphemeralNodesSnapshot snapshot = read.returnValue().orElseThrow();
-      EphemeralNodesObservationState.TickPlan planned =
-          observedNodes.process(node, voter, snapshot.records(), snapshot.marks());
-      plan.setOutValue(planned);
-      return next(node, voter, planned, WRITE_MARK, DELETE, WAIT);
+      @StepRef(note = "nothing to do; read failed or timed out; or past the loss deadline") Transition WAIT,
+      @StepRef(note = "voter's instance lost: stop voting") Transition AWAIT_INSTANCE,
+      @Terminal(note = "close requested") Transition END) {
+    if (fired.isPresent() && fired.get() == reading) {
+      Throwable error = NodeRuntime.failure(reading);
+      if (error == null && votesAs(node, voter)) {
+        EphemeralNodesSnapshot snapshot = reading.getNow(null);
+        EphemeralNodesObservationState.TickPlan planned =
+            observedNodes.process(node, voter, snapshot.records(), snapshot.marks());
+        plan.setOutValue(planned);
+        return next(node, voter, planned, WRITE_MARK, DELETE, WAIT);
+      }
+      if (error != null) {
+        node.warn("tick read failed", error);
+      }
+      return WAIT;
     }
-    read.exception().ifPresent(error -> node.warn("tick read failed", error));
-    return WAIT;
+    if (fired.isEmpty()) {
+      // A read that hangs, e.g. on a stuck connection, is abandoned: the next tick reads again
+      bus.unregister(reading);
+      node.warn("tick read didn't complete within " + node.config.sweepTimeout(), null);
+      return WAIT;
+    }
+    bus.unregister(reading);
+    return onLostOrClose(node, observedNodes, voter, fired.get(), AWAIT_INSTANCE, END);
   }
 
-  /** Writes one of this voter's new marks. */
-  @StepFunction(transit = "AFTER_WRITE_MARK", note = "Upsert one of this voter's new marks")
-  static CompletableFuture<Boolean> WRITE_MARK(
+  /** Writes one of this voter's new marks, waiting at most {@code sweepTimeout}. */
+  @StepFunction(transit = "AFTER_WRITE_MARK", note = "Upsert one of this voter's new marks, at most sweepTimeout")
+  static CompletableFuture<Optional<CompletableFuture<?>>> WRITE_MARK(
       @In NodeRuntime node,
       @In EphemeralNodesObservationState.TickPlan plan,
-      @Out OutPrm<String> marking) {
+      @EventBus FlowEventBus bus,
+      @Out OutPrm<String> marking,
+      @Out OutPrm<CompletableFuture<Boolean>> markWrite) {
     NodeMark mark = plan.newMarks.remove();
     marking.setOutValue(mark.markedNodeId());
-    return node.store.upsertMark(mark);
+    CompletableFuture<Boolean> write = node.store.upsertMark(mark);
+    markWrite.setOutValue(write);
+    bus.register(write);
+    return bus.next(node.config.sweepTimeout());
   }
 
   @TransitFunction
   static Transition AFTER_WRITE_MARK(
       @In NodeRuntime node,
       @In EphemeralNodeInstance voter,
+      @In EphemeralNodesObservationState observedNodes,
       @In EphemeralNodesObservationState.TickPlan plan,
       @In String marking,
-      @InRetOrException ReturnValueOrException<Boolean> written,
+      @In CompletableFuture<Boolean> markWrite,
+      @InRet Optional<CompletableFuture<?>> fired,
+      @EventBus FlowEventBus bus,
       @StepRef(note = "next mark") Transition WRITE_MARK,
       @StepRef(note = "no mark left; candidates to delete") Transition DELETE,
-      @StepRef(note = "nothing left, or stopped voting") Transition WAIT) {
-    // Not written: a conflict, or the node is gone; or it failed. Either way the tick goes on: the next tick
-    // writes the mark again, and DELETE counts the marks in the database
-    written.exception().ifPresent(error -> node.warn("marking " + marking + " failed", error));
-    return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
+      @StepRef(note = "nothing left, or past the loss deadline") Transition WAIT,
+      @StepRef(note = "voter's instance lost: stop voting") Transition AWAIT_INSTANCE,
+      @Terminal(note = "close requested") Transition END) {
+    if (fired.isPresent() && fired.get() == markWrite) {
+      // Not written: a conflict, or the node is gone; or it failed. Either way the tick goes on: the next tick
+      // writes the mark again, and DELETE counts the marks in the database
+      Throwable error = NodeRuntime.failure(markWrite);
+      if (error != null) {
+        node.warn("marking " + marking + " failed", error);
+      }
+      return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
+    }
+    if (fired.isEmpty()) {
+      // A write that hangs is abandoned, and the tick goes on: the next tick writes the mark again
+      bus.unregister(markWrite);
+      node.warn("marking " + marking + " didn't complete within " + node.config.sweepTimeout(), null);
+      return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
+    }
+    bus.unregister(markWrite);
+    return onLostOrClose(node, observedNodes, voter, fired.get(), AWAIT_INSTANCE, END);
   }
 
-  /** Deletes one candidate, with the delete hook, if it's still at its version with a quorum of marks. */
+  /**
+   * Deletes one candidate, with the delete hook, if it's still at its version with a quorum of marks; waits at
+   * most {@code sweepTimeout}.
+   */
   @StepFunction(
       transit = "AFTER_DELETE",
-      note = "Delete one candidate with the delete hook, if still at its version with a quorum of marks")
-  static CompletableFuture<Boolean> DELETE(
+      note = "Delete one candidate with the delete hook, if still at its version with a quorum of marks; "
+          + "at most sweepTimeout")
+  static CompletableFuture<Optional<CompletableFuture<?>>> DELETE(
       @In NodeRuntime node,
       @In EphemeralNodesObservationState.TickPlan plan,
-      @Out OutPrm<String> deleting) {
+      @EventBus FlowEventBus bus,
+      @Out OutPrm<String> deleting,
+      @Out OutPrm<CompletableFuture<Boolean>> nodeDelete) {
     DeleteRequest request = plan.toDelete.remove();
     deleting.setOutValue(request.node().nodeId());
-    return node.delete(request);
+    CompletableFuture<Boolean> delete = node.delete(request);
+    nodeDelete.setOutValue(delete);
+    bus.register(delete);
+    return bus.next(node.config.sweepTimeout());
   }
 
   @TransitFunction
@@ -201,16 +259,34 @@ public class ExpirySweepFlow {
       @In EphemeralNodesObservationState observedNodes,
       @In EphemeralNodesObservationState.TickPlan plan,
       @In String deleting,
-      @InRetOrException ReturnValueOrException<Boolean> deleted,
+      @In CompletableFuture<Boolean> nodeDelete,
+      @InRet Optional<CompletableFuture<?>> fired,
+      @EventBus FlowEventBus bus,
       @StepRef(note = "next candidate") Transition DELETE,
-      @StepRef(note = "no candidate left, or stopped voting") Transition WAIT) {
-    if (deleted.returnValue().orElse(false)) {
-      observedNodes.deleted(deleting);
-      NodeRuntime.LOGGER.info("Ephemra: deleted node " + deleting);
+      @StepRef(note = "no candidate left, or past the loss deadline") Transition WAIT,
+      @StepRef(note = "voter's instance lost: stop voting") Transition AWAIT_INSTANCE,
+      @Terminal(note = "close requested") Transition END) {
+    if (fired.isPresent() && fired.get() == nodeDelete) {
+      Throwable error = NodeRuntime.failure(nodeDelete);
+      if (error == null && nodeDelete.getNow(false)) {
+        observedNodes.deleted(deleting);
+        NodeRuntime.LOGGER.info("Ephemra: deleted node " + deleting);
+      }
+      // Not deleted by this voter: another voter deleted it, it heartbeated, the quorum isn't met, or it failed
+      if (error != null) {
+        node.warn("delete of " + deleting + " failed", error);
+      }
+      return stillVoting(node, voter, plan) && !plan.toDelete.isEmpty() ? DELETE : WAIT;
     }
-    // Not deleted by this voter: another voter deleted it, it heartbeated, the quorum isn't met, or it failed
-    deleted.exception().ifPresent(error -> node.warn("delete of " + deleting + " failed", error));
-    return stillVoting(node, voter, plan) && !plan.toDelete.isEmpty() ? DELETE : WAIT;
+    if (fired.isEmpty()) {
+      // A delete that hangs is abandoned, and the tick goes on. Its hook is bounded by sweepTimeout too, so its
+      // transaction rolls back rather than holding the connection and the node's lock
+      bus.unregister(nodeDelete);
+      node.warn("delete of " + deleting + " didn't complete within " + node.config.sweepTimeout(), null);
+      return stillVoting(node, voter, plan) && !plan.toDelete.isEmpty() ? DELETE : WAIT;
+    }
+    bus.unregister(nodeDelete);
+    return onLostOrClose(node, observedNodes, voter, fired.get(), AWAIT_INSTANCE, END);
   }
 
   /** The tick's next step: this voter's new marks first, then the candidates to delete, while it still votes. */
@@ -257,6 +333,23 @@ public class ExpirySweepFlow {
   private static Transition stopVoting(NodeRuntime node, Transition next) {
     node.votingNow(false);
     return next;
+  }
+
+  /** The voter's instance was lost, or close was requested: handled the same in every wait. */
+  private static Transition onLostOrClose(
+      NodeRuntime node,
+      EphemeralNodesObservationState observedNodes,
+      EphemeralNodeInstance voter,
+      CompletableFuture<?> fired,
+      Transition awaitInstance,
+      Transition end) {
+    if (fired == voter.ended) {
+      // The others already count the lost instance as dead: stop voting until a new one is established
+      observedNodes.clear();
+      return stopVoting(node, awaitInstance);
+    } else {
+      return onClose(node, fired, end);
+    }
   }
 
   /** Close requested: the sweep ends. */

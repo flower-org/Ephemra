@@ -16,8 +16,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -99,12 +102,38 @@ public final class NodeRuntime implements EphemeralNode {
         voting,
         config,
         store,
-        request -> store.delete(request, deleteHook),
-        lossHook == null ? null : lostNode -> store.runLossHook(lostNode, lossHook),
+        request -> store.delete(request, bounded(deleteHook, config.sweepTimeout())),
+        lossHook == null ? null : lostNode -> store.runLossHook(lostNode, bounded(lossHook, config.wrapUpTimeout())),
         clock,
         nanoTime,
         listener,
         anomalyListener);
+  }
+
+  /**
+   * A delete hook that fails if it takes longer than {@code timeout}, so one that never completes fails its
+   * transaction: the store rolls it back, which frees its connection and row locks.
+   */
+  private static <TX> DeleteHook<TX> bounded(DeleteHook<TX> hook, Duration timeout) {
+    return (tx, node) -> hook.onDelete(tx, node).copy().orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
+  }
+
+  /** A loss hook that fails if it takes longer than {@code timeout}; see {@link #bounded(DeleteHook, Duration)}. */
+  private static <TX> LossHook<TX> bounded(LossHook<TX> hook, Duration timeout) {
+    return (tx, node) -> hook.onLost(tx, node).copy().orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
+  }
+
+  /** The failure a completed future completed with, or null if it succeeded. */
+  @Nullable
+  static Throwable failure(CompletableFuture<?> completed) {
+    try {
+      completed.getNow(null);
+      return null;
+    } catch (CompletionException e) {
+      return e.getCause() != null ? e.getCause() : e;
+    } catch (CancellationException e) {
+      return e;
+    }
   }
 
   // ---------------------------------------------------------------- EphemeralNode

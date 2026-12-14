@@ -11,17 +11,23 @@ title: "Voting node's expiry sweep: Mark, Check, Delete every T"
 flowchart
 BEGIN([BEGIN])
 END([END])
-READ[["<b>READ</b><br/><i>Read nodes and all<br/>marks in one query,<br/>then Mark and Check</i><br/>in: node, voter, observedNodes<br/>out: plan"]]
+READ[["<b>READ</b><br/><i>Read nodes and all<br/>marks in one query,<br/>at most sweepTimeout;<br/>then Mark and Check</i><br/>in: node, voter, observedNodes<br/>out: plan<br/>inout: reading"]]
 READ -->|"<b>WRITE_MARK:</b> <i>new</i><br/><i>marks to write</i>"| WRITE_MARK
 READ -->|"<b>DELETE:</b> <i>no new mark;</i><br/><i>candidates to delete</i>"| DELETE
-READ -->|"<b>WAIT:</b> <i>nothing to do,</i><br/><i>read failed, or not</i><br/><i>voting: node lost or</i><br/><i>past its deadline</i>"| WAIT
-DELETE[["<b>DELETE</b><br/><i>Delete one candidate<br/>with the delete hook,<br/>if still at its version<br/>with a quorum of marks</i><br/>in: node, plan, voter, observedNodes<br/>inout: deleting"]]
+READ -->|"<b>WAIT:</b> <i>nothing to</i><br/><i>do; read failed or</i><br/><i>timed out; or past</i><br/><i>the loss deadline</i>"| WAIT
+READ -->|"<b>AWAIT_INSTANCE:</b><br/><i>voter's instance</i><br/><i>lost: stop voting</i>"| AWAIT_INSTANCE
+READ -->|"<b>END:</b> <i>close requested</i>"| END([END])
+DELETE[["<b>DELETE</b><br/><i>Delete one candidate<br/>with the delete hook,<br/>if still at its version<br/>with a quorum of marks;<br/>at most sweepTimeout</i><br/>in: node, plan, voter, observedNodes<br/>inout: deleting, nodeDelete"]]
 DELETE -->|"<b>DELETE:</b> <i>next candidate</i>"| DELETE
-DELETE -->|"<b>WAIT:</b> <i>no candidate</i><br/><i>left, or stopped voting</i>"| WAIT
-WRITE_MARK[["<b>WRITE_MARK</b><br/><i>Upsert one of this<br/>voter's new marks</i><br/>in: node, plan, voter<br/>inout: marking"]]
+DELETE -->|"<b>WAIT:</b> <i>no candidate</i><br/><i>left, or past the</i><br/><i>loss deadline</i>"| WAIT
+DELETE -->|"<b>AWAIT_INSTANCE:</b><br/><i>voter's instance</i><br/><i>lost: stop voting</i>"| AWAIT_INSTANCE
+DELETE -->|"<b>END:</b> <i>close requested</i>"| END([END])
+WRITE_MARK[["<b>WRITE_MARK</b><br/><i>Upsert one of this<br/>voter's new marks,<br/>at most sweepTimeout</i><br/>in: node, plan, voter, observedNodes<br/>inout: marking, markWrite"]]
 WRITE_MARK -->|"<b>WRITE_MARK:</b> <i>next mark</i>"| WRITE_MARK
 WRITE_MARK -->|"<b>DELETE:</b> <i>no mark left;</i><br/><i>candidates to delete</i>"| DELETE
-WRITE_MARK -->|"<b>WAIT:</b> <i>nothing left,</i><br/><i>or stopped voting</i>"| WAIT
+WRITE_MARK -->|"<b>WAIT:</b> <i>nothing left, or</i><br/><i>past the loss deadline</i>"| WAIT
+WRITE_MARK -->|"<b>AWAIT_INSTANCE:</b><br/><i>voter's instance</i><br/><i>lost: stop voting</i>"| AWAIT_INSTANCE
+WRITE_MARK -->|"<b>END:</b> <i>close requested</i>"| END([END])
 AWAIT_INSTANCE[["<b>AWAIT_INSTANCE</b><br/><i>Wait until the node<br/>is established</i><br/>in: node, observedNodes<br/>out: voter<br/>inout: awaited"]]
 BEGIN([BEGIN]) --> AWAIT_INSTANCE
 AWAIT_INSTANCE -->|"<b>AWAIT_INSTANCE:</b><br/><i>not established</i><br/><i>yet: keep waiting</i>"| AWAIT_INSTANCE
