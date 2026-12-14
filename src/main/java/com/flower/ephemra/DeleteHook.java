@@ -13,7 +13,9 @@ import java.util.concurrent.CompletableFuture;
  *
  * <p>A deleted node doesn't mean its entity is gone. The owner may already run a new instance of the node (it gives
  * a node up locally before others delete it, and starts anew), or own other nodes. A hook that changes an entity's
- * status should check, within {@code tx}, that the entity has no other node.
+ * status should check, within {@code tx}, that the entity has no other node. That's sound because the transaction
+ * first writes the entity's row, as every insert of its nodes does, so concurrent membership changes are serialized;
+ * set the status on insert with an {@link InsertHook}.
  *
  * <p>Must never block: with {@link com.flower.ephemra.mysql.MySqlEphemraStore} it runs on the Vert.x context of the
  * transaction. Long-running work should be started after the commit or queued, not done here.

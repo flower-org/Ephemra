@@ -4,7 +4,10 @@
 
 CREATE TABLE IF NOT EXISTS ephemeral_entity (
   ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY,
-  status              VARCHAR(32) NULL
+  status              VARCHAR(32) NULL,
+  -- Incremented by every insert and delete of the entity's nodes, in their transactions, so membership changes
+  -- serialize on this row; see InsertHook
+  membership_version  BIGINT      NOT NULL DEFAULT 0
 ) ENGINE = InnoDB;
 
 CREATE TABLE IF NOT EXISTS ephemeral_node (

@@ -60,6 +60,7 @@ public class EphemraSimulationTest {
       };
   /** Set by the tests of the loss hook only. */
   @Nullable private LossHook<InMemoryEphemraStore.Tx> lossHook;
+  private InsertHook<InMemoryEphemraStore.Tx> insertHook = InsertHook.none();
 
   @AfterEach
   void tearDown() {
@@ -133,6 +134,7 @@ public class EphemraSimulationTest {
               .config(config)
               .clock(sim.clock(clockSkew))
               .nanoTime(sim::nanoTime)
+              .insertHook((tx, node) -> insertHook.onInsert(tx, node))
               .deleteHook((tx, node) -> deleteHook.onDelete(tx, node))
               .onAnomaly(anomalies::add);
       LossHook<InMemoryEphemraStore.Tx> loss = lossHook;
@@ -523,33 +525,6 @@ public class EphemraSimulationTest {
     advanceSeconds(6);
     assertEquals(2, recorder.established.size());
     assertEquals(node.currentNodeId(), recorder.last());
-  }
-
-  @Test
-  void anAttemptGivenUpWhileCreatingTheEntityDoesntInsertItsInstance() {
-    new SimProcess("A").voter();
-    SimProcess b = new SimProcess("B");
-    // Creating the entity is slower than the attempt's deadline, N - safetyMargin = 4s
-    b.connection.holdEnsureEntity = true;
-    Recorder recorder = new Recorder();
-    NodeRuntime node = b.node(recorder);
-    advanceSeconds(4.2);
-    assertEquals(1, recorder.failures.size());
-    assertInstanceOf(TimeoutException.class, recorder.failures.get(0));
-    assertEquals(1, node.abandonedHeartbeatOperations().outstanding());
-
-    // The retry goes through
-    b.connection.holdEnsureEntity = false;
-    advanceSeconds(1.5);
-    assertEquals(1, recorder.established.size());
-    assertEquals(1, b.connection.insertsSent.get());
-
-    // The given-up attempt's entity is created late: its insert is never sent
-    b.connection.releaseHeld();
-    advanceSeconds(1);
-    assertEquals(1, b.connection.insertsSent.get());
-    assertEquals(0, node.abandonedHeartbeatOperations().outstanding());
-    assertEquals(List.of("established " + recorder.last()), recorder.events);
   }
 
   @Test
@@ -1073,6 +1048,53 @@ public class EphemraSimulationTest {
     } finally {
       logger.removeHandler(handler);
     }
+  }
+
+  @Test
+  void insertAndDeleteHooksChangeTheEntityWithItsMembership() {
+    insertHook =
+        (tx, node) -> {
+          tx.setEntityStatus(node.ownerEntityId(), "ONLINE");
+          return CompletableFuture.completedFuture(null);
+        };
+    new SimProcess("A").voter();
+    SimProcess c = new SimProcess("C");
+    String cNode = c.node();
+    assertEquals("ONLINE", store.entityStatus("C"));
+    assertEquals(1, store.membershipVersion("C"));
+
+    c.crash();
+    advanceSeconds(10);
+    assertEquals("DELETED", store.status(cNode));
+    assertEquals("OFFLINE", store.entityStatus("C"));
+    assertEquals(2, store.membershipVersion("C"), "the delete wrote the entity row too");
+  }
+
+  @Test
+  void aFailingInsertHookRollsTheInsertBackAndTheAttemptIsRetried() {
+    AtomicInteger calls = new AtomicInteger();
+    insertHook =
+        (tx, node) -> {
+          tx.setEntityStatus(node.ownerEntityId(), "ONLINE");
+          return calls.incrementAndGet() == 1
+              ? CompletableFuture.failedFuture(new IllegalStateException("hook failed"))
+              : CompletableFuture.completedFuture(null);
+        };
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+
+    // Rolled back: no row, no status, and the entity row isn't written
+    assertNull(node.currentNodeId());
+    assertEquals(1, recorder.failures.size());
+    assertTrue(store.nodeIdsOwnedBy("A").isEmpty());
+    assertNull(store.entityStatus("A"));
+    assertEquals(0, store.membershipVersion("A"));
+
+    advanceSeconds(1.1);
+    assertEquals(List.of(recorder.last()), store.nodeIdsOwnedBy("A"));
+    assertEquals("ONLINE", store.entityStatus("A"));
+    assertEquals(1, store.membershipVersion("A"));
   }
 
   @Test

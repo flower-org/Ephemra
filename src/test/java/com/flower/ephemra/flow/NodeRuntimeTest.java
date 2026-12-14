@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.flower.ephemra.DeleteHook;
+import com.flower.ephemra.InsertHook;
+import com.flower.ephemra.InsertedNode;
 import com.flower.ephemra.EphemeralNodeListener;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.LossHook;
@@ -34,6 +36,7 @@ public class NodeRuntimeTest {
           false,
           EphemraConfig.DEFAULTS,
           new UnusedStore(),
+          InsertHook.none(),
           DeleteHook.none(),
           null,
           Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
@@ -127,12 +130,7 @@ public class NodeRuntimeTest {
   /** The lifecycle doesn't touch the store. */
   private static final class UnusedStore implements EphemraStore<Object> {
     @Override
-    public CompletableFuture<Void> ensureEntity(String entityId) {
-      throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
+    public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<Object> hook) {
       throw new UnsupportedOperationException();
     }
 

@@ -1,6 +1,8 @@
 package com.flower.ephemra.store;
 
 import com.flower.ephemra.DeleteHook;
+import com.flower.ephemra.InsertHook;
+import com.flower.ephemra.InsertedNode;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LostNode;
 import java.time.Instant;
@@ -14,11 +16,13 @@ import java.util.concurrent.CompletableFuture;
  * @param <TX> the transaction type handed to {@link DeleteHook}s and {@link LossHook}s
  */
 public interface EphemraStore<TX> {
-  /** Creates the {@code ephemeral_entity} row if it doesn't exist. */
-  CompletableFuture<Void> ensureEntity(String entityId);
-
-  /** Inserts a new node at {@code heartbeat_version = 0}. */
-  CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now);
+  /**
+   * In one transaction: creates the owner's {@code ephemeral_entity} row, or bumps its {@code membership_version};
+   * inserts the node at {@code heartbeat_version = 0}; and runs {@code hook}. Rolls back if any of them fails.
+   * Writing the entity row serializes the change with every other change of the entity's membership; see
+   * {@link InsertHook}.
+   */
+  CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<TX> hook);
 
   /**
    * Bumps the node's {@code heartbeat_version}.
@@ -40,8 +44,10 @@ public interface EphemraStore<TX> {
 
   /**
    * In one transaction: if the node is still at the requested version and has at least {@code quorum} marks at that
-   * version from {@code liveVoters}, runs {@code hook} and then deletes the node with its marks: marks on it, and
-   * marks by it as a voter. The node is locked first, so it's deleted, and its hook committed, exactly once.
+   * version from {@code liveVoters}, bumps its owner entity's {@code membership_version}, runs {@code hook}, and
+   * then deletes the node with its marks: marks on it, and marks by it as a voter. The node is locked first, so it's
+   * deleted, and its hook committed, exactly once. Writing the entity row serializes the delete with every other
+   * change of the entity's membership; see {@link InsertHook}.
    *
    * @return true if this call deleted the node; false if another voter did, the node heartbeated, or the quorum
    *     isn't met

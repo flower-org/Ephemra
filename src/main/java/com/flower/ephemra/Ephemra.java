@@ -23,7 +23,8 @@ import javax.annotation.Nullable;
  *
  * Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemraStore(pool), "worker-1")
  *     .voting(true)
- *     .deleteHook((tx, deleted) -> setOfflineIfNoOtherNode(tx, deleted.ownerEntityId()));
+ *     .insertHook((tx, inserted) -> setOnline(tx, inserted.ownerEntityId()))
+ *     .deleteHook((tx, deleted) -> setOfflineIfNoOtherNode(tx, deleted));
  * EphemeralNode leader = nodes.listener(new EphemeralNodeListener() {
  *   public void onEstablished(String nodeId) { campaign(nodeId); }
  *   public CompletableFuture<Void> onLost(String nodeId, LossReason reason) { return stepDown(); }
@@ -59,6 +60,7 @@ public final class Ephemra {
     private boolean voting;
     private EphemraConfig config = EphemraConfig.DEFAULTS;
     private EphemeralNodeListener listener = new EphemeralNodeListener() {};
+    private InsertHook<TX> insertHook = InsertHook.none();
     private DeleteHook<TX> deleteHook = DeleteHook.none();
     @Nullable private LossHook<TX> lossHook;
     private Consumer<Anomaly> anomalyListener = anomaly -> {};
@@ -87,6 +89,15 @@ public final class Ephemra {
 
     public NodeBuilder<TX> listener(EphemeralNodeListener value) {
       listener = value;
+      return this;
+    }
+
+    /**
+     * Runs in the transaction that inserts each new instance of this node, with its entity row, e.g. to set the
+     * entity {@code ONLINE}; see {@link InsertHook}. Nodes of one store should use matching insert and delete hooks.
+     */
+    public NodeBuilder<TX> insertHook(InsertHook<TX> value) {
+      insertHook = value;
       return this;
     }
 
@@ -134,6 +145,7 @@ public final class Ephemra {
               voting,
               config,
               store,
+              insertHook,
               deleteHook,
               lossHook,
               clock,

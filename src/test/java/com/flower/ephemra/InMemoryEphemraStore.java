@@ -48,25 +48,46 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   private final Map<String, NodeRow> nodes = new LinkedHashMap<>();
   private final Map<String, NodeMark> marks = new LinkedHashMap<>();
   private final Map<String, String> entityStatus = new HashMap<>();
+  private final Map<String, Long> membershipVersion = new HashMap<>();
   /** Nodes whose delete transaction is running, like rows locked by {@code SELECT ... FOR UPDATE}. */
   private final Set<String> deleting = new HashSet<>();
 
   // ---------------------------------------------------------------- EphemraStore
 
   @Override
-  public synchronized CompletableFuture<Void> ensureEntity(String entityId) {
-    entityStatus.putIfAbsent(entityId, null);
-    return CompletableFuture.completedFuture(null);
+  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<Tx> hook) {
+    Map<String, String> entitiesBefore;
+    synchronized (this) {
+      if (nodes.containsKey(node.nodeId())) {
+        return CompletableFuture.failedFuture(new IllegalStateException("duplicate node " + node.nodeId()));
+      }
+      entitiesBefore = new HashMap<>(entityStatus);
+    }
+    CompletableFuture<Void> result;
+    try {
+      result = hook.onInsert(new Tx(), node);
+    } catch (RuntimeException e) {
+      result = CompletableFuture.failedFuture(e);
+    }
+    return result.handle(
+        (v, err) -> {
+          synchronized (this) {
+            if (err == null) {
+              entityStatus.putIfAbsent(node.ownerEntityId(), null);
+              membershipVersion.merge(node.ownerEntityId(), 1L, Long::sum);
+              nodes.put(node.nodeId(), new NodeRow(node.nodeId(), node.ownerEntityId(), node.voting(), now));
+              return null;
+            } else {
+              rollbackEntities(entitiesBefore);
+              throw err instanceof CompletionException ? (CompletionException) err : new CompletionException(err);
+            }
+          }
+        });
   }
 
-  @Override
-  public synchronized CompletableFuture<Void> insertNode(
-      String nodeId, String ownerEntityId, boolean voting, Instant now) {
-    if (nodes.containsKey(nodeId)) {
-      return CompletableFuture.failedFuture(new IllegalStateException("duplicate node " + nodeId));
-    }
-    nodes.put(nodeId, new NodeRow(nodeId, ownerEntityId, voting, now));
-    return CompletableFuture.completedFuture(null);
+  /** Inserts a node without a hook. */
+  CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
+    return insertNode(new InsertedNode(nodeId, ownerEntityId, voting), now, InsertHook.none());
   }
 
   @Override
@@ -135,6 +156,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
           synchronized (this) {
             deleting.remove(nodeId);
             if (err == null) {
+              membershipVersion.merge(request.node().ownerEntityId(), 1L, Long::sum);
               removeNode(nodeId);
               return true;
             } else {
@@ -187,6 +209,10 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
 
   synchronized String entityStatus(String entityId) {
     return entityStatus.get(entityId);
+  }
+
+  synchronized long membershipVersion(String entityId) {
+    return membershipVersion.getOrDefault(entityId, 0L);
   }
 
   synchronized List<NodeMark> marks() {

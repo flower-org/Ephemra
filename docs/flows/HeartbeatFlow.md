@@ -17,7 +17,7 @@ PAUSE -->|"<b>EPHEMERAL_NODE_LOST:</b><br/><i>loss deadline passed,</i><br/><i>o
 BACKOFF[["<b>BACKOFF</b><br/><i>Wait before retrying:<br/>H, doubling up to N</i><br/>in: node, failures"]]
 BACKOFF -->|"<b>ESTABLISH:</b> <i>retry</i><br/><i>delay elapsed</i>"| ESTABLISH
 BACKOFF -->|"<b>END:</b> <i>close requested</i>"| END([END])
-ESTABLISH[["<b>ESTABLISH</b><br/><i>Insert a new instance,<br/>with a new id; wait at<br/>most N - safetyMargin</i><br/>in: node<br/>inout: instance, insert, failures"]]
+ESTABLISH[["<b>ESTABLISH</b><br/><i>Insert a new instance,<br/>with a new id, and run<br/>the insert hook, in one<br/>transaction; wait at<br/>most N - safetyMargin</i><br/>in: node<br/>inout: instance, insert, failures"]]
 ESTABLISH -->|"<b>PAUSE:</b> <i>inserted,</i><br/><i>within the loss</i><br/><i>deadline: established</i>"| PAUSE
 ESTABLISH -->|"<b>BACKOFF:</b> <i>insert</i><br/><i>failed, withheld,</i><br/><i>timed out, or handled</i><br/><i>past the deadline:</i><br/><i>instance lost, retry</i>"| BACKOFF
 ESTABLISH -->|"<b>END:</b> <i>close requested</i>"| END([END])

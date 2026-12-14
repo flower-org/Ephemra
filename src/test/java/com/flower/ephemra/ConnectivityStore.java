@@ -32,8 +32,6 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   volatile boolean holdHeartbeats;
   /** Inserts are held until {@link #releaseHeld()}, like a very slow connection. */
   volatile boolean holdInserts;
-  /** Creating entities is held until {@link #releaseHeld()}, like a very slow connection. */
-  volatile boolean holdEnsureEntity;
   private final List<Runnable> held = new ArrayList<>();
   /** Queries that never complete, until {@link #closeIdleConnections()}. */
   private final List<CompletableFuture<?>> hung = new ArrayList<>();
@@ -73,20 +71,12 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<Void> ensureEntity(String entityId) {
-    if (holdEnsureEntity) {
-      return held(() -> delegate.ensureEntity(entityId));
-    }
-    return connected && !hang ? delegate.ensureEntity(entityId) : unavailable();
-  }
-
-  @Override
-  public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
+  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<TX> hook) {
     insertsSent.incrementAndGet();
     if (holdInserts) {
-      return held(() -> delegate.insertNode(nodeId, ownerEntityId, voting, now));
+      return held(() -> delegate.insertNode(node, now, hook));
     }
-    return connected && !hang ? delegate.insertNode(nodeId, ownerEntityId, voting, now) : unavailable();
+    return connected && !hang ? delegate.insertNode(node, now, hook) : unavailable();
   }
 
   @Override

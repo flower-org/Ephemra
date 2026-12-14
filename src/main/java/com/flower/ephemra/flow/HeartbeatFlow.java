@@ -8,7 +8,6 @@ import com.flower.anno.functions.SimpleStepFunction;
 import com.flower.anno.functions.StepFunction;
 import com.flower.anno.functions.TransitFunction;
 import com.flower.anno.params.common.EventBus;
-import com.flower.anno.params.common.Exec;
 import com.flower.anno.params.common.In;
 import com.flower.anno.params.common.InOut;
 import com.flower.anno.params.common.Out;
@@ -27,9 +26,7 @@ import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.eventbus.FlowEventBus;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 import java.util.concurrent.TimeoutException;
 
 /**
@@ -88,14 +85,17 @@ public class HeartbeatFlow {
 
   // ---------------------------------------------------------------- ESTABLISH
 
-  /** Inserts a new instance, and waits for the insert at most {@code N - safetyMargin}. */
+  /**
+   * Inserts a new instance, in one transaction with its entity row and the insert hook, and waits for it at most
+   * {@code N - safetyMargin}.
+   */
   @StepFunction(
       transit = "AFTER_ESTABLISH",
-      note = "Insert a new instance, with a new id; wait at most N - safetyMargin")
+      note = "Insert a new instance, with a new id, and run the insert hook, in one transaction; "
+          + "wait at most N - safetyMargin")
   static CompletableFuture<Optional<CompletableFuture<?>>> ESTABLISH(
       @In NodeRuntime node,
       @EventBus FlowEventBus bus,
-      @Exec Executor exec,
       @Out OutPrm<EphemeralNodeInstance> instance,
       @Out OutPrm<CompletableFuture<Void>> insert) {
     EphemeralNodeInstance next = new EphemeralNodeInstance(UUID.randomUUID().toString());
@@ -103,12 +103,7 @@ public class HeartbeatFlow {
     if (!node.closing()) {
       next.start(node.nanoTime());
       CompletableFuture<Void> inserting =
-          node.heartbeatWork.issue(
-              "insert of " + next.nodeId,
-              () ->
-                  node.store
-                      .ensureEntity(node.ownerEntityId)
-                      .thenComposeAsync(v -> insertIfStillWanted(node, next), exec));
+          node.heartbeatWork.issue("insert of " + next.nodeId, () -> node.insert(next.nodeId));
       insert.setOutValue(inserting);
       bus.register(inserting);
       // No effect while registered; a fired close signal is consumed only on the way to END
@@ -119,18 +114,6 @@ public class HeartbeatFlow {
       insert.setOutValue(CompletableFuture.completedFuture(null));
       return CompletableFuture.completedFuture(Optional.of(node.closeSignal));
     }
-  }
-
-  /**
-   * Inserts the instance, unless its attempt was given up while ensuring the entity, e.g. on a slow connection: an
-   * insert then would only add a row for voters to delete, and load to a degraded database.
-   */
-  private static CompletableFuture<Void> insertIfStillWanted(NodeRuntime node, EphemeralNodeInstance next) {
-    if (node.closing() || node.remainingNanos(next) <= 0) {
-      return CompletableFuture.failedFuture(
-          new CancellationException("insert of " + next.nodeId + " not sent: its attempt was given up"));
-    }
-    return node.store.insertNode(next.nodeId, node.ownerEntityId, node.voting, node.clock.instant());
   }
 
   @TransitFunction

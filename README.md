@@ -36,7 +36,13 @@ Pool pool = MySQLBuilder.pool()
 
 Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemraStore(pool), "worker-1")
     .voting(true)
-    // In the transaction that deletes a dead node, before its row is deleted
+    // In the transaction that inserts each new instance, with its entity row
+    .insertHook((tx, inserted) -> tx
+        .preparedQuery("UPDATE ephemeral_entity SET status = 'ONLINE' WHERE ephemeral_entity_id = ?")
+        .execute(Tuple.of(inserted.ownerEntityId()))
+        .<Void>mapEmpty()
+        .toCompletionStage().toCompletableFuture())
+    // In the transaction that deletes a dead node, with its entity row, before the node's row is deleted
     .deleteHook((tx, deleted) -> tx
         // Your rows referencing the node, deleted together with it
         .preparedQuery("DELETE FROM job_claim WHERE node_id = ?")
@@ -86,6 +92,12 @@ leadership.close();
   [Guarantees and fencing](docs/design.md#guarantees-and-fencing).
 - `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then delete its row. It
   doesn't shut down the engine or close the pool.
+- Keep an entity's status in step with its nodes only from the insert and delete hooks: every insert and delete
+  of an entity's nodes also writes its `ephemeral_entity` row, so concurrent ones are serialized, also across
+  Galera members, and the loser is retried. Setting the status elsewhere, e.g. in `onEstablished`, can race with
+  them. Better still, derive it from the node rows. See [Entity membership](docs/design.md#entity-membership).
+- Upgrading from a schema without `ephemeral_entity.membership_version`: `ALTER TABLE ephemeral_entity ADD COLUMN
+  membership_version BIGINT NOT NULL DEFAULT 0`.
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT
   EXISTS` statements, if you'd rather run them from code than from the SQL file.
 - Ephemra stops waiting for a query that takes too long, but the query runs on: it keeps its connection until it
@@ -97,13 +109,15 @@ leadership.close();
   `abandonedSweepOperations()` report the counts, for metrics. See
   [Connections and timeouts](docs/design.md#connections-and-timeouts).
 - Hooks run in a transaction, on its Vert.x context, and must write through the `tx` connection they're given:
+  - `insertHook`: in the transaction that inserts each new instance, e.g. to set its entity `ONLINE`;
   - `deleteHook`: on the voting node that deletes a dead node, in the delete transaction, before the row is
     deleted, e.g. to delete your rows referencing it, or to mark its entity offline;
   - `lossHook`: on the node that lost an instance, in a transaction of its own; best effort, since the
     database is often unreachable then.
 
-  A delete hook taking longer than `sweepTimeout`, or a loss hook taking longer than `wrapUpTimeout`, fails, and its
-  transaction rolls back.
+  An insert hook taking longer than `N - safetyMargin`, a delete hook taking longer than `sweepTimeout`, or a loss
+  hook taking longer than `wrapUpTimeout`, fails, and its transaction rolls back. A failed insert hook fails the
+  attempt, which is retried with a new instance.
 
   Listeners run on Flower threads. None of them may block.
 

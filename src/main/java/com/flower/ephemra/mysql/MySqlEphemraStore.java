@@ -1,6 +1,8 @@
 package com.flower.ephemra.mysql;
 
 import com.flower.ephemra.DeleteHook;
+import com.flower.ephemra.InsertHook;
+import com.flower.ephemra.InsertedNode;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LostNode;
 import com.flower.ephemra.store.DeleteRequest;
@@ -63,12 +65,20 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   /** {@code ER_LOCK_DEADLOCK}; also how Galera reports a certification conflict. */
   static final int ER_LOCK_DEADLOCK = 1213;
+  /**
+   * {@code ER_CHECKREAD}: with MariaDB's {@code innodb_snapshot_isolation}, a row changed since the transaction's
+   * snapshot was written or locked.
+   */
+  static final int ER_CHECKREAD = 1020;
   /** {@code ER_NO_REFERENCED_ROW_2}: a foreign key's target doesn't exist. */
   static final int ER_NO_REFERENCED_ROW = 1452;
 
-  private static final String ENSURE_ENTITY_SQL =
-      "INSERT INTO {entity} (ephemeral_entity_id) VALUES (?) "
-          + "ON DUPLICATE KEY UPDATE ephemeral_entity_id = ephemeral_entity_id";
+  // Every membership change writes the entity row, in its transaction: see InsertHook
+  private static final String UPSERT_ENTITY_SQL =
+      "INSERT INTO {entity} (ephemeral_entity_id, membership_version) VALUES (?, 1) "
+          + "ON DUPLICATE KEY UPDATE membership_version = membership_version + 1";
+  private static final String BUMP_ENTITY_SQL =
+      "UPDATE {entity} SET membership_version = membership_version + 1 WHERE ephemeral_entity_id = ?";
   private static final String INSERT_NODE_SQL =
       "INSERT INTO {node} (ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at) "
           + "VALUES (?, ?, ?, 0, ?)";
@@ -107,7 +117,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   /** The expiry sweep, with delete hooks, and loss hooks. */
   private final Pool sweepPool;
   private final MySqlTables tables;
-  private final String ensureEntitySql;
+  private final String upsertEntitySql;
+  private final String bumpEntitySql;
   private final String insertNodeSql;
   private final String heartbeatSql;
   private final String readEphemeralNodesSnapshotSql;
@@ -136,7 +147,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     this.heartbeatPool = heartbeatPool;
     this.sweepPool = sweepPool;
     this.tables = tables;
-    this.ensureEntitySql = tables.render(ENSURE_ENTITY_SQL);
+    this.upsertEntitySql = tables.render(UPSERT_ENTITY_SQL);
+    this.bumpEntitySql = tables.render(BUMP_ENTITY_SQL);
     this.insertNodeSql = tables.render(INSERT_NODE_SQL);
     this.heartbeatSql = tables.render(HEARTBEAT_SQL);
     this.readEphemeralNodesSnapshotSql = tables.render(READ_EPHEMERAL_NODES_SNAPSHOT_SQL);
@@ -169,23 +181,22 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   @Override
-  public CompletableFuture<Void> ensureEntity(String entityId) {
-    return toCompletable(ensureEntityVertx(entityId));
+  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<SqlConnection> hook) {
+    return toCompletable(insertNodeVertx(node, now, hook));
   }
 
-  private Future<Void> ensureEntityVertx(String entityId) {
-    return heartbeatPool.preparedQuery(ensureEntitySql).execute(Tuple.of(entityId)).mapEmpty();
-  }
-
-  @Override
-  public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
-    return toCompletable(insertNodeVertx(nodeId, ownerEntityId, voting, now));
-  }
-
-  private Future<Void> insertNodeVertx(String nodeId, String ownerEntityId, boolean voting, Instant now) {
-    return heartbeatPool.preparedQuery(insertNodeSql)
-        .execute(Tuple.of(nodeId, ownerEntityId, voting, toDb(now)))
-        .mapEmpty();
+  private Future<Void> insertNodeVertx(InsertedNode node, Instant now, InsertHook<SqlConnection> hook) {
+    return heartbeatPool.withTransaction(
+        connection ->
+            connection
+                .preparedQuery(upsertEntitySql)
+                .execute(Tuple.of(node.ownerEntityId()))
+                .compose(
+                    v ->
+                        connection
+                            .preparedQuery(insertNodeSql)
+                            .execute(Tuple.of(node.nodeId(), node.ownerEntityId(), node.voting(), toDb(now))))
+                .compose(v -> runHook(() -> hook.onInsert(connection, node))));
   }
 
   @Override
@@ -280,11 +291,15 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     params.addInteger(request.quorum());
     Tuple id = Tuple.of(node.nodeId());
 
+    // The entity row first: serializes with the entity's other membership changes, and the transaction's snapshot,
+    // taken by its first plain read, then starts after the change it waited for committed. Rolled back with the
+    // rest if the node doesn't qualify
     return sweepPool.<Boolean>withTransaction(
             connection ->
                 connection
-                    .preparedQuery(lockSql)
-                    .execute(params)
+                    .preparedQuery(bumpEntitySql)
+                    .execute(Tuple.of(node.ownerEntityId()))
+                    .compose(v -> connection.preparedQuery(lockSql).execute(params))
                     .compose(
                         rows -> {
                           if (rows.size() == 1) {
@@ -297,10 +312,23 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                                 .compose(v -> connection.preparedQuery(deleteNodeSql).execute(id))
                                 .map(true);
                           } else {
-                            return Future.succeededFuture(false);
+                            return Future.<Boolean>failedFuture(NotDeleted.INSTANCE);
                           }
                         }))
-        .recover(err -> isConflict(err) ? Future.succeededFuture(false) : Future.failedFuture(err));
+        .recover(
+            err ->
+                err == NotDeleted.INSTANCE || isConflict(err)
+                    ? Future.succeededFuture(false)
+                    : Future.failedFuture(err));
+  }
+
+  /** The node doesn't qualify for the delete: rolls the transaction back, entity row included. */
+  private static final class NotDeleted extends RuntimeException {
+    static final NotDeleted INSTANCE = new NotDeleted();
+
+    private NotDeleted() {
+      super("node doesn't qualify for the delete", null, false, false);
+    }
   }
 
   /**
@@ -344,8 +372,13 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
         : Future.fromCompletionStage(result);
   }
 
+  /** A concurrent transaction won: retry the whole transaction. */
   static boolean isConflict(Throwable err) {
-    return err instanceof MySQLException && ((MySQLException) err).getErrorCode() == ER_LOCK_DEADLOCK;
+    if (err instanceof MySQLException) {
+      int code = ((MySQLException) err).getErrorCode();
+      return code == ER_LOCK_DEADLOCK || code == ER_CHECKREAD;
+    }
+    return false;
   }
 
   /** A mark's node, marked or marker, no longer exists. */
