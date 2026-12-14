@@ -239,75 +239,12 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-08 | 🟠 Medium-high | Abandoned database operations can accumulate |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
 | EPH-10 | 🟠 Medium | Delete hook invocation is not exactly once |
 | EPH-11 | 🟠 Medium | Failed causal-read configuration is silently tolerated operationally |
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
-
-## EPH-08. Abandoned database operations can accumulate
-
-**Severity: Medium-high**
-
-**Location:** `flow/HeartbeatFlow.java:218-280`
-
-The timeout strategy is good for responsiveness:
-
-```java
-bus.unregister(inFlight.future());
-```
-
-However, this only disconnects the future from the Flow's event handling.
-
-It does not necessarily cancel:
-
-- A queued pool acquisition.
-- A database query.
-- A running transaction.
-- The underlying network request.
-
-The revised design acknowledges that abandoning a wait does not release a connection.
-This also applies to the new bounded sweep waits.
-
-Under a hung connection:
-
-```text
-t=3    Heartbeat 1 sent
-t=6    Heartbeat 1 abandoned
-t=6    Heartbeat 2 sent
-t=7    Instance abandoned
-t=7    New establishment starts
-...
-```
-
-Heartbeat 1 and heartbeat 2 may both still exist.
-
-Similarly, an abandoned `ensureEntity()` chain can later proceed to insert a node even after its attempt has timed out.
-
-This latter behavior is partially anticipated by the protocol, since voters eventually remove those rows.
-
-The concern is resource consumption during a prolonged outage:
-
-- Pool exhaustion.
-- Queued database operations.
-- Delayed bursts of old writes after recovery.
-- Ghost voting instances.
-- Lower effective availability when a degraded database needs less load, not more.
-
-### Recommendations
-
-- Bound pool wait queues.
-- Document required connection and query timeouts.
-- Bound abandoned work per node.
-- Check whether an establishment attempt is still relevant before issuing the subsequent insert.
-- Consider separate pool capacity for heartbeats and sweeps.
-- Expose metrics for abandoned operations.
-
-The heartbeat deadline should remain independent of the database timeout. Both mechanisms are needed, for different reasons.
-
----
 
 ## EPH-09. Voter loss can race with the next sweep step
 
@@ -876,7 +813,7 @@ Separating the heartbeat Flow from the expiry sweep is the right decision.
 
 A slow sweep must never directly delay that voter's heartbeat.
 
-Sweep waits are now bounded. The remaining concerns are abandoned I/O (EPH-08) and the gap between transition selection and write submission (EPH-09).
+Heartbeat and sweep Flows now have separate limits on abandoned operations. The gap between sweep transition selection and write submission remains (EPH-09).
 
 ## NodeRuntime
 
@@ -1317,11 +1254,9 @@ That's a strong foundation.
 | P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
 | P1 | `immediateCloseAfterStartWaitsForAllFlows` |
-| P1 | `lateEnsureEntityDoesNotStartObsoleteInsert` |
 | P1 | `differentExpiryConfigurationsAreRejected` |
 | P1 | `voterWithHungSweepDoesNotCountAsHealthyIndefinitely` |
 | P1 | `manySimultaneousFailuresEventuallyConverge` |
-| P1 | `repeatedDatabaseOutagesDoNotAccumulateUnboundedWork` |
 
 I would also add randomized simulation with reproducible seeds.
 
