@@ -35,13 +35,12 @@ These are engineering judgments, not benchmark results.
 **Current verdict:** I'd pilot Ephemra for worker membership and transactional cleanup with
 independent voters. The strongest improvement is that the owner, the sweep and the application
 can now distinguish loss of local validity, loss of voting capacity and committed changes in
-the database. I would fix the lifecycle lock issue below before deploying applications that
-coordinate multiple node handles, and verify certification on separate Galera members before
+the database. I would verify certification on separate Galera members before
 depending on exclusive ownership.
 
 | Updated area | Rating | What changed |
 |---|---:|---|
-| Correctness | 8/10 | Expiry is final, close wins before publication, and membership changes write a common entity row. Cross-node callbacks still need attention. |
+| Correctness | 8/10 | Expiry is final, close wins before publication, and membership changes write a common entity row. |
 | Public API | 9/10 | Validity checks, `onFailed`, transactional insert hooks and `SweepHealth` make the lifecycle easier to use. |
 | Operational practicality | 8.5/10 | Independent pools, bounded abandoned work and sweep metrics make outages easier to manage. Group compatibility remains manual. |
 | Production readiness | 7.5/10 | Suitable for a controlled membership pilot. Multi-primary behavior and recovery under load are not yet demonstrated by the available reports. |
@@ -263,7 +262,6 @@ These are the findings I would prioritize.
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
-| EPH-18 | 🟠 Medium-high | Inline `established()` continuations can deadlock two node handles |
 | EPH-19 | 🟡 Medium | The Galera membership test can mistake unrelated failures for certification conflicts |
 | EPH-20 | 🟡 Low | Concurrent sweep health sampling can report negative ages |
 
@@ -515,38 +513,6 @@ With `membership_version`, an entity row is also the serialization point for mem
 Do not prune it while nodes still reference it. `deleteVertx()` currently ignores the affected
 row count of `bumpEntitySql`. If that row is missing, the delete can proceed without the shared
 write. Check for one updated row or explicitly enforce the parent-row invariant before pruning.
-
----
-
-## EPH-18. Inline establishment continuations can deadlock two nodes
-
-**Severity: Medium-high.** `flow/NodeRuntime.java:219–239,314–323,428–435,569–571`.
-This is a source-level concurrency finding, not a reproduced outage.
-
-The listener queue runs outside the lifecycle lock, but the public future is a second path
-to application code. `established()` returns a `thenApply` stage of `nextEstablished`.
-Completing that future under `synchronized (this)` can execute dependent, non-async callbacks
-inline. Consider two pending establishments on separate Flower threads:
-
-```java
-a.established().thenRun(() -> b.close());
-b.established().thenRun(() -> a.close());
-```
-
-If both reach their continuations together, A's thread holds A's monitor and requests B's in
-`close()`. B's thread holds B's monitor and requests A's. Neither application callback calls
-`join()` or waits for I/O, yet both heartbeat Flows can stop progressing. Exceptional completion
-under the same lock can also invoke `whenComplete` callbacks.
-
-**Recommendation:** Decide publication, failure and close under the lock, then deliver the
-captured future completions outside it in lifecycle order. Preserve the decision that close
-wins over an unpublished instance. Avoid simply rereading `nextEstablished` after unlocking:
-loss may already have replaced it.
-
-**Regression:** Attach non-async continuations before publication and record
-`Thread.holdsLock(node)` inside each callback. Require `false` for success, failure and close.
-Exercise simultaneous publication and cross-close with a bounded two-thread test; a single
-virtual scheduler cannot cover this interleaving.
 
 ---
 
@@ -1346,7 +1312,6 @@ That's a strong foundation.
 
 | Priority | Suggested test |
 |---|---|
-| P0 | `establishmentContinuationsRunOutsideLifecycleMonitor` |
 | P0 | `galeraMembershipRaceRejectsNonConflictFailures` |
 | P1 | `concurrentSweepHealthAgesAreNonNegative` |
 | P0 | `galeraConcurrentFenceAndDeleteLeaveNoOrphanClaim` |
@@ -1546,9 +1511,6 @@ A small amount of bounded jitter can improve database load distribution without 
 # 13. Suggested development roadmap
 
 ## Phase 1 — Correctness hardening
-
-Prioritize EPH-18 before adding new lifecycle callbacks. The public future and the listener
-queue need the same guarantee that application code runs outside the lifecycle monitor.
 
 I would do these before adding new features.
 
