@@ -239,7 +239,7 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-07 | 🟠 Medium-high | Unexpected Flow termination can leave a node appearing established |
+| EPH-07 | 🔴 High · partial | Flow failure can race with establishment, bypass wrap-up, or escape `close()` |
 | EPH-08 | 🟠 Medium-high | Abandoned database operations can accumulate |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
 | EPH-10 | 🟠 Medium | Delete hook invocation is not exactly once |
@@ -248,66 +248,47 @@ These are the findings I would prioritize.
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
 
-## EPH-07. Unexpected Flow termination isn't supervised
+## EPH-07. Terminal Flow failure can race with establishment and shutdown
 
-**Severity: Medium-high**
+**Status: Partially resolved in `024fe2d`.** `NodeRuntime` now supervises both Flows, records the
+first failure, signals the other Flow to stop and calls `onFailed`. The new simulations cover
+synchronous exceptions from heartbeat and snapshot operations. Three lifecycle issues remain.
 
-**Location:** `flow/NodeRuntime.java:135-158`
+### 1. High — Establishment can publish an instance after failure
 
-Flows are tracked:
+`NodeRuntime.failed()` records the cause and snapshots `current` under synchronization, then
+releases the lock. `established(instance)` takes the same lock but never checks `failure`.
+If failure wins while an insert result is pending, the supervisor can see no current instance
+and report `onFailed`, yet the heartbeat transit can subsequently publish the ID and call
+`onEstablished`. Even if publication wins, the listener callback runs outside the lock and can
+be overtaken by `onLost` and `onFailed`.
 
-```java
-public void trackFlow(CompletableFuture<?> flow) {
-  flows.add(flow);
-}
-```
+**Fix:** Reject publication after terminal failure under the same lock that records the cause.
+Serialize listener notifications in lifecycle order without running application code under the
+lock. If establishment wins, deliver `onEstablished` before loss; if failure wins, never expose
+the pending ID.
 
-And during close:
+### 2. Medium-high — Terminal failure discards the wrap-up future
 
-```java
-ended.add(flow.handle((result, error) -> null));
-```
+`failed()` discards the future returned by `lost(instance, FAILED)` and immediately calls
+`onFailed`. A second `lost()` call sees `instance.ended` completed and returns a completed
+future, not the original cleanup. With `KEEP_WAITING`, `close()` can therefore finish and an
+application restarting from `onFailed` can start a replacement while the old listener or loss
+hook is still running.
 
-But I don't see a lifecycle supervisor observing unexpected Flow completion.
+**Fix:** Invalidate the ID immediately, but retain one shared wrap-up future per instance.
+Make terminal shutdown and the restart notification respect `KEEP_WAITING` or the explicit
+`CONTINUE` timeout. Preserve the original failure cause and invoke each callback only once.
 
-Suppose a heartbeat step encounters an unexpected runtime exception, for example a synchronous exception from a custom store implementation.
+### 3. Medium — `close()` can finish before supervision records the cause
 
-The heartbeat Flow can terminate exceptionally.
+`trackFlow()` stores the original Flow future and discards the stage returned by `whenComplete`.
+`close()` attaches a separate `handle` to that same original future and suppresses its exception.
+Those callbacks have no guaranteed order. If the last Flow fails during shutdown, `close()` can
+read a null `failure` and report success before the supervisor runs.
 
-What happens to:
-
-```java
-current
-nextEstablished
-listener.onLost(...)
-```
-
-There is no general mechanism in `NodeRuntime` that guarantees these are transitioned to a failed state.
-
-Consequently:
-
-- An established node could continue reporting its old ID.
-- A caller waiting for establishment could wait indefinitely.
-- A voting sweep could die while heartbeats continue.
-- `close()` could report normal completion despite an underlying failure.
-
-This is particularly relevant because both flows use:
-
-```java
-@DisableDefaultEventProfiles(all = true)
-```
-
-which deliberately removes the application's default Flower event profiles.
-
-The design document states:
-
-> A failure in one step is logged or reported and never ends a Flow.
-
-That is true of many expected asynchronous failures, not every unexpected failure.
-
-**Recommended fix:** Attach explicit completion supervision to both tracked Flows.
-
-Unexpected heartbeat termination should fail closed, invalidate the current identity and notify the application. Unexpected sweep termination should either cause the voting node to relinquish its voting identity or trigger a controlled restart.
+**Fix:** Track the stage that completes **after** supervision and wait for it before checking the
+terminal cause. This is separate from EPH-13: it can happen even when all Flows are registered.
 
 ---
 
@@ -1379,7 +1360,9 @@ That's a strong foundation.
 | P1 | `oneEarlySchedulerTickPreservesOwnerLossOrderingWithDefaultMargin` |
 | P0 | `pausedVoterCannotDeleteBeforeProcessingItsOwnLoss` |
 | P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
-| P0 | `unexpectedHeartbeatFlowFailureInvalidatesNode` |
+| P0 | `terminalFailurePreventsPendingEstablishmentAndOrdersCallbacks` |
+| P0 | `terminalFailureWaitsForWrapUpUnlessContinueTimesOut` |
+| P0 | `closeRacingWithFlowFailureReportsOriginalCause` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
 | P1 | `immediateCloseAfterStartWaitsForAllFlows` |
 | P1 | `lateEnsureEntityDoesNotStartObsoleteInsert` |
@@ -1570,7 +1553,7 @@ I would do these before adding new features.
 2. Document the `fence_count` migration and the distinction between a matched fence and a committed claim.
 3. Check voter eligibility at sweep write submission.
 4. Verify transaction rollback and pool recovery after timeouts.
-5. Supervise unexpected Flow termination.
+5. Coordinate terminal failure with instance publication, listener wrap-up and `close()` (EPH-07).
 6. Correct exactly-once guarantees.
 7. Add regression simulations for those behaviors.
 
