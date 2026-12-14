@@ -37,7 +37,7 @@ final class SweepTicks {
     tickFailed = false;
   }
 
-  /** Read a snapshot; if not {@code asVoter}, e.g. past the deadline, the tick contributes no vote. */
+  /** Read a snapshot; if not {@code asVoter}, e.g. past the deadline, the tick doesn't complete. */
   synchronized void snapshotRead(long now, boolean asVoter) {
     lastSnapshotNanos = now;
     if (!asVoter) {
@@ -98,7 +98,7 @@ final class SweepTicks {
       NodeRuntime.LOGGER.warning(
           "Ephemra: voting node of " + ownerEntityId + " hasn't completed a tick for "
               + Duration.ofNanos(now - lastCompletedTickNanos) + " (" + consecutiveFailedTicks
-              + " failed): it counts in the quorum, but contributes no vote");
+              + " failed): it counts in the quorum, but its voting capacity may be degraded");
     }
   }
 

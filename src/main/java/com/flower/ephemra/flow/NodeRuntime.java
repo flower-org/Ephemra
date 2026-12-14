@@ -246,7 +246,10 @@ public final class NodeRuntime implements EphemeralNode {
 
   // ---------------------------------------------------------------- diagnostics
 
-  /** Voting nodes: whether the expiry sweep currently votes, i.e. an instance is established. */
+  /**
+   * Voting nodes: the sweep's lifecycle state, i.e. an instance is established and the sweep ticks as it. Not proof
+   * that it can vote; see {@link SweepHealth}.
+   */
   public boolean isVotingNow() {
     return votingNow;
   }

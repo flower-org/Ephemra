@@ -1054,6 +1054,7 @@ public class EphemraSimulationTest {
             1,
             logs.stream()
                 .filter(m -> m.contains("voting node of " + entity + " hasn't completed a tick"))
+                .filter(m -> m.contains("voting capacity may be degraded"))
                 .count(),
             logs.toString());
       }

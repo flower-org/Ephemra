@@ -328,7 +328,7 @@ delete, the very thing the quorum guards against. Instead it makes degraded voti
 
 | Field | Meaning |
 |-------|---------|
-| `votingNow` | An instance is established, and the sweep votes as it |
+| `votingNow` | The sweep's lifecycle state: an instance is established, and the sweep ticks as it. It stays true while the sweep's operations fail, and briefly after the local deadline passes, until the loss is handled: not proof that the node can vote |
 | `sinceLastSnapshot` | Time since the last successful snapshot read |
 | `sinceLastCompletedTick` | Time since the last completed tick: one that read a snapshot as a voter, within its deadline, and in which no mark or delete failed, timed out or was withheld |
 | `consecutiveFailedTicks` | Ticks since then that didn't complete |
@@ -337,8 +337,9 @@ delete, the very thing the quorum guards against. Instead it makes degraded voti
 | `deletes`, `deletesNotCommitted`, `failedDeletes` | Delete outcomes; not committed is normal (the node heartbeated, another voter deleted it, the quorum isn't met) |
 
 Ages count from the node's start until the first snapshot or completed tick; counts are since the node's start.
-A voter that hasn't completed a tick for `N` logs a warning once ("contributes no vote"), and logs again when it
-completes one.
+A voter that hasn't completed a tick for `N` logs a warning once ("voting capacity may be degraded"), and logs
+again when it completes one. A tick that doesn't complete may still have written some marks or deletes, so the
+warning says the voter may be degraded, not that it doesn't vote.
 
 Alert on sustained loss of voting capacity: e.g. when a voting node's `sinceLastCompletedTick` stays above a few
 `N`, or when fewer than `Q` of the voting nodes complete ticks. A single failed tick is normal; the next one
