@@ -1172,6 +1172,11 @@ The table rendering is more disciplined than simple string concatenation, and in
 
 # 9. Test quality
 
+Use a disposable database: `MySqlEphemraStoreIT` drops and recreates tables. On distinct Galera
+members, verify committed cleanup, no orphan claims and rejection of deletes based on superseded
+heartbeat versions. Test rollback and reuse of a one-connection pool after a hook timeout;
+simulation time alone does not exercise JDK `orTimeout`.
+
 The test architecture deserves special attention.
 
 The original review recorded these test results:
@@ -1375,6 +1380,19 @@ The current design already largely supports this.
 
 # 12. Operational recommendations
 
+- **Fencing:** `MySqlEphemraStore.fence()` writes the instance during acquisition. Publish
+  ownership only after commit: a matched update is not a cluster-wide lock. Existing groups
+  need `fence_count BIGINT NOT NULL DEFAULT 0` on each node table; `CREATE TABLE IF NOT EXISTS`
+  does not migrate an existing table.
+- **Lifecycle:** `KEEP_WAITING` can delay shutdown indefinitely. `CONTINUE` permits overlap.
+  Scope cleanup to the lost ID. `onFailed` can run on the thread completing a wrap-up, so
+  listeners should not depend on Flower thread affinity.
+- **Timing:** `N + T` is not a worst-case bound. Observing the final heartbeat can take almost
+  `T`, followed by `ceil(N/T)` successful intervals and possibly another snapshot to see peer
+  marks. Measure backlog recovery and heartbeat latency during mass departures.
+- **Capacity:** Per-Flow limits do not bound a shared pool globally. Under `CONTINUE`, pending
+  loss-hook transactions are outside those limits.
+
 Before production deployment, I'd want some basic metrics.
 
 | Metric | Why |
@@ -1485,54 +1503,3 @@ Those are exactly the problems I would expect to be working on after establishin
 The strongest idea here is not simply that you can implement ephemeral nodes on Galera. It is that you can make the expiration of a distributed session and the reclamation of its application resources **one atomic database transaction**.
 
 That is a genuinely useful capability, and I think it warrants a standalone project.
-
----
-
-# 15. Reassessment after EPH-01 through EPH-08
-
-**Baseline:** `a32494d`, implementation through `1d6f8d7`. The scores and test counts above
-describe the original review. EPH-01 through EPH-08 remain closed. EPH-09 through EPH-14
-remain open, with one additional finding below.
-
-**Current assessment:** I'd pilot Ephemra for worker membership and transactional cleanup with
-a small group of independently deployed voters. Final local expiry, supervised Flows, explicit
-wrap-up policies and separate limits for abandoned operations materially improve recovery.
-The most important remaining question is whether application invariants hold across different
-Galera members.
-
-## EPH-17. Close can be followed by a new establishment callback
-
-**Impact: Medium, lifecycle ordering.** See `flow/HeartbeatFlow.java:148–160` and
-`flow/NodeRuntime.java:387–397`. This is separate from EPH-13 and affects non-voters too.
-
-1. A successful insert wins the event-bus wait, but its transit has not run.
-2. The application calls `close()` while `established()` is still pending.
-3. The transit publishes the ID because publication checks terminal failure but not close.
-   `onEstablished` can start work after shutdown was requested, followed by `onLost(CLOSED)`.
-
-Define which operation wins at publication. If close should win until the ID is published,
-serialize the close decision with publication and leave any unpublished row for voters to
-expire. Test this exact ordering, not just a close that beats the insert future.
-
-## Updated deployment and verification notes
-
-- **Fencing:** `MySqlEphemraStore.fence()` now writes the instance during acquisition. Publish
-  ownership only after commit: a matched update is not a cluster-wide lock. Existing groups
-  need `fence_count BIGINT NOT NULL DEFAULT 0` on each node table; `CREATE TABLE IF NOT EXISTS`
-  does not migrate an existing table.
-- **Lifecycle:** `KEEP_WAITING` can delay shutdown indefinitely. `CONTINUE` permits overlap,
-  and an exceptionally completed listener future does not prove that cleanup succeeded.
-  Scope cleanup to the lost ID. `onFailed` can run on the thread completing a wrap-up, so
-  listeners should not depend on Flower thread affinity.
-- **Timing:** `N + T` is not a worst-case bound. Observing the final heartbeat can take almost
-  `T`, followed by `ceil(N/T)` successful intervals and possibly another snapshot to see peer
-  marks. Measure backlog recovery and heartbeat latency during mass departures.
-- **Capacity:** Per-Flow limits do not bound a shared pool globally. Under `CONTINUE`, pending
-  loss-hook transactions are outside those limits. Verify rollback and reuse of a one-connection
-  pool after a hook timeout; simulation time alone does not exercise JDK `orTimeout`.
-- **Coverage:** The revised source contains 81 `@Test` methods across nine suites, including
-  43 simulation and 17 database integration cases. Available XML reports cover 43 simulations
-  and three configuration tests with no recorded failures or skips. Java and Gradle were
-  unavailable for a fresh run. Use a disposable database: `MySqlEphemraStoreIT.java:86–118`
-  drops and recreates tables. On distinct members, assert committed cleanup, no orphan claims and rejection
-  of deletes based on superseded heartbeat versions.
