@@ -70,7 +70,8 @@ leadership.close();
   `onLost` alternate, one pair per instance.
 - A paused process (a long GC pause, a frozen VM) may act on an instance it has already lost before its
   listener is told. `isCurrent(nodeId)` and `remainingValidity()` check the local deadline right before acting,
-  but for locks and leadership, fence the resource itself; see
+  but for locks and leadership, fence the resource itself: fence acquisitions on the instance with
+  `MySqlEphemraStore.fence(tx, nodeId)`, and uses on the claim; see
   [Guarantees and fencing](docs/design.md#guarantees-and-fencing).
 - `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then delete its row. It
   doesn't shut down the engine or close the pool.

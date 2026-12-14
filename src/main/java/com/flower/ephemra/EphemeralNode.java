@@ -46,8 +46,9 @@ public interface EphemeralNode {
   Duration remainingValidity();
 
   /**
-   * Completes with the id of the currently established instance, or of the next one to be established. Fails if
-   * the node is closed first.
+   * Completes with the id of the currently established instance, if it's within its local loss deadline, or else of
+   * the next one to be established. Fails if the node is closed first. It's an event: the instance can expire
+   * right after; check {@link #isCurrent} before acting as it.
    */
   CompletableFuture<String> established();
 

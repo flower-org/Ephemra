@@ -513,11 +513,14 @@ public class EphemraSimulationTest {
     assertFalse(node.isCurrent(first));
     assertNull(node.currentNodeId());
     assertEquals(Duration.ZERO, node.remainingValidity());
+    CompletableFuture<String> established = node.established();
+    assertFalse(established.isDone(), "it waits for the next instance rather than the expired one");
 
     // On resume the loss is reported, and the node continues with a new instance
     a.resume();
     assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events.subList(0, 2));
     assertTrue(node.isCurrent(recorder.last()));
+    assertEquals(recorder.last(), established.join());
   }
 
   @Test

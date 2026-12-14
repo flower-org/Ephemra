@@ -170,7 +170,15 @@ public final class NodeRuntime implements EphemeralNode {
 
   @Override
   public CompletableFuture<String> established() {
-    return nextEstablished.thenApply(instance -> instance.nodeId);
+    CompletableFuture<EphemeralNodeInstance> next = nextEstablished;
+    EphemeralNodeInstance instance = next.isDone() && !next.isCompletedExceptionally() ? next.getNow(null) : null;
+    if (instance == null || remainingNanos(instance) > 0) {
+      return next.thenApply(established -> established.nodeId);
+    } else {
+      // Past its deadline, but its loss isn't handled yet, e.g. right after a freeze: wait for the next one. lost()
+      // replaces nextEstablished before it completes ended
+      return instance.ended.thenCompose(reason -> established());
+    }
   }
 
   @Override

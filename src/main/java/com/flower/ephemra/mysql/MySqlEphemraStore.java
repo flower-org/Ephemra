@@ -82,6 +82,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private static final String DELETE_NODE_MARKS_SQL =
       "DELETE FROM {mark} WHERE marked_node_id = ? OR marker_node_id = ?";
   private static final String DELETE_NODE_SQL = "DELETE FROM {node} WHERE ephemeral_node_id = ?";
+  private static final String FENCE_SQL =
+      "UPDATE {node} SET fence_count = fence_count + 1 WHERE ephemeral_node_id = ?";
 
   private final Pool pool;
   private final MySqlTables tables;
@@ -93,6 +95,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private final String lockForDeletePrefixSql;
   private final String deleteNodeMarksSql;
   private final String deleteNodeSql;
+  private final String fenceSql;
 
   /** A store on the {@linkplain MySqlTables#DEFAULT default} tables. */
   public MySqlEphemraStore(Pool pool) {
@@ -110,6 +113,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     this.lockForDeletePrefixSql = tables.render(LOCK_FOR_DELETE_PREFIX_SQL);
     this.deleteNodeMarksSql = tables.render(DELETE_NODE_MARKS_SQL);
     this.deleteNodeSql = tables.render(DELETE_NODE_SQL);
+    this.fenceSql = tables.render(FENCE_SQL);
   }
 
   public MySqlTables tables() {
@@ -266,6 +270,24 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                           }
                         }))
         .recover(err -> isConflict(err) ? Future.succeededFuture(false) : Future.failedFuture(err));
+  }
+
+  /**
+   * Fences an acquisition on an instance, in the caller's transaction {@code tx}: completes with true if the
+   * instance {@code nodeId} still exists, and from then on it can't be deleted until {@code tx} ends.
+   *
+   * <p>Use it in every transaction that acquires something the delete hook releases, e.g. a claim on a resource,
+   * before acquiring it, and roll back on false. It serializes the acquisition with the instance's delete: on a
+   * single server through the node row's lock, on Galera through a certification conflict on that row. So either
+   * the delete comes first and the acquisition fails, or the acquisition comes first and the delete hook, which
+   * runs after it, releases what it acquired. Checking validity locally can't do that: the process may pause
+   * between the check and the acquisition.
+   *
+   * <p>It writes the node row: on Galera, it can fail with a certification conflict against a concurrent
+   * heartbeat, like any write; retry the transaction then.
+   */
+  public CompletableFuture<Boolean> fence(SqlConnection tx, String nodeId) {
+    return toCompletable(tx.preparedQuery(fenceSql).execute(Tuple.of(nodeId)).map(rows -> rows.rowCount() == 1));
   }
 
   @Override

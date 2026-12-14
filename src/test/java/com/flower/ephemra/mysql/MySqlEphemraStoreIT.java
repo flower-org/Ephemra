@@ -32,6 +32,7 @@ import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
+import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
 import java.time.Duration;
 import java.time.Instant;
@@ -77,6 +78,8 @@ public class MySqlEphemraStoreIT {
   private static MySqlEphemraStore store2;
   /** An application table referencing ephemeral nodes, with a foreign key that blocks deleting them. */
   private static final String REFERENCES = "ephemra_it_node_ref";
+  /** An application table of claims on resources, fenced as docs/design.md#guarantees-and-fencing describes. */
+  private static final String CLAIMS = "ephemra_it_claim";
 
   @BeforeAll
   static void setUp() throws Exception {
@@ -102,6 +105,7 @@ public class MySqlEphemraStoreIT {
     // From scratch, so a schema change takes effect; then twice: the schema must be re-runnable
     for (MySqlTables tables : List.of(MySqlTables.DEFAULT, GROUP2)) {
       sql("DROP TABLE IF EXISTS " + REFERENCES);
+      sql("DROP TABLE IF EXISTS " + CLAIMS);
       for (String table : List.of(tables.mark(), tables.node(), tables.entity())) {
         sql("DROP TABLE IF EXISTS " + table);
       }
@@ -114,12 +118,17 @@ public class MySqlEphemraStoreIT {
             + REFERENCES
             + " (ref_id VARCHAR(64) NOT NULL PRIMARY KEY, node_id VARCHAR(64) NOT NULL, "
             + "FOREIGN KEY (node_id) REFERENCES ephemeral_node (ephemeral_node_id)) ENGINE = InnoDB");
+    sql(
+        "CREATE TABLE "
+            + CLAIMS
+            + " (resource_id VARCHAR(64) NOT NULL PRIMARY KEY, owner_node_id VARCHAR(64) NULL, "
+            + "generation BIGINT NOT NULL) ENGINE = InnoDB");
   }
 
   @AfterAll
   static void tearDown() throws Exception {
     if (vertx != null) {
-      for (String table : List.of(REFERENCES, GROUP2.mark(), GROUP2.node(), GROUP2.entity())) {
+      for (String table : List.of(REFERENCES, CLAIMS, GROUP2.mark(), GROUP2.node(), GROUP2.entity())) {
         sql("DROP TABLE IF EXISTS " + table);
       }
       await(pool.close());
@@ -130,6 +139,7 @@ public class MySqlEphemraStoreIT {
   @BeforeEach
   void wipe() throws Exception {
     sql("DELETE FROM " + REFERENCES);
+    sql("DELETE FROM " + CLAIMS);
     for (MySqlTables tables : List.of(MySqlTables.DEFAULT, GROUP2)) {
       for (String table : List.of(tables.mark(), tables.node(), tables.entity())) {
         sql("DELETE FROM " + table);
@@ -286,6 +296,46 @@ public class MySqlEphemraStoreIT {
     assertTrue(await(store.delete(request(node, List.of("B"), 1), (tx, n) -> deleteReferences(tx, n.nodeId()))));
     assertEquals("DELETED", nodeStatus("n1"));
     assertEquals(List.of(), references());
+  }
+
+  @Test
+  void aDeleteFirstFencesOutALaterAcquisition() throws Exception {
+    insertVoters("B");
+    await(store.insertNode("n1", "A", false, T0));
+    sql("INSERT INTO " + CLAIMS + " (resource_id, owner_node_id, generation) VALUES ('r', NULL, 0)");
+    await(upsertMarks(store, List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+    assertTrue(await(store.delete(request(record("n1"), List.of("B"), 1), IT_RELEASE_CLAIMS)));
+
+    // n1's owner, paused until now, tries to acquire the free resource as n1: the fence finds no row
+    assertFalse(await(pool.<Boolean>withTransaction(tx -> vertxFuture(acquire(tx, "n1", "r")))));
+    assertEquals(List.of("r: null, 0"), claims());
+  }
+
+  @Test
+  void anAcquisitionFirstIsReleasedByTheDelete() throws Exception {
+    insertVoters("B");
+    await(store.insertNode("n1", "A", false, T0));
+    sql("INSERT INTO " + CLAIMS + " (resource_id, owner_node_id, generation) VALUES ('r', NULL, 0)");
+    await(upsertMarks(store, List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+    EphemeralNodeRecord n1 = record("n1");
+
+    // n1's owner acquires the resource, and its transaction is still open when a voter deletes n1
+    SqlConnection connection = await(pool.getConnection());
+    try {
+      Transaction tx = await(connection.begin());
+      assertTrue(await(acquire(connection, "n1", "r")));
+      CompletableFuture<Boolean> deleting = store.delete(request(n1, List.of("B"), 1), IT_RELEASE_CLAIMS);
+      Thread.sleep(300);
+      assertFalse(deleting.isDone(), "the delete waits for the acquisition's fence on the node row");
+      await(tx.commit());
+
+      // The delete runs after the acquisition, so its hook releases what was acquired
+      assertTrue(await(deleting));
+    } finally {
+      await(connection.close());
+    }
+    assertEquals("DELETED", nodeStatus("n1"));
+    assertEquals(List.of("r: null, 1"), claims());
   }
 
   @Test
@@ -603,6 +653,49 @@ public class MySqlEphemraStoreIT {
                           }));
     }
     return written;
+  }
+
+  /** The documented delete hook for claims: releases the deleted instance's claims. */
+  private static final DeleteHook<SqlConnection> IT_RELEASE_CLAIMS =
+      (tx, node) ->
+          tx.preparedQuery("UPDATE " + CLAIMS + " SET owner_node_id = NULL WHERE owner_node_id = ?")
+              .execute(Tuple.of(node.nodeId()))
+              .<Void>mapEmpty()
+              .toCompletionStage()
+              .toCompletableFuture();
+
+  /** The documented acquisition: fence the instance, then claim the resource if it's free. */
+  private static CompletableFuture<Boolean> acquire(SqlConnection tx, String nodeId, String resourceId) {
+    return store
+        .fence(tx, nodeId)
+        .thenCompose(
+            fenced -> {
+              if (fenced) {
+                return tx.preparedQuery(
+                        "UPDATE " + CLAIMS + " SET owner_node_id = ?, generation = generation + 1 "
+                            + "WHERE resource_id = ? AND owner_node_id IS NULL")
+                    .execute(Tuple.of(nodeId, resourceId))
+                    .map(rows -> rows.rowCount() == 1)
+                    .toCompletionStage()
+                    .toCompletableFuture();
+              } else {
+                return CompletableFuture.completedFuture(false);
+              }
+            });
+  }
+
+  private static <T> Future<T> vertxFuture(CompletableFuture<T> future) {
+    return Future.fromCompletionStage(future, Vertx.currentContext());
+  }
+
+  /** The claims, as {@code resource: owner, generation}. */
+  private static List<String> claims() throws Exception {
+    List<String> claims = new ArrayList<>();
+    for (Row row :
+        await(pool.query("SELECT resource_id, owner_node_id, generation FROM " + CLAIMS + " ORDER BY 1").execute())) {
+      claims.add(row.getString(0) + ": " + row.getString(1) + ", " + row.getLong(2));
+    }
+    return claims;
   }
 
   /** Voting nodes, to be markers: a mark exists only while both its nodes do. */

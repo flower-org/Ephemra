@@ -72,6 +72,7 @@ CREATE TABLE ephemeral_node (
   voting             BOOLEAN     NOT NULL,          -- whether the node votes
   heartbeat_version  BIGINT      NOT NULL,          -- incremented by every heartbeat
   last_heartbeat_at  DATETIME(3) NOT NULL,          -- UTC, owner's reference time; diagnostics only
+  fence_count        BIGINT      NOT NULL DEFAULT 0, -- incremented by fenced acquisitions (see Guarantees and fencing)
   KEY idx_owner (owner_entity_id)
 ) ENGINE = InnoDB;
 
@@ -361,7 +362,8 @@ deleted its instance, and another process may hold the lock. No local check clos
 
 - **Check locally, right before acting**: `EphemeralNode.isCurrent(nodeId)` is false once the instance's local
   deadline has passed, even before the loss is reported, and `remainingValidity()` tells how long is left. This
-  narrows the window, but the process may still be paused right after the check.
+  narrows the window, but the process may still be paused right after the check. `established()` is an event,
+  not a validity check: it completes with an instance within its deadline, which may expire right after.
 - **Fence the resource**: make every protected operation conditional on still holding it, where the resource
   is. Ephemra doesn't implement locks or leader election; it provides the pieces to fence them.
 
@@ -375,7 +377,9 @@ CREATE TABLE resource_claim (
   use_count      BIGINT      NOT NULL DEFAULT 0     -- changed by every protected operation
 ) ENGINE = InnoDB;
 
--- Acquire, as instance :me
+-- Acquire, as instance :me, in one transaction: fence the instance first (MySqlEphemraStore.fence);
+-- both must update 1 row, else roll back
+UPDATE ephemeral_node SET fence_count = fence_count + 1 WHERE ephemeral_node_id = :me;
 UPDATE resource_claim SET owner_node_id = :me, generation = generation + 1
  WHERE resource_id = :id AND owner_node_id IS NULL;
 
@@ -387,9 +391,18 @@ UPDATE resource_claim SET use_count = use_count + 1
 UPDATE resource_claim SET owner_node_id = NULL WHERE owner_node_id = :deleted;
 ```
 
-An old owner's operation and the takeover's release both write the same claim row. On a single server its lock
-serializes them; on Galera, certification fails one of them. So they can't both commit. The protected update
-must change the row, as `use_count` does: on Galera, an update that changes nothing isn't certified.
+**Acquisition** is fenced on the instance itself. Without that, a process paused before acquiring could
+resume after its instance was deleted and its claims released, and claim a free resource with the deleted id:
+nothing would ever release it again. The fence writes the node row, as the instance's delete does: on a single
+server the row's lock serializes them, and on Galera certification fails one of them. So either the delete
+comes first, and the fence updates no row and the acquisition rolls back; or the acquisition comes first, and
+the delete runs after it, so its hook releases what was acquired. `fence_count` exists only for this: the fence
+must not touch `heartbeat_version`, which the delete is conditional on. On Galera the fence can conflict with a
+concurrent heartbeat, like any write to that row; retry the acquisition then.
+
+**Use** is fenced on the claim. An old owner's operation and the release by the delete hook both write the same
+claim row: its lock, or certification, lets only one of them commit. The protected update must change the row,
+as `use_count` does: on Galera, an update that changes nothing isn't certified.
 
 The delete hook guarantees a dead owner's claims are freed. Freeing them on loss too, in `onLost` or a loss
 hook, frees them sooner, but only as a best effort.

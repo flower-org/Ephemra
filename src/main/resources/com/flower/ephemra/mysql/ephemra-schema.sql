@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS ephemeral_node (
   voting             BOOLEAN     NOT NULL,
   heartbeat_version  BIGINT      NOT NULL,
   last_heartbeat_at  DATETIME(3) NOT NULL,
+  -- Incremented by MySqlEphemraStore.fence, in the owner's transactions that acquire resources
+  fence_count        BIGINT      NOT NULL DEFAULT 0,
   KEY idx_owner (owner_entity_id)
 ) ENGINE = InnoDB;
 
