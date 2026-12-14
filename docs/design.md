@@ -127,6 +127,12 @@ id. This is the same for voting and non-voting nodes:
    monotonic clock from when it *sent* its last successful heartbeat, the instance is lost, even if the
    database is unreachable. Voting nodes can't start measuring before that heartbeat committed, so this keeps
    a node from relying on an instance that voters may already have deleted.
+
+   The deadline is authoritative; a wait's timeout only wakes the node up. A result can be handled late, e.g.
+   after a GC pause, so the deadline is checked again when an insert or a heartbeat result is handled, before a
+   heartbeat is sent, and before the node votes. An insert handled past the deadline counts as a failed attempt,
+   even if it succeeded, and a successful heartbeat extends the instance only if its new deadline, counted from
+   when it was sent, hasn't passed.
 4. **Lost means gone**: on any loss, the node's listener is told (`EphemeralNodeListener.onLost`), and stops
    acting on anything the node represented (lock, leadership, membership). The node waits for that wrap-up,
    at most `wrapUpTimeout`, and then starts again at step 1 with a **new** instance. A lost instance is
@@ -155,8 +161,8 @@ established, voting as that instance:
   within the last `N` seconds. A voter seen for the first time counts as live until `N` passes without an
   update. A voter always counts itself as live.
 - **Dead voters are voted out** like any node: marked and deleted by the live voters.
-- **Instance loss**: when a voting node's instance is lost, its sweep stops marking and deleting
-  immediately, because the others already count it as dead. It clears its stall map, and resumes as the new
+- **Instance loss**: when a voting node's instance is lost, or its loss deadline passes, its sweep stops
+  marking and deleting immediately, because the others already count it as dead. It clears its stall map, and resumes as the new
   instance once one is established.
 - **No voting nodes, no deletes**: non-voting nodes only keep themselves alive. If no voting node runs, stalled
   nodes stay until one does.

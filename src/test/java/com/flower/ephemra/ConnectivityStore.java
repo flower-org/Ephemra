@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /** Wraps a store so one process's database connection can be cut, made to hang, slowed down, and restored. */
 final class ConnectivityStore<TX> implements EphemraStore<TX> {
@@ -20,9 +21,11 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   final AtomicInteger marksToFail = new AtomicInteger();
   /** How many of the next heartbeats never complete, like a connection that got stuck. */
   final AtomicInteger heartbeatsToHang = new AtomicInteger();
-  /** Heartbeats are held until {@link #releaseHeartbeats()}, like a very slow connection. */
+  /** Heartbeats are held until {@link #releaseHeld()}, like a very slow connection. */
   volatile boolean holdHeartbeats;
-  private final List<Runnable> heldHeartbeats = new ArrayList<>();
+  /** Inserts are held until {@link #releaseHeld()}, like a very slow connection. */
+  volatile boolean holdInserts;
+  private final List<Runnable> held = new ArrayList<>();
 
   ConnectivityStore(EphemraStore<TX> delegate) {
     this.delegate = delegate;
@@ -42,6 +45,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
 
   @Override
   public CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
+    if (holdInserts) {
+      return held(() -> delegate.insertNode(nodeId, ownerEntityId, voting, now));
+    }
     return connected && !hang ? delegate.insertNode(nodeId, ownerEntityId, voting, now) : unavailable();
   }
 
@@ -51,36 +57,41 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
       return new CompletableFuture<>();
     }
     if (holdHeartbeats) {
-      CompletableFuture<Boolean> late = new CompletableFuture<>();
-      synchronized (heldHeartbeats) {
-        heldHeartbeats.add(
-            () -> {
-              CompletableFuture<Boolean> unused =
-                  delegate
-                      .heartbeat(nodeId, now)
-                      .whenComplete(
-                          (updated, error) -> {
-                            if (error != null) {
-                              late.completeExceptionally(error);
-                            } else {
-                              late.complete(updated);
-                            }
-                          });
-            });
-      }
-      return late;
+      return held(() -> delegate.heartbeat(nodeId, now));
     }
     return connected && !hang ? delegate.heartbeat(nodeId, now) : unavailable();
   }
 
-  /** Runs and completes the held heartbeats, late. */
-  void releaseHeartbeats() {
-    List<Runnable> held;
-    synchronized (heldHeartbeats) {
-      held = new ArrayList<>(heldHeartbeats);
-      heldHeartbeats.clear();
+  /** A query run only on {@link #releaseHeld()}, and completed late. */
+  private <T> CompletableFuture<T> held(Supplier<CompletableFuture<T>> query) {
+    CompletableFuture<T> late = new CompletableFuture<>();
+    synchronized (held) {
+      held.add(
+          () -> {
+            CompletableFuture<T> unused =
+                query
+                    .get()
+                    .whenComplete(
+                        (result, error) -> {
+                          if (error != null) {
+                            late.completeExceptionally(error);
+                          } else {
+                            late.complete(result);
+                          }
+                        });
+          });
     }
-    held.forEach(Runnable::run);
+    return late;
+  }
+
+  /** Runs and completes the held queries, late. */
+  void releaseHeld() {
+    List<Runnable> queries;
+    synchronized (held) {
+      queries = new ArrayList<>(held);
+      held.clear();
+    }
+    queries.forEach(Runnable::run);
   }
 
   @Override

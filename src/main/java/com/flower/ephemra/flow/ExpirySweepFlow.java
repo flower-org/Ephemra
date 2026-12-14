@@ -142,8 +142,8 @@ public class ExpirySweepFlow {
       @Out(out = Output.OPTIONAL) OutPrm<EphemeralNodesObservationState.TickPlan> plan,
       @StepRef(note = "new marks to write") Transition WRITE_MARK,
       @StepRef(note = "no new mark; candidates to delete") Transition DELETE,
-      @StepRef(note = "nothing to do, read failed, or node lost") Transition WAIT) {
-    if (read.exception().isEmpty() && !voter.ended.isDone()) {
+      @StepRef(note = "nothing to do, read failed, or not voting: node lost or past its deadline") Transition WAIT) {
+    if (read.exception().isEmpty() && votesAs(node, voter)) {
       EphemeralNodesSnapshot snapshot = read.returnValue().orElseThrow();
       EphemeralNodesObservationState.TickPlan planned =
           observedNodes.process(node, voter, snapshot.records(), snapshot.marks());
@@ -234,10 +234,18 @@ public class ExpirySweepFlow {
     }
   }
 
+  /**
+   * Whether this node votes as {@code voter}: the instance isn't lost, and within its loss deadline. The deadline
+   * decides, not the loss: the node's {@link HeartbeatFlow} may give the instance up a moment later.
+   */
+  private static boolean votesAs(NodeRuntime node, EphemeralNodeInstance voter) {
+    return !voter.ended.isDone() && !node.closing() && node.remainingNanos(voter) > 0;
+  }
+
   /** Whether this node still votes as {@code voter}; if not, the rest of the tick's plan is dropped. */
   private static boolean stillVoting(
       NodeRuntime node, EphemeralNodeInstance voter, EphemeralNodesObservationState.TickPlan plan) {
-    boolean stillVoting = !voter.ended.isDone() && !node.closing();
+    boolean stillVoting = votesAs(node, voter);
     if (!stillVoting) {
       // A node whose instance is lost stops voting immediately
       plan.newMarks.clear();

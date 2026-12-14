@@ -18,8 +18,8 @@ BACKOFF[["<b>BACKOFF</b><br/><i>Wait before retrying:<br/>H, doubling up to N</i
 BACKOFF -->|"<b>ESTABLISH:</b> <i>retry</i><br/><i>delay elapsed</i>"| ESTABLISH
 BACKOFF -->|"<b>END:</b> <i>close requested</i>"| END([END])
 ESTABLISH[["<b>ESTABLISH</b><br/><i>Insert a new instance,<br/>with a new id; wait at<br/>most N - safetyMargin</i><br/>in: node<br/>inout: instance, insert, failures"]]
-ESTABLISH -->|"<b>PAUSE:</b> <i>inserted:</i><br/><i>established</i>"| PAUSE
-ESTABLISH -->|"<b>BACKOFF:</b> <i>insert</i><br/><i>failed or timed out:</i><br/><i>instance lost, retry</i>"| BACKOFF
+ESTABLISH -->|"<b>PAUSE:</b> <i>inserted,</i><br/><i>within the loss</i><br/><i>deadline: established</i>"| PAUSE
+ESTABLISH -->|"<b>BACKOFF:</b> <i>insert failed,</i><br/><i>timed out, or handled</i><br/><i>past the deadline:</i><br/><i>instance lost, retry</i>"| BACKOFF
 ESTABLISH -->|"<b>END:</b> <i>close requested</i>"| END([END])
 START[["<b>START</b><br/><i>Voting nodes: start<br/>the expiry sweep</i><br/>in: node"]]
 BEGIN([BEGIN]) --> START

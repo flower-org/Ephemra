@@ -152,9 +152,15 @@ public class EphemraSimulationTest {
       return node.currentNodeId();
     }
 
-    /** SimProcess death: none of its nodes run any more. */
+    /** SimProcess death, or a freeze: none of its nodes run any more, until it's resumed. */
     void crash() {
       scheduler.paused = true;
+    }
+
+    /** The end of a freeze: its nodes' due work runs, late. */
+    void resume() {
+      scheduler.paused = false;
+      sim.runReady();
     }
   }
 
@@ -488,6 +494,29 @@ public class EphemraSimulationTest {
   }
 
   @Test
+  void anInsertHandledAfterTheLossDeadlineIsntEstablished() {
+    SimProcess a = new SimProcess("A");
+    a.connection.holdInserts = true;
+    Recorder recorder = new Recorder();
+    a.start(false, recorder);
+
+    // The process freezes, like in a long GC pause, and the insert completes at 10s, long after the loss deadline
+    // at 4s, before the frozen process's timeout has fired
+    advanceSeconds(1);
+    a.crash();
+    advanceSeconds(9);
+    a.connection.holdInserts = false;
+    a.connection.releaseHeld();
+    a.resume();
+
+    // Voters could have deleted the row by now: the attempt counts as failed, and is retried with a new instance
+    assertTrue(recorder.established.isEmpty(), recorder.events.toString());
+    assertEquals(1, recorder.failures.size());
+    advanceSeconds(5);
+    assertEquals(1, recorder.established.size());
+  }
+
+  @Test
   void heartbeatsCompletingAfterTheDeadlineDontDisturbTheNode() {
     new SimProcess("A").voter();
     SimProcess b = new SimProcess("B");
@@ -508,7 +537,7 @@ public class EphemraSimulationTest {
 
     // The abandoned heartbeat now completes; the node must not mistake it for anything it waits for
     b.connection.holdHeartbeats = false;
-    b.connection.releaseHeartbeats();
+    b.connection.releaseHeld();
     long version = store.row(second).version;
     advanceSeconds(10);
     assertEquals(second, node.currentNodeId());

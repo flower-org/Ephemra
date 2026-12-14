@@ -128,15 +128,23 @@ public class HeartbeatFlow {
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
       @InOut InOutPrm<Integer> failures,
-      @StepRef(note = "inserted: established") Transition PAUSE,
-      @StepRef(note = "insert failed or timed out: instance lost, retry") Transition BACKOFF,
+      @StepRef(note = "inserted, within the loss deadline: established") Transition PAUSE,
+      @StepRef(note = "insert failed, timed out, or handled past the deadline: instance lost, retry")
+          Transition BACKOFF,
       @Terminal(note = "close requested") Transition END) {
     if (fired.isPresent() && fired.get() == insert) {
       Throwable error = failure(insert);
-      if (error == null) {
+      // The deadline decides, not the wait's timeout: the result may be handled late, e.g. after a freeze
+      if (error == null && node.remainingNanos(instance) > 0) {
         failures.setOutValue(0);
         node.established(instance);
         return PAUSE;
+      }
+      if (error == null) {
+        // Voting nodes may already have deleted the row; if not, they will
+        error =
+            new TimeoutException(
+                "insert was handled after the loss deadline, " + node.config.localLossTimeout() + " after it was sent");
       }
       return retry(node, failures, error, BACKOFF);
     }
@@ -214,13 +222,19 @@ public class HeartbeatFlow {
       @In EphemeralNodeInstance instance,
       @EventBus FlowEventBus bus,
       @Out OutPrm<Heartbeat> inFlight) {
-    long sentNanos = node.nanoTime();
-    CompletableFuture<Boolean> heartbeat = node.store.heartbeat(instance.nodeId, node.clock.instant());
-    inFlight.setOutValue(new Heartbeat(heartbeat, sentNanos));
-    bus.register(heartbeat);
-    // If the deadline has already passed, this times out right away
-    long attemptNanos = Math.min(node.config.heartbeatInterval().toNanos(), node.remainingNanos(instance));
-    return bus.next(NodeRuntime.nanos(attemptNanos));
+    long remaining = node.remainingNanos(instance);
+    if (remaining > 0) {
+      long sentNanos = node.nanoTime();
+      CompletableFuture<Boolean> heartbeat = node.store.heartbeat(instance.nodeId, node.clock.instant());
+      inFlight.setOutValue(new Heartbeat(heartbeat, sentNanos));
+      bus.register(heartbeat);
+      return bus.next(NodeRuntime.nanos(Math.min(node.config.heartbeatInterval().toNanos(), remaining)));
+    } else {
+      // The deadline passed before this step ran, e.g. after a freeze: a heartbeat sent now mustn't extend the
+      // instance. Nothing is sent, and the wait counts as timed out
+      inFlight.setOutValue(new Heartbeat(new CompletableFuture<>(), node.nanoTime()));
+      return CompletableFuture.completedFuture(Optional.empty());
+    }
   }
 
   @TransitFunction
@@ -238,9 +252,15 @@ public class HeartbeatFlow {
     if (fired.isPresent() && fired.get() == inFlight.future()) {
       Throwable error = failure(inFlight.future());
       if (error == null && inFlight.future().getNow(false)) {
-        // The heartbeat updated the row: the instance is alive
+        // The heartbeat updated the row: it existed when the heartbeat committed. The new deadline counts from
+        // when the heartbeat was sent, and decides, as the result may be handled late, e.g. after a freeze
         instance.lastSuccessSentNanos.accumulateAndGet(inFlight.sentNanos(), Math::max);
-        return PAUSE;
+        if (node.remainingNanos(instance) > 0) {
+          return PAUSE;
+        } else {
+          lossReason.setOutValue(LossReason.ABANDON);
+          return EPHEMERAL_NODE_LOST;
+        }
       }
       if (error == null) {
         // The heartbeat matched no row with this instance's id: voting nodes deleted it, or someone else did

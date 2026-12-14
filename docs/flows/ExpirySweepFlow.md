@@ -14,7 +14,7 @@ END([END])
 READ[["<b>READ</b><br/><i>Read nodes and all<br/>marks in one query,<br/>then Mark and Check</i><br/>in: node, voter, observedNodes<br/>out: plan"]]
 READ -->|"<b>WRITE_MARK:</b> <i>new</i><br/><i>marks to write</i>"| WRITE_MARK
 READ -->|"<b>DELETE:</b> <i>no new mark;</i><br/><i>candidates to delete</i>"| DELETE
-READ -->|"<b>WAIT:</b> <i>nothing to</i><br/><i>do, read failed,</i><br/><i>or node lost</i>"| WAIT
+READ -->|"<b>WAIT:</b> <i>nothing to do,</i><br/><i>read failed, or not</i><br/><i>voting: node lost or</i><br/><i>past its deadline</i>"| WAIT
 DELETE[["<b>DELETE</b><br/><i>Delete one candidate<br/>with the delete hook,<br/>if still at its version<br/>with a quorum of marks</i><br/>in: node, plan, voter, observedNodes<br/>inout: deleting"]]
 DELETE -->|"<b>DELETE:</b> <i>next candidate</i>"| DELETE
 DELETE -->|"<b>WAIT:</b> <i>no candidate</i><br/><i>left, or stopped voting</i>"| WAIT
