@@ -916,7 +916,7 @@ public class EphemraSimulationTest {
   @Test
   void aMarkThatFailsDoesntStopTheTick() {
     SimProcess a = new SimProcess("A");
-    a.voter();
+    NodeRuntime voter = a.voter();
     SimProcess c = new SimProcess("C");
     String first = c.node();
     String second = c.node();
@@ -931,9 +931,19 @@ public class EphemraSimulationTest {
     assertEquals(1, deleted.size());
     assertEquals(0, a.connection.marksToFail.get());
 
+    SweepHealth failedTick = voter.sweepHealth();
+    assertEquals(1, failedTick.failedMarks());
+    assertEquals(1, failedTick.marksWritten());
+    assertEquals(1, failedTick.deletes());
+    assertEquals(1, failedTick.consecutiveFailedTicks(), "the tick with the failed mark didn't complete");
+
     // The next tick marks the other node again, and deletes it
     advanceSeconds(1);
     assertEquals(Set.of(first, second), Set.copyOf(deleted.stream().map(DeletedNode::nodeId).toList()));
+    SweepHealth recovered = voter.sweepHealth();
+    assertEquals(2, recovered.deletes());
+    assertEquals(0, recovered.consecutiveFailedTicks());
+    assertEquals(0, recovered.failedReads());
   }
 
   @Test
@@ -983,6 +993,85 @@ public class EphemraSimulationTest {
     advanceSeconds(10);
     assertEquals("DELETED", store.status(cNode));
     assertEquals(0, voter.abandonedSweepOperations().outstanding());
+  }
+
+  @Test
+  void heartbeatingVotersWhoseSweepsFailCantDeleteAloneAndAreObservablyDegraded() {
+    List<String> logs = new ArrayList<>();
+    Handler handler =
+        new Handler() {
+          @Override
+          public void publish(LogRecord record) {
+            logs.add(record.getMessage());
+          }
+
+          @Override
+          public void flush() {}
+
+          @Override
+          public void close() {}
+        };
+    Logger logger = Logger.getLogger("com.flower.ephemra");
+    logger.addHandler(handler);
+    try {
+      SimProcess a = new SimProcess("A");
+      // Room for all of B's hung reads, so none is withheld: every read of B's hangs
+      SimProcess b = new SimProcess("B", Duration.ZERO, CONFIG.toBuilder().maxAbandonedOperations(100).build());
+      SimProcess c = new SimProcess("C");
+      NodeRuntime va = a.voter();
+      NodeRuntime vb = b.voter();
+      NodeRuntime vc = c.voter();
+      Set<String> voters = ids(va, vb, vc);
+      SimProcess d = new SimProcess("D");
+      String worker = d.node();
+
+      advanceSeconds(1);
+      // A's snapshot reads fail at once; B's hang until sweepTimeout. Their heartbeats go on
+      a.connection.readsFail = true;
+      b.connection.readsToHang.set(1000);
+      d.crash();
+      advanceSeconds(20);
+
+      // A and B count in the quorum of 2, but only C votes: the dead worker stays
+      assertEquals("ACTIVE", store.status(worker), "one vote can't delete it");
+      assertEquals(voters, ids(va, vb, vc), "every voter heartbeats, and looks healthy");
+      for (NodeRuntime degraded : List.of(va, vb)) {
+        SweepHealth health = degraded.sweepHealth();
+        assertTrue(health.votingNow());
+        assertTrue(health.sinceLastSnapshot().compareTo(Duration.ofSeconds(19)) >= 0, health.toString());
+        assertTrue(health.sinceLastCompletedTick().compareTo(Duration.ofSeconds(19)) >= 0, health.toString());
+        assertTrue(health.consecutiveFailedTicks() > 5, health.toString());
+        assertTrue(health.failedReads() >= health.consecutiveFailedTicks(), health.toString());
+        assertEquals(0, health.marksWritten());
+      }
+      SweepHealth healthy = vc.sweepHealth();
+      assertTrue(healthy.sinceLastCompletedTick().compareTo(Duration.ofSeconds(1)) < 0, healthy.toString());
+      assertEquals(0, healthy.consecutiveFailedTicks());
+      assertTrue(healthy.marksWritten() >= 1, healthy.toString());
+      assertEquals(0, healthy.deletes());
+      for (String entity : List.of("A", "B")) {
+        assertEquals(
+            1,
+            logs.stream()
+                .filter(m -> m.contains("voting node of " + entity + " hasn't completed a tick"))
+                .count(),
+            logs.toString());
+      }
+      assertTrue(logs.stream().noneMatch(m -> m.contains("voting node of C hasn't")));
+
+      // A's reads work again: once it has seen the worker stalled itself, its vote makes 2, and one delete commits
+      a.connection.readsFail = false;
+      advanceSeconds(10);
+      assertEquals("DELETED", store.status(worker));
+      assertEquals(1, deleted.stream().filter(n -> n.nodeId().equals(worker)).count());
+      assertEquals(1, va.sweepHealth().deletes() + vc.sweepHealth().deletes());
+      assertEquals(0, va.sweepHealth().consecutiveFailedTicks());
+      assertTrue(va.sweepHealth().marksWritten() >= 1);
+      assertTrue(logs.stream().anyMatch(m -> m.contains("voting node of A completes its ticks again")));
+      assertTrue(vb.sweepHealth().consecutiveFailedTicks() > 5, "B is still degraded");
+    } finally {
+      logger.removeHandler(handler);
+    }
   }
 
   @Test

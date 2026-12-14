@@ -20,6 +20,8 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   /** A bug: heartbeats, or snapshot reads, throw instead of returning a failed future. */
   volatile boolean heartbeatsThrow;
   volatile boolean readsThrow;
+  /** Snapshot reads fail at once, e.g. on a permissions or query error, while other queries go through. */
+  volatile boolean readsFail;
   /** How many of the next snapshot reads never complete, like a connection that got stuck. */
   final AtomicInteger readsToHang = new AtomicInteger();
   /** How many of the next mark writes fail. */
@@ -140,6 +142,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
       throw new IllegalStateException("store bug");
     }
     readsSent.incrementAndGet();
+    if (readsFail) {
+      return CompletableFuture.failedFuture(new IllegalStateException("snapshot read failed"));
+    }
     if (readsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
       return hung();
     }

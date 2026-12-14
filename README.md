@@ -67,6 +67,10 @@ leadership.close();
 - **In production, set `minQuorum(2)` or more**, with voting nodes in independent processes. The default of 1
   lets a lone surviving voter clean up, but also lets a single erroneous voter delete nodes alone; see
   [the quorum](docs/design.md#2-check).
+- A voting node votes only while its expiry sweep works, but counts in the others' quorum as long as it
+  heartbeats. Watch `sweepHealth()` on voting nodes (time since the last completed tick, consecutive failed ticks,
+  read, mark and delete outcomes), and alert when voters stop completing ticks for a sustained period; see
+  [Monitoring voting capacity](docs/design.md#monitoring-voting-capacity).
 - `start()` can be called again on the same builder; each call starts a new, independent node.
 - The owner entity id names who owns the node, e.g. the process; it can stay the same across restarts.
 - A node lives until it's closed. Whenever its current instance is lost (it couldn't heartbeat in time, or

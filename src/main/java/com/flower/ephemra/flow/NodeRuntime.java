@@ -9,6 +9,7 @@ import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.LostNode;
+import com.flower.ephemra.SweepHealth;
 import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.DeleteRequest;
@@ -86,6 +87,8 @@ public final class NodeRuntime implements EphemeralNode {
   final AbandonedWork heartbeatWork;
   /** The ExpirySweepFlow's abandoned database operations: reads, marks and deletes. */
   final AbandonedWork sweepWork;
+  /** The ExpirySweepFlow's tick outcomes. */
+  final SweepTicks sweepTicks;
   private volatile Set<String> lastLiveVoters = Set.of();
 
   private NodeRuntime(
@@ -109,6 +112,7 @@ public final class NodeRuntime implements EphemeralNode {
     this.lossHookRunner = lossHookRunner;
     this.clock = clock;
     this.nanoTime = nanoTime;
+    this.sweepTicks = new SweepTicks(ownerEntityId, nanoTime.getAsLong(), config.expiryThreshold().toNanos());
     this.listener = listener;
     this.anomalyListener = anomalyListener;
   }
@@ -233,6 +237,11 @@ public final class NodeRuntime implements EphemeralNode {
   @Override
   public AbandonedOperations abandonedSweepOperations() {
     return sweepWork.snapshot();
+  }
+
+  @Override
+  public SweepHealth sweepHealth() {
+    return sweepTicks.snapshot(nanoTime(), votingNow);
   }
 
   // ---------------------------------------------------------------- diagnostics

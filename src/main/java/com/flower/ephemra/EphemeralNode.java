@@ -59,6 +59,12 @@ public interface EphemeralNode {
   AbandonedOperations abandonedSweepOperations();
 
   /**
+   * Voting nodes: whether the expiry sweep actually contributes votes, not only heartbeats; see
+   * {@link SweepHealth}.
+   */
+  SweepHealth sweepHealth();
+
+  /**
    * Stops this node: if an instance is established, the listener is told it's {@link LossReason#CLOSED lost}. The
    * row is left in the database for voting nodes to delete.
    *

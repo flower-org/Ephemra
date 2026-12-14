@@ -181,6 +181,8 @@ established, voting as that instance:
   instance once one is established.
 - **No voting nodes, no deletes**: non-voting nodes only keep themselves alive. If no voting node runs, stalled
   nodes stay until one does.
+- **Live isn't voting**: a voter is live by its heartbeats, but votes only if its sweep works. One whose sweep
+  fails still counts in the others' quorum; see [Monitoring voting capacity](#monitoring-voting-capacity).
 
 ### Expiry sweep
 
@@ -311,6 +313,36 @@ The notes list three anomalies. Each is reported through a callback and logged; 
 
 `Anomaly.suspectNodeId` names the node whose clock or behaviour is suspect. Each anomaly is reported once per
 node, anomaly type and suspect, not on every tick.
+
+## Monitoring voting capacity
+
+A voter's liveness and its vote come from different paths. Heartbeats keep it live, and so counted in every
+voter's quorum; only its sweep (reads, marks, deletes) contributes votes. A voter can heartbeat fine while its
+sweep fails: its snapshot reads fail at once (permissions, a query error, withheld operations) or hang. With `V`
+live voters and `Q` a majority of them, cleanup stops once more than `V - Q` of them can't vote, while every
+node's handle looks healthy. For example, with 3 voters, 2 whose sweeps fail leave the third one vote short.
+
+Ephemra doesn't drop such voters from the quorum, or lower it: a transient error would then let fewer voters
+delete, the very thing the quorum guards against. Instead it makes degraded voting observable, for alerting.
+`EphemeralNode.sweepHealth()` returns a `SweepHealth`:
+
+| Field | Meaning |
+|-------|---------|
+| `votingNow` | An instance is established, and the sweep votes as it |
+| `sinceLastSnapshot` | Time since the last successful snapshot read |
+| `sinceLastCompletedTick` | Time since the last completed tick: one that read a snapshot as a voter, within its deadline, and in which no mark or delete failed, timed out or was withheld |
+| `consecutiveFailedTicks` | Ticks since then that didn't complete |
+| `failedReads` | Reads that failed, timed out or were withheld |
+| `marksWritten`, `marksNotWritten`, `failedMarks` | Mark outcomes; not written is normal (a conflict, or the node is gone) |
+| `deletes`, `deletesNotCommitted`, `failedDeletes` | Delete outcomes; not committed is normal (the node heartbeated, another voter deleted it, the quorum isn't met) |
+
+Ages count from the node's start until the first snapshot or completed tick; counts are since the node's start.
+A voter that hasn't completed a tick for `N` logs a warning once ("contributes no vote"), and logs again when it
+completes one.
+
+Alert on sustained loss of voting capacity: e.g. when a voting node's `sinceLastCompletedTick` stays above a few
+`N`, or when fewer than `Q` of the voting nodes complete ticks. A single failed tick is normal; the next one
+retries.
 
 ## Delete hooks
 
@@ -638,10 +670,10 @@ A late completion of an abandoned operation is harmless to the protocol:
 
 | Package | Contents |
 |---------|----------|
-| `com.flower.ephemra` | The API: `Ephemra` (`registerFlows`, and the `node(...)` builder), `EphemeralNode`, `EphemeralNodeListener`, `LossReason`, `EphemraConfig`, `WrapUpTimeoutPolicy`, `AbandonedOperations`, `DeleteHook`, `DeletedNode`, `LossHook`, `LostNode`, `Anomaly`. |
+| `com.flower.ephemra` | The API: `Ephemra` (`registerFlows`, and the `node(...)` builder), `EphemeralNode`, `EphemeralNodeListener`, `LossReason`, `EphemraConfig`, `WrapUpTimeoutPolicy`, `AbandonedOperations`, `SweepHealth`, `DeleteHook`, `DeletedNode`, `LossHook`, `LostNode`, `Anomaly`. |
 | `com.flower.ephemra.store` | The storage SPI: `EphemraStore`, and the rows and requests it exchanges (`EphemeralNodeRecord`, `EphemeralNodesSnapshot`, `NodeMark`, `DeleteRequest`). |
 | `com.flower.ephemra.mysql` | `MySqlEphemraStore`, the SQL from this doc, `MySqlTables` (configurable, validated table names, and the schema's `CREATE TABLE` statements for them), and `ephemra-schema.sql`. The only package that uses Vert.x. Ephemra doesn't create tables itself. |
-| `com.flower.ephemra.flow` | Internals: `HeartbeatFlow`, `ExpirySweepFlow`, `EphemeralNodesObservationState` (stall map, Mark/Check logic without I/O), `NodeRuntime` (one node: the `EphemeralNode` implementation and the state its Flows share), `EphemeralNodeInstance` and `AbandonedWork` (a Flow's bound on abandoned operations). Some are public so that `Ephemra` can run them; they aren't API. |
+| `com.flower.ephemra.flow` | Internals: `HeartbeatFlow`, `ExpirySweepFlow`, `EphemeralNodesObservationState` (stall map, Mark/Check logic without I/O), `NodeRuntime` (one node: the `EphemeralNode` implementation and the state its Flows share), `EphemeralNodeInstance`, `AbandonedWork` (a Flow's bound on abandoned operations) and `SweepTicks` (tick outcomes, for `SweepHealth`). Some are public so that `Ephemra` can run them; they aren't API. |
 
 Dependencies point from `mysql` and `flow` to `store` and the API package; `store` depends only on the API
 package. `Ephemra` is the one class that reaches into `flow`.
@@ -684,6 +716,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | A process pauses (GC, VM freeze) longer than `N` | Its instances are deleted; on resume their local deadlines have passed, so each node reports a loss and establishes a new instance. |
 | A heartbeat hangs | It's abandoned after `H` and retried at once; the instance is lost only if no heartbeat succeeds before the local deadline. |
 | A voter's sweep query or delete hook hangs | It's abandoned after `sweepTimeout`, and the sweep goes on; a hook past `sweepTimeout` fails its transaction, which rolls back. |
+| Voters heartbeat, but their sweeps fail | They count in the quorum without voting; past `V - Q` such voters, nothing is deleted. `sweepHealth()` shows it, and each logs a warning; alert on it rather than lowering the quorum. |
 | Queries keep hanging, e.g. a degraded database | Each Flow abandons at most `maxAbandonedOperations` of them, then withholds new operations until they complete, e.g. failed by the connection idle timeout; the node's instance is lost at its deadline, and new attempts back off. |
 | A node can't reach the database | It reports its instance lost at its local deadline, retries establishing new ones with backoff, and succeeds once the database is back. |
 | Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is deleted by voters. |

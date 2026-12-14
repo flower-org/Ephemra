@@ -69,6 +69,7 @@ public class ExpirySweepFlow {
       @In NodeRuntime node,
       @EventBus FlowEventBus bus,
       @Out OutPrm<CompletableFuture<EphemeralNodeInstance>> awaited) {
+    node.sweepTicks.tickAborted();
     CompletableFuture<EphemeralNodeInstance> established = node.establishedInstance();
     awaited.setOutValue(established);
     bus.register(established);
@@ -110,6 +111,7 @@ public class ExpirySweepFlow {
   @StepFunction(transit = "AFTER_WAIT", note = "Wait T; wake early if the node is lost, or on close")
   static CompletableFuture<Optional<CompletableFuture<?>>> WAIT(
       @In NodeRuntime node, @EventBus FlowEventBus bus) {
+    node.sweepTicks.tickEnded(node.nanoTime());
     return bus.next(node.config.tickInterval());
   }
 
@@ -136,6 +138,7 @@ public class ExpirySweepFlow {
       @In NodeRuntime node,
       @EventBus FlowEventBus bus,
       @Out OutPrm<CompletableFuture<EphemeralNodesSnapshot>> reading) {
+    node.sweepTicks.tickStarted();
     CompletableFuture<EphemeralNodesSnapshot> read =
         node.sweepWork.issue("tick read", node.store::readEphemeralNodesSnapshot);
     reading.setOutValue(read);
@@ -161,6 +164,11 @@ public class ExpirySweepFlow {
       @Terminal(note = "close requested") Transition END) {
     if (fired.isPresent() && fired.get() == reading) {
       Throwable error = NodeRuntime.failure(reading);
+      if (error == null) {
+        node.sweepTicks.snapshotRead(node.nanoTime(), votesAs(node, voter));
+      } else {
+        node.sweepTicks.readFailed();
+      }
       if (error == null && votesAs(node, voter)) {
         EphemeralNodesSnapshot snapshot = reading.getNow(null);
         EphemeralNodesObservationState.TickPlan planned =
@@ -176,6 +184,7 @@ public class ExpirySweepFlow {
     if (fired.isEmpty()) {
       // A read that hangs, e.g. on a stuck connection, is abandoned: the next tick reads again
       NodeRuntime.abandon(bus, node.sweepWork, reading);
+      node.sweepTicks.readFailed();
       node.warn("tick read didn't complete within " + node.config.sweepTimeout(), null);
       return WAIT;
     }
@@ -220,7 +229,10 @@ public class ExpirySweepFlow {
       // writes the mark again, and DELETE counts the marks in the database
       Throwable error = NodeRuntime.failure(markWrite);
       if (error != null) {
+        node.sweepTicks.markFailed();
         node.warn("marking " + marking + " failed", error);
+      } else {
+        node.sweepTicks.marked(markWrite.getNow(false));
       }
       if (error instanceof RejectedExecutionException) {
         // Too many abandoned operations are still running: the next tick goes on
@@ -231,6 +243,7 @@ public class ExpirySweepFlow {
     if (fired.isEmpty()) {
       // A write that hangs is abandoned, and the tick goes on: the next tick writes the mark again
       NodeRuntime.abandon(bus, node.sweepWork, markWrite);
+      node.sweepTicks.markFailed();
       node.warn("marking " + marking + " didn't complete within " + node.config.sweepTimeout(), null);
       return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
     }
@@ -277,6 +290,11 @@ public class ExpirySweepFlow {
       @Terminal(note = "close requested") Transition END) {
     if (fired.isPresent() && fired.get() == nodeDelete) {
       Throwable error = NodeRuntime.failure(nodeDelete);
+      if (error == null) {
+        node.sweepTicks.deleted(nodeDelete.getNow(false));
+      } else {
+        node.sweepTicks.deleteFailed();
+      }
       if (error == null && nodeDelete.getNow(false)) {
         observedNodes.deleted(deleting);
         NodeRuntime.LOGGER.info("Ephemra: deleted node " + deleting);
@@ -294,6 +312,7 @@ public class ExpirySweepFlow {
       // A delete that hangs is abandoned, and the tick goes on. Its hook is bounded by sweepTimeout too, so its
       // transaction rolls back rather than holding the connection and the node's lock
       NodeRuntime.abandon(bus, node.sweepWork, nodeDelete);
+      node.sweepTicks.deleteFailed();
       node.warn("delete of " + deleting + " didn't complete within " + node.config.sweepTimeout(), null);
       return stillVoting(node, voter, plan) && !plan.toDelete.isEmpty() ? DELETE : WAIT;
     }
