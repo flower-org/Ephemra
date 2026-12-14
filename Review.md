@@ -1,7 +1,7 @@
 # Ephemra — project review
 
-**Follow-up through `e01ca15` (EPH-01–05):** EPH-03 and EPH-04 are resolved at the protocol level.
-EPH-01, EPH-02 and EPH-05 have remaining edge cases detailed in section 3. The ratings and test
+**Follow-up through `2787871` (EPH-01–05):** EPH-01 through EPH-04 are resolved for their original
+scope. EPH-05 still rounds down the required observation count (section 3). The ratings and test
 counts below are the original baseline, not a fresh run. This follow-up reviewed the code, tests and design.
 
 **My overall impression is very positive, especially for something written in a single day.** This is a genuinely interesting distributed systems project, not just a heartbeat table with a cleanup job attached.
@@ -163,7 +163,7 @@ Using acknowledgment time would grant the owner an additional five seconds of pe
 
 Your implementation avoids that.
 
-There is still a deadline enforcement issue discussed below, but the underlying choice is correct.
+Renewal now also checks the previous deadline before extending it (EPH-01).
 
 ## 2.5. Transactional delete hooks
 
@@ -241,8 +241,8 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-01 | High · partial | A delayed heartbeat result can make an expired local ID current again |
-| EPH-02 | High · partial | Local validity checks work, but the fencing example allows acquisition by a deleted instance |
+| EPH-01 | Resolved | Renewal checks the previous deadline and cannot reverse observed expiry |
+| EPH-02 | Resolved | `established()` skips expired IDs; the acquisition example fences the instance in the claim transaction |
 | EPH-03 | Resolved | Sweep waits are bounded and interruptible; underlying I/O remains EPH-08 |
 | EPH-04 | Resolved | Timestamp anomalies are diagnostic and no longer veto expiration |
 | EPH-05 | Medium · partial | Adaptive quorum documented; the clock-jump guard rounds down for non-divisible intervals |
@@ -258,40 +258,31 @@ These are the findings I would prioritize.
 
 ## Follow-up findings
 
-### EPH-01 — Check the previous deadline before renewing
+### EPH-01 — Local expiry is final (`8805cdb`)
 
-`HeartbeatFlow.AFTER_ESTABLISH` now rejects late inserts, and `HEARTBEAT` checks validity before
-sending. But `AFTER_HEARTBEAT` updates `lastSuccessSentNanos` **before** checking validity. It checks
-the proposed deadline, not the one callers were relying on.
+`HeartbeatFlow` uses one time sample for the send decision and timestamp. `EphemeralNodeInstance.renew`
+checks the old deadline before extending it. The synchronized validity methods remember expiry, so
+even a renewal carrying an earlier time sample cannot undo an expiry another thread observed.
+`EphemeralNodeInstanceTest` covers both late handling and that ordering; the simulation checks that
+the listener receives `ABANDON` after the scheduler resumes.
 
-With the defaults, establish at t=0, send at t=3 and let success win the event-bus wait at t=4.
-Delay the transit until t=8. At t=7 the public API reports the ID expired. At t=8 the transit moves
-the deadline to t=10, so the same ID becomes current again without a loss or establishment event.
-This does not resurrect a deleted SQL row. It breaks continuity of the local validity signal.
+### EPH-02 — Expired IDs and claim acquisition (`2787871`)
 
-If expiry is final, check the old deadline before publishing the new send time and abandon on expiry.
-Use one monotonic sample for the send decision and send timestamp. Test a success **already delivered**
-to the bus with a delayed transit, not only a future completed after the wait timed out.
+During the gap between deadline and loss notification, `NodeRuntime.established()` now waits for
+`ended` and follows the replacement future. The frozen-node simulation checks that the call stays
+pending and returns the replacement ID. This is an establishment event, not permission to keep acting.
 
-### EPH-02 — Fence acquisition as well as use
+The [fencing example](docs/design.md#guarantees-and-fencing) now writes `fence_count` on the instance
+in the same transaction as the claim, without advancing `heartbeat_version`. `MySqlEphemraStoreIT`
+covers deletion first (no acquisition) and acquisition first (the delete hook releases the claim).
 
-`NodeRuntime.currentNodeId()`, `isCurrent()` and `remainingValidity()` now handle a frozen scheduler.
-The new simulation checks all three before loss notification. `established()` still maps the already
-completed `nextEstablished` until `lost()` replaces it. A **new** call during that gap can return the
-expired ID. Make it wait for the next valid instance or explicitly document it as an event, not a
-validity check. Add this call to the frozen-node simulation.
+**Galera caveat:** `fence()` returning true means the local update matched, not that another member
+cannot commit a delete before this transaction ends, as the JavaDoc suggests. The acquisition can
+still lose certification. Publish ownership only after commit. Exercise both orders on distinct
+members and assert committed claim state, not that a remote delete waits for a local lock.
 
-More importantly, the [fencing example](docs/design.md#guarantees-and-fencing) acquires a claim
-by checking only that it is free. A process can pause before acquisition, have its instance deleted
-and its cleanup committed, then resume and claim the free row with the deleted UUID. It receives a
-fresh generation, so the example's subsequent owner/generation check succeeds. No future deletion
-of that UUID will release the claim.
-
-Require acquisition and deletion to serialize on the instance as well as the claim. For example,
-conditionally increment a dedicated counter on the existing node row in the acquisition transaction,
-require one affected row, then claim the resource. Do not increment the heartbeat version for this.
-Verify that deletion first prevents acquisition and acquisition first results in cleanup, including
-across Galera members. A local validity check alone cannot enforce this ordering.
+**Upgrade note:** `CREATE TABLE IF NOT EXISTS` does not add `fence_count` to existing tables.
+Before enabling `fence()`, add `fence_count BIGINT NOT NULL DEFAULT 0` to each group's node table.
 
 ### EPH-03 — Sweep progress fixed; resource reclamation is separate
 
@@ -314,7 +305,7 @@ The design now accurately describes a local adaptive majority, not consensus. Th
 predicate governs both marking and removal from the live set. The new observation tests cover
 `N=10s, T=2s`, where the division is exact.
 
-`ObservedEphemeralNodeState.stalled` uses integer division. With `N=10s, T=6s`, one further read
+`EphemeralNodesObservationState.java:58` still uses integer division. With `N=10s, T=6s`, one further read
 is enough. If the observer's monotonic clock jumps forward by 5s just before that read, it measures
 11s after only 6s of real observation. A target with its next heartbeat due at 6.5s and a 7s local
 deadline can still be current. The observer can mark it and drop other unchanged voters early.
@@ -1984,12 +1975,10 @@ That's a strong foundation.
 
 | Priority | Suggested test |
 |---|---|
-| P0 | `delayedSuccessTransitCannotRestoreExpiredLocalValidity` |
-| P0 | `deletedInstanceCannotAcquireFreeClaim` |
+| P0 | `galeraConcurrentFenceAndDeleteLeaveNoOrphanClaim` |
 | P0 | `clockJumpWithNonDivisibleIntervalsDoesNotShrinkLiveSetEarly` |
 | P0 | `pausedVoterCannotDeleteBeforeProcessingItsOwnLoss` |
 | P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
-| P1 | `establishedDuringPendingLossDoesNotReturnExpiredId` |
 | P0 | `unexpectedHeartbeatFlowFailureInvalidatesNode` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
 | P1 | `wrapUpTimeoutAllowsNoUnreportedOverlap` |
@@ -2179,9 +2168,9 @@ A small amount of bounded jitter can improve database load distribution without 
 
 I would do these before adding new features.
 
-1. Prevent delayed heartbeat handling from restoring expired local validity.
-2. Fence claim acquisition in the example and clarify `established()` during pending loss.
-3. Cover non-divisible stall intervals and check eligibility at sweep write submission.
+1. Round up the stall read count and cover non-divisible intervals.
+2. Document the `fence_count` migration and the distinction between a matched fence and a committed claim.
+3. Check voter eligibility at sweep write submission.
 4. Verify transaction rollback and pool recovery after timeouts.
 5. Supervise unexpected Flow termination.
 6. Correct exactly-once and non-overlap guarantees.
