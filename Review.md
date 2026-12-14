@@ -1,6 +1,8 @@
-I’ll compare the protocol with the heartbeat, voting, and deletion code, then check which failure cases the simulations and database tests cover.
-
 # Ephemra — project review
+
+**Follow-up through `e01ca15` (EPH-01–05):** EPH-03 and EPH-04 are resolved at the protocol level.
+EPH-01, EPH-02 and EPH-05 have remaining edge cases detailed in section 3. The ratings and test
+counts below are the original baseline, not a fresh run. This follow-up reviewed the code, tests and design.
 
 **My overall impression is very positive, especially for something written in a single day.** This is a genuinely interesting distributed systems project, not just a heartbeat table with a cleanup job attached.
 
@@ -239,11 +241,11 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-01 | 🔴 High | A successful operation can be accepted after the local loss deadline |
-| EPH-02 | 🔴 High | A paused process can resume with an already-expired identity |
-| EPH-03 | 🔴 High | Hung sweep operations can permanently disable voting and prevent shutdown |
-| EPH-04 | 🔴 High | A timestamp mismatch can permanently prevent expiration |
-| EPH-05 | 🔴 High | Local quorum calculation does not provide the advertised faulty-voter protection |
+| EPH-01 | High · partial | A delayed heartbeat result can make an expired local ID current again |
+| EPH-02 | High · partial | Local validity checks work, but the fencing example allows acquisition by a deleted instance |
+| EPH-03 | Resolved | Sweep waits are bounded and interruptible; underlying I/O remains EPH-08 |
+| EPH-04 | Resolved | Timestamp anomalies are diagnostic and no longer veto expiration |
+| EPH-05 | Medium · partial | Adaptive quorum documented; the clock-jump guard rounds down for non-divisible intervals |
 | EPH-06 | 🟠 Medium-high | Old and new instance logic can overlap after wrap-up timeout |
 | EPH-07 | 🟠 Medium-high | Unexpected Flow termination can leave a node appearing established |
 | EPH-08 | 🟠 Medium-high | Abandoned database operations can accumulate |
@@ -253,6 +255,75 @@ These are the findings I would prioritize.
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
+
+## Follow-up findings
+
+### EPH-01 — Check the previous deadline before renewing
+
+`HeartbeatFlow.AFTER_ESTABLISH` now rejects late inserts, and `HEARTBEAT` checks validity before
+sending. But `AFTER_HEARTBEAT` updates `lastSuccessSentNanos` **before** checking validity. It checks
+the proposed deadline, not the one callers were relying on.
+
+With the defaults, establish at t=0, send at t=3 and let success win the event-bus wait at t=4.
+Delay the transit until t=8. At t=7 the public API reports the ID expired. At t=8 the transit moves
+the deadline to t=10, so the same ID becomes current again without a loss or establishment event.
+This does not resurrect a deleted SQL row. It breaks continuity of the local validity signal.
+
+If expiry is final, check the old deadline before publishing the new send time and abandon on expiry.
+Use one monotonic sample for the send decision and send timestamp. Test a success **already delivered**
+to the bus with a delayed transit, not only a future completed after the wait timed out.
+
+### EPH-02 — Fence acquisition as well as use
+
+`NodeRuntime.currentNodeId()`, `isCurrent()` and `remainingValidity()` now handle a frozen scheduler.
+The new simulation checks all three before loss notification. `established()` still maps the already
+completed `nextEstablished` until `lost()` replaces it. A **new** call during that gap can return the
+expired ID. Make it wait for the next valid instance or explicitly document it as an event, not a
+validity check. Add this call to the frozen-node simulation.
+
+More importantly, the [fencing example](docs/design.md#guarantees-and-fencing) acquires a claim
+by checking only that it is free. A process can pause before acquisition, have its instance deleted
+and its cleanup committed, then resume and claim the free row with the deleted UUID. It receives a
+fresh generation, so the example's subsequent owner/generation check succeeds. No future deletion
+of that UUID will release the claim.
+
+Require acquisition and deletion to serialize on the instance as well as the claim. For example,
+conditionally increment a dedicated counter on the existing node row in the acquisition transaction,
+require one affected row, then claim the resource. Do not increment the heartbeat version for this.
+Verify that deletion first prevents acquisition and acquisition first results in cleanup, including
+across Galera members. A local validity check alone cannot enforce this ordering.
+
+### EPH-03 — Sweep progress fixed; resource reclamation is separate
+
+`ExpirySweepFlow` now races reads, mark writes and deletes against `sweepTimeout`, loss and close.
+`NodeRuntime.bounded` also fails a copy of a hung hook future so the transaction can roll back.
+The simulations cover resuming after a hung read, closing during a read and progressing past a hung
+delete hook. These address the original Flow stall. They do not prove that locks or pool slots
+are reclaimed: the hook uses JDK `orTimeout`, not the simulation clock. Verify rollback and connection
+reuse with a real database and a one-connection pool. Keep abandoned SQL work under EPH-08.
+
+### EPH-04 — Timestamp anomalies no longer block cleanup
+
+`EphemeralNodesObservationState.check` reports inconsistent mark times without rejecting matching
+votes. The simulations now require deletion despite both a future heartbeat timestamp and a mark
+time mismatch. This removes the permanent veto without suppressing diagnostics.
+
+### EPH-05 — The read-count guard needs ceiling division
+
+The design now accurately describes a local adaptive majority, not consensus. The same `stalled`
+predicate governs both marking and removal from the live set. The new observation tests cover
+`N=10s, T=2s`, where the division is exact.
+
+`ObservedEphemeralNodeState.stalled` uses integer division. With `N=10s, T=6s`, one further read
+is enough. If the observer's monotonic clock jumps forward by 5s just before that read, it measures
+11s after only 6s of real observation. A target with its next heartbeat due at 6.5s and a 7s local
+deadline can still be current. The observer can mark it and drop other unchanged voters early.
+Use `ceil(N/T)` further reads (for positive nanoseconds, `1 + (N - 1) / T`) and test both the marks
+and the live set with non-divisible intervals. This guard assumes the scheduler actually spaces
+reads by T; it is not an independent clock if the scheduler jumps too.
+
+<details>
+<summary>Original EPH-01–05 findings before the fixes (historical)</summary>
 
 ## EPH-01. Successful heartbeat or establishment accepted after deadline
 
@@ -711,6 +782,8 @@ But I would document that tradeoff very prominently.
 
 ---
 
+</details>
+
 ## EPH-06. Wrap-up timeout does not prevent overlapping instance logic
 
 **Severity: Medium-high**
@@ -870,11 +943,8 @@ It does not necessarily cancel:
 - A running transaction.
 - The underlying network request.
 
-The design document states:
-
-> At most one tick and one heartbeat per node is in flight.
-
-That is not true at the database operation level.
+The revised design acknowledges that abandoning a wait does not release a connection.
+This also applies to the new bounded sweep waits.
 
 Under a hung connection:
 
@@ -918,14 +988,9 @@ The heartbeat deadline should remain independent of the database timeout. Both m
 
 **Severity: Medium**
 
-**Location:** `flow/ExpirySweepFlow.java:158-195, 237-247`
+**Location:** `flow/ExpirySweepFlow.java`, `votesAs`, `WRITE_MARK` and `DELETE`
 
-You correctly check:
-
-```java
-boolean stillVoting =
-    !voter.ended.isDone() && !node.closing();
-```
+`votesAs` now checks the loss signal, closing state and monotonic deadline.
 
 However, this check occurs when choosing the next transition.
 
@@ -940,8 +1005,6 @@ Previously selected WRITE_MARK or DELETE executes
 ```
 
 Neither operation checks the voter again immediately before submitting the database operation.
-
-Additionally, `stillVoting()` does not check the monotonic deadline itself. It depends on the heartbeat Flow having already processed that deadline.
 
 The foreign keys help prevent a deleted voter from persisting marks, but a locally lost instance can remain physically present for several more seconds.
 
@@ -1486,7 +1549,7 @@ Separating the heartbeat Flow from the expiry sweep is the right decision.
 
 A slow sweep must never directly delay that voter's heartbeat.
 
-The primary improvement needed is making the sweep's database waits as robust as the heartbeat's waits.
+Sweep waits are now bounded. The remaining concerns are abandoned I/O (EPH-08) and the gap between transition selection and write submission (EPH-09).
 
 ## NodeRuntime
 
@@ -1570,6 +1633,8 @@ The current public API provides:
 ownerEntityId()
 voting()
 currentNodeId()
+isCurrent(nodeId)
+remainingValidity()
 established()
 close()
 ```
@@ -1861,7 +1926,7 @@ The table rendering is more disciplined than simple string concatenation, and in
 
 The test architecture deserves special attention.
 
-The existing generated test reports contain:
+The original review recorded these test results before EPH-01–05:
 
 | Suite | Tests | Recorded failures |
 |---|---:|---:|
@@ -1919,12 +1984,12 @@ That's a strong foundation.
 
 | Priority | Suggested test |
 |---|---|
-| P0 | `successfulInsertProcessedAfterDeadlineIsNotEstablished` |
-| P0 | `heartbeatSuccessCannotExtendAnAlreadyAbandonedLease` |
+| P0 | `delayedSuccessTransitCannotRestoreExpiredLocalValidity` |
+| P0 | `deletedInstanceCannotAcquireFreeClaim` |
+| P0 | `clockJumpWithNonDivisibleIntervalsDoesNotShrinkLiveSetEarly` |
 | P0 | `pausedVoterCannotDeleteBeforeProcessingItsOwnLoss` |
-| P0 | `hungSnapshotDoesNotPreventShutdown` |
-| P0 | `hungDeleteHookDoesNotPermanentlyDisableVoter` |
-| P0 | `clockSkewedDeadNodeHasDefinedRecoveryPath` |
+| P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
+| P1 | `establishedDuringPendingLossDoesNotReturnExpiredId` |
 | P0 | `unexpectedHeartbeatFlowFailureInvalidatesNode` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
 | P1 | `wrapUpTimeoutAllowsNoUnreportedOverlap` |
@@ -2114,11 +2179,11 @@ A small amount of bounded jitter can improve database load distribution without 
 
 I would do these before adding new features.
 
-1. Enforce absolute monotonic deadlines throughout the heartbeat lifecycle.
-2. Bound sweep database operations and delete hook transactions.
-3. Supervise unexpected Flow termination.
-4. Establish a recovery policy for permanently inconsistent timestamps.
-5. Clarify quorum safety assumptions.
+1. Prevent delayed heartbeat handling from restoring expired local validity.
+2. Fence claim acquisition in the example and clarify `established()` during pending loss.
+3. Cover non-divisible stall intervals and check eligibility at sweep write submission.
+4. Verify transaction rollback and pool recovery after timeouts.
+5. Supervise unexpected Flow termination.
 6. Correct exactly-once and non-overlap guarantees.
 7. Report asynchronous listener failures.
 8. Add regression simulations for those behaviors.
