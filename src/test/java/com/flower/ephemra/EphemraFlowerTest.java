@@ -23,7 +23,6 @@ public class EphemraFlowerTest {
           .expiryThreshold(Duration.ofSeconds(1))
           .tickInterval(Duration.ofMillis(50))
           .safetyMargin(Duration.ofMillis(300))
-          .tombstoneGrace(Duration.ofMillis(300))
           .build();
 
   private Flower flower;
@@ -41,18 +40,18 @@ public class EphemraFlowerTest {
   }
 
   @Test
-  void closedNodesAreExpiredByTheVoters() throws Exception {
+  void closedNodesAreDeletedByTheVoters() throws Exception {
     InMemoryEphemraStore store = new InMemoryEphemraStore();
-    List<ExpiredNode> expired = new CopyOnWriteArrayList<>();
+    List<DeletedNode> deleted = new CopyOnWriteArrayList<>();
     List<EphemeralNode> voters = new CopyOnWriteArrayList<>();
     for (String entityId : List.of("A", "B", "C")) {
       EphemeralNode voter =
           Ephemra.node(flower, store, entityId)
               .voting(true)
               .config(FAST)
-              .expiryHook(
+              .deleteHook(
                   (tx, node) -> {
-                    expired.add(node);
+                    deleted.add(node);
                     return CompletableFuture.completedFuture(null);
                   })
               .start();
@@ -68,15 +67,15 @@ public class EphemraFlowerTest {
 
     Thread.sleep(1500);
     assertEquals("ACTIVE", store.status(cNodeId));
-    assertTrue(expired.isEmpty());
+    assertTrue(deleted.isEmpty());
 
     cNode.close().get(5, TimeUnit.SECONDS);
     cVoter.close().get(5, TimeUnit.SECONDS);
     waitFor(() -> store.status(cNodeId).equals("DELETED"), Duration.ofSeconds(10));
     waitFor(() -> store.status(cVoterId).equals("DELETED"), Duration.ofSeconds(10));
 
-    assertEquals(2, expired.size(), "each of C's nodes, once");
-    assertTrue(expired.stream().allMatch(n -> n.ownerEntityId().equals("C")));
+    assertEquals(2, deleted.size(), "each of C's nodes, once");
+    assertTrue(deleted.stream().allMatch(n -> n.ownerEntityId().equals("C")));
     for (String entityId : List.of("A", "B")) {
       assertFalse(store.nodeIdsOwnedBy(entityId).isEmpty());
       for (String nodeId : store.nodeIdsOwnedBy(entityId)) {

@@ -37,7 +37,7 @@ import javax.annotation.Nullable;
  * Keeps one ephemeral node alive until it's closed: a daemon. See docs/design.md#keeping-a-node-alive.
  *
  * <p>Establishes an instance with a new id and heartbeats it every {@code H}. On any loss (the local loss deadline
- * passed, or a heartbeat found it expired) it tells the listener, waits for its wrap-up, and starts anew with a new
+ * passed, or a heartbeat found it deleted) it tells the listener, waits for its wrap-up, and starts anew with a new
  * instance. Failed attempts to establish one are retried with backoff. Only a close command ends the Flow. A
  * voting node also runs an {@link ExpirySweepFlow}, started as a child Flow.
  *
@@ -91,7 +91,7 @@ public class HeartbeatFlow {
   /** Inserts a new instance, and waits for the insert at most {@code N - safetyMargin}. */
   @StepFunction(
       transit = "AFTER_ESTABLISH",
-      note = "Insert a new instance, with a new id, as ACTIVE; wait at most N - safetyMargin")
+      note = "Insert a new instance, with a new id; wait at most N - safetyMargin")
   static CompletableFuture<Optional<CompletableFuture<?>>> ESTABLISH(
       @In NodeRuntime node,
       @EventBus FlowEventBus bus,
@@ -141,7 +141,7 @@ public class HeartbeatFlow {
       return retry(node, failures, error, BACKOFF);
     }
     if (fired.isEmpty()) {
-      // The insert may still go through; voting nodes would then expire the row
+      // The insert may still go through; voting nodes would then delete the row
       bus.unregister(insert);
       return retry(
           node,
@@ -228,7 +228,7 @@ public class HeartbeatFlow {
       @EventBus FlowEventBus bus,
       @Out(out = Output.OPTIONAL) OutPrm<LossReason> lossReason,
       @StepRef(note = "heartbeat updated the node, or failed: keep going") Transition PAUSE,
-      @StepRef(note = "loss deadline passed, node expired, or close requested: instance lost")
+      @StepRef(note = "loss deadline passed, node deleted, or close requested: instance lost")
           Transition EPHEMERAL_NODE_LOST) {
     if (fired.isPresent() && fired.get() == inFlight.future()) {
       Throwable error = failure(inFlight.future());
@@ -238,14 +238,14 @@ public class HeartbeatFlow {
         return PAUSE;
       }
       if (error == null) {
-        // The heartbeat matched no ACTIVE row with this instance's id
+        // The heartbeat matched no row with this instance's id: voting nodes deleted it, or someone else did
         if (node.remainingNanos(instance) > 0) {
           node.report(
               new Anomaly(
                   Anomaly.Type.EXPIRED_WHILE_HEALTHY,
                   instance.nodeId,
                   null,
-                  "heartbeat matched no ACTIVE row before the local loss deadline"));
+                  "heartbeat matched no row before the local loss deadline"));
         }
         lossReason.setOutValue(LossReason.RECORD_NOT_FOUND);
         return EPHEMERAL_NODE_LOST;

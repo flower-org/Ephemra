@@ -13,8 +13,8 @@ import java.util.concurrent.CompletableFuture;
  * still commit after that.
  *
  * <p>Best effort: an instance is often lost because the database is unreachable ({@link LossReason#ABANDON}), and
- * then the hook fails or times out. Cleanup that must happen belongs in an {@link ExpiryHook} or a
- * {@link DeleteHook}, which voting nodes run when they expire and delete the instance's row.
+ * then the hook fails or times out. Cleanup that must happen belongs in a {@link DeleteHook}, which voting nodes
+ * run when they delete the instance's row.
  *
  * <p>Must never block: with {@link com.flower.ephemra.mysql.MySqlEphemraStore} it runs on the Vert.x context of the
  * transaction. Long-running work should be started after the commit or queued, not done here.

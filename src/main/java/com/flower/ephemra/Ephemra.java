@@ -11,7 +11,7 @@ import java.util.function.LongSupplier;
 import javax.annotation.Nullable;
 
 /**
- * Ephemeral nodes on MySQL or Galera, kept alive by heartbeats and expired by a quorum of voting nodes. See
+ * Ephemeral nodes on MySQL or Galera, kept alive by heartbeats and deleted by a quorum of voting nodes. See
  * docs/design.md.
  *
  * <p>Every node is created the same way, as many times as needed:
@@ -23,7 +23,7 @@ import javax.annotation.Nullable;
  *
  * Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemraStore(pool), "worker-1")
  *     .voting(true)
- *     .expiryHook((tx, expired) -> setOfflineIfNoOtherActiveNode(tx, expired.ownerEntityId()));
+ *     .deleteHook((tx, deleted) -> setOfflineIfNoOtherNode(tx, deleted.ownerEntityId()));
  * EphemeralNode leader = nodes.listener(new EphemeralNodeListener() {
  *   public void onEstablished(String nodeId) { campaign(nodeId); }
  *   public CompletableFuture<Void> onLost(String nodeId, LossReason reason) { return stepDown(); }
@@ -59,7 +59,6 @@ public final class Ephemra {
     private boolean voting;
     private EphemraConfig config = EphemraConfig.DEFAULTS;
     private EphemeralNodeListener listener = new EphemeralNodeListener() {};
-    private ExpiryHook<TX> expiryHook = ExpiryHook.none();
     private DeleteHook<TX> deleteHook = DeleteHook.none();
     @Nullable private LossHook<TX> lossHook;
     private Consumer<Anomaly> anomalyListener = anomaly -> {};
@@ -92,17 +91,8 @@ public final class Ephemra {
     }
 
     /**
-     * Runs in the transaction that expires another node, when this node is the voter that expires it; see
-     * {@link ExpiryHook}. Voting nodes of one store should use the same hook.
-     */
-    public NodeBuilder<TX> expiryHook(ExpiryHook<TX> value) {
-      expiryHook = value;
-      return this;
-    }
-
-    /**
-     * Runs in the transaction that deletes an expired node, when this node is the voter that deletes it, before the
-     * node's row is deleted; see {@link DeleteHook}. Voting nodes of one store should use the same hook.
+     * Runs in the transaction that deletes a node judged dead, when this node is the voter that deletes it, before
+     * the node's row is deleted; see {@link DeleteHook}. Voting nodes of one store should use the same hook.
      */
     public NodeBuilder<TX> deleteHook(DeleteHook<TX> value) {
       deleteHook = value;
@@ -144,7 +134,6 @@ public final class Ephemra {
               voting,
               config,
               store,
-              expiryHook,
               deleteHook,
               lossHook,
               clock,

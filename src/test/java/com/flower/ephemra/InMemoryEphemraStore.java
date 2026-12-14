@@ -1,12 +1,12 @@
 package com.flower.ephemra;
 
+import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodeRecord;
+import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.EphemraStore;
-import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -27,24 +27,12 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     final boolean voting;
     long version;
     Instant lastHeartbeatAt;
-    String status = "ACTIVE";
-    Instant expiredAt;
-    String expiredBy;
 
     NodeRow(String nodeId, String ownerEntityId, boolean voting, Instant lastHeartbeatAt) {
       this.nodeId = nodeId;
       this.ownerEntityId = ownerEntityId;
       this.voting = voting;
       this.lastHeartbeatAt = lastHeartbeatAt;
-    }
-
-    NodeRow copy() {
-      NodeRow copy = new NodeRow(nodeId, ownerEntityId, voting, lastHeartbeatAt);
-      copy.version = version;
-      copy.status = status;
-      copy.expiredAt = expiredAt;
-      copy.expiredBy = expiredBy;
-      return copy;
     }
   }
 
@@ -84,7 +72,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   @Override
   public synchronized CompletableFuture<Boolean> heartbeat(String nodeId, Instant now) {
     NodeRow row = nodes.get(nodeId);
-    if (row == null || !row.status.equals("ACTIVE")) {
+    if (row == null || deleting.contains(nodeId)) {
       return CompletableFuture.completedFuture(false);
     }
     row.version++;
@@ -93,20 +81,12 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   @Override
-  public synchronized CompletableFuture<List<EphemeralNodeRecord>> readEphemeralNodeRecords() {
-    List<EphemeralNodeRecord> result = new ArrayList<>();
+  public synchronized CompletableFuture<EphemeralNodesSnapshot> readEphemeralNodesSnapshot() {
+    List<EphemeralNodeRecord> records = new ArrayList<>();
     for (NodeRow row : nodes.values()) {
-      if (row.status.equals("ACTIVE")) {
-        result.add(
-            new EphemeralNodeRecord(row.nodeId, row.ownerEntityId, row.voting, row.version, row.lastHeartbeatAt));
-      }
+      records.add(new EphemeralNodeRecord(row.nodeId, row.ownerEntityId, row.voting, row.version, row.lastHeartbeatAt));
     }
-    return CompletableFuture.completedFuture(result);
-  }
-
-  @Override
-  public synchronized CompletableFuture<List<NodeMark>> readMarks() {
-    return CompletableFuture.completedFuture(new ArrayList<>(marks.values()));
+    return CompletableFuture.completedFuture(new EphemeralNodesSnapshot(records, new ArrayList<>(marks.values())));
   }
 
   @Override
@@ -118,85 +98,43 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   @Override
-  public CompletableFuture<Boolean> expire(ExpireRequest request, ExpiryHook<Tx> hook) {
-    NodeRow before;
+  public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<Tx> hook) {
+    String nodeId = request.node().nodeId();
     Map<String, String> entitiesBefore;
     synchronized (this) {
-      EphemeralNodeRecord node = request.node();
-      NodeRow row = nodes.get(node.nodeId());
-      if (row == null || !row.status.equals("ACTIVE") || row.version != node.heartbeatVersion()) {
+      NodeRow row = nodes.get(nodeId);
+      long version = request.node().heartbeatVersion();
+      if (row == null || row.version != version || deleting.contains(nodeId)) {
         return CompletableFuture.completedFuture(false);
       }
       long count =
           marks.values().stream()
               .filter(
                   m ->
-                      m.markedNodeId().equals(node.nodeId())
-                          && m.observedVersion() == node.heartbeatVersion()
+                      m.markedNodeId().equals(nodeId)
+                          && m.observedVersion() == version
                           && request.liveVoters().contains(m.markerNodeId()))
               .count();
       if (count < request.quorum()) {
         return CompletableFuture.completedFuture(false);
       }
-      before = row.copy();
+      deleting.add(nodeId);
       entitiesBefore = new HashMap<>(entityStatus);
-      row.status = "EXPIRED";
-      row.expiredAt = request.now();
-      row.expiredBy = request.expiredBy();
     }
     CompletableFuture<Void> result;
     try {
-      result = hook.onExpired(new Tx(), request.expiredNode());
+      result = hook.onDelete(new Tx(), request.deletedNode());
     } catch (RuntimeException e) {
-      rollback(before, entitiesBefore);
-      return CompletableFuture.failedFuture(e);
+      result = CompletableFuture.failedFuture(e);
     }
     return result.handle(
         (v, err) -> {
-          if (err != null) {
-            rollback(before, entitiesBefore);
-            throw err instanceof java.util.concurrent.CompletionException
-                ? (java.util.concurrent.CompletionException) err
-                : new java.util.concurrent.CompletionException(err);
-          }
-          return true;
-        });
-  }
-
-  @Override
-  public CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit, DeleteHook<Tx> hook) {
-    List<NodeRow> expired;
-    Map<String, String> entitiesBefore;
-    synchronized (this) {
-      expired =
-          nodes.values().stream()
-              .filter(
-                  r ->
-                      r.status.equals("EXPIRED")
-                          && r.expiredAt.isBefore(expiredBefore)
-                          && !deleting.contains(r.nodeId))
-              .sorted(Comparator.comparing(r -> r.expiredAt))
-              .limit(limit)
-              .toList();
-      expired.forEach(row -> deleting.add(row.nodeId));
-      entitiesBefore = new HashMap<>(entityStatus);
-    }
-    CompletableFuture<Void> hooks = CompletableFuture.completedFuture(null);
-    for (NodeRow row : expired) {
-      ExpiredNode node =
-          new ExpiredNode(row.nodeId, row.ownerEntityId, row.voting, row.version, row.expiredAt, row.expiredBy);
-      hooks = hooks.thenCompose(v -> hook.onDelete(new Tx(), node));
-    }
-    return hooks.handle(
-        (v, err) -> {
           synchronized (this) {
-            expired.forEach(row -> deleting.remove(row.nodeId));
+            deleting.remove(nodeId);
             if (err == null) {
-              for (NodeRow row : expired) {
-                marks.values().removeIf(m -> m.markedNodeId().equals(row.nodeId));
-                nodes.remove(row.nodeId);
-              }
-              return expired.size();
+              marks.values().removeIf(m -> m.markedNodeId().equals(nodeId));
+              nodes.remove(nodeId);
+              return true;
             } else {
               rollbackEntities(entitiesBefore);
               throw err instanceof CompletionException ? (CompletionException) err : new CompletionException(err);
@@ -213,7 +151,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
         .removeIf(
             m -> {
               NodeRow row = nodes.get(m.markedNodeId());
-              return row == null || (row.status.equals("ACTIVE") && row.version != m.observedVersion());
+              return row == null || row.version != m.observedVersion();
             });
     return CompletableFuture.completedFuture(before - marks.size());
   }
@@ -248,8 +186,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   synchronized String status(String nodeId) {
-    NodeRow row = nodes.get(nodeId);
-    return row == null ? "DELETED" : row.status;
+    return nodes.containsKey(nodeId) ? "ACTIVE" : "DELETED";
   }
 
   synchronized List<String> nodeIdsOwnedBy(String entityId) {
@@ -267,17 +204,9 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     return new ArrayList<>(marks.values());
   }
 
-  /** What a faulty or rogue voter might do: expire a node without a quorum. */
-  synchronized void forceExpire(String nodeId, Instant now) {
-    NodeRow row = nodes.get(nodeId);
-    row.status = "EXPIRED";
-    row.expiredAt = now;
-    row.expiredBy = "rogue";
-  }
-
-  private synchronized void rollback(NodeRow before, Map<String, String> entitiesBefore) {
-    nodes.put(before.nodeId, before);
-    rollbackEntities(entitiesBefore);
+  /** What a faulty or rogue voter might do: delete a node without a quorum. */
+  synchronized void forceDelete(String nodeId) {
+    nodes.remove(nodeId);
   }
 
   private synchronized void rollbackEntities(Map<String, String> entitiesBefore) {

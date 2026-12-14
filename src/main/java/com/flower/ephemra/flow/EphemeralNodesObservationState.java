@@ -2,7 +2,7 @@ package com.flower.ephemra.flow;
 
 import com.flower.ephemra.Anomaly;
 import com.flower.ephemra.store.EphemeralNodeRecord;
-import com.flower.ephemra.store.ExpireRequest;
+import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.NodeMark;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -25,20 +25,18 @@ final class EphemeralNodesObservationState {
   /** What a tick decided, from one read of nodes and marks. */
   static final class TickPlan {
     static TickPlan empty() {
-      return new TickPlan(List.of(), new ArrayDeque<>(), false, Instant.EPOCH);
+      return new TickPlan(List.of(), new ArrayDeque<>(), false);
     }
 
     final List<NodeMark> newMarks;
-    /** Nodes that pass the quorum and timestamp checks in this voter's view; consumed by EXPIRE. */
-    final Deque<ExpireRequest> toExpire;
+    /** Nodes that pass the quorum and timestamp checks in this voter's view; consumed by DELETE. */
+    final Deque<DeleteRequest> toDelete;
     final boolean hasStaleMarks;
-    final Instant wallNow;
 
-    TickPlan(List<NodeMark> newMarks, Deque<ExpireRequest> toExpire, boolean hasStaleMarks, Instant wallNow) {
+    TickPlan(List<NodeMark> newMarks, Deque<DeleteRequest> toDelete, boolean hasStaleMarks) {
       this.newMarks = newMarks;
-      this.toExpire = toExpire;
+      this.toDelete = toDelete;
       this.hasStaleMarks = hasStaleMarks;
-      this.wallNow = wallNow;
     }
   }
 
@@ -62,7 +60,7 @@ final class EphemeralNodesObservationState {
     reported.clear();
   }
 
-  void expired(String nodeId) {
+  void deleted(String nodeId) {
     observed.remove(nodeId);
   }
 
@@ -89,7 +87,7 @@ final class EphemeralNodesObservationState {
         hasStaleMarks = true;
       }
     }
-    // Marks on nodes that aren't ACTIVE: either tombstones, removed by Delete, or orphans
+    // Marks on nodes that no longer exist
     if (!marksByNode.keySet().stream().allMatch(recordsById::containsKey)) {
       hasStaleMarks = true;
     }
@@ -158,20 +156,20 @@ final class EphemeralNodesObservationState {
     }
 
     // 2. Check
-    Deque<ExpireRequest> toExpire = new ArrayDeque<>();
+    Deque<DeleteRequest> toDelete = new ArrayDeque<>();
     for (EphemeralNodeRecord node : stalled) {
-      ExpireRequest request =
+      DeleteRequest request =
           check(env, self, node, marksByNode.getOrDefault(node.nodeId(), List.of()), liveVoters, wallNow);
       if (request != null) {
-        toExpire.add(request);
+        toDelete.add(request);
       }
     }
-    return new TickPlan(newMarks, toExpire, hasStaleMarks, wallNow);
+    return new TickPlan(newMarks, toDelete, hasStaleMarks);
   }
 
-  /** Returns the expire request if {@code node} passes the quorum and timestamp checks, else null. */
+  /** Returns the delete request if {@code node} passes the quorum and timestamp checks, else null. */
   @Nullable
-  private ExpireRequest check(
+  private DeleteRequest check(
       NodeRuntime env,
       String self,
       EphemeralNodeRecord node,
@@ -219,7 +217,7 @@ final class EphemeralNodesObservationState {
     if (blocked || matching < quorum) {
       return null;
     }
-    return new ExpireRequest(node, live, quorum, self, wallNow);
+    return new DeleteRequest(node, live, quorum, self);
   }
 
   /** "Someone marked me expired, but I'm OK": marks at the voter's own current version while it heartbeats fine. */

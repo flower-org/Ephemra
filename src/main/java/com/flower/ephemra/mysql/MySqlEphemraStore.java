@@ -1,13 +1,12 @@
 package com.flower.ephemra.mysql;
 
 import com.flower.ephemra.DeleteHook;
-import com.flower.ephemra.ExpiredNode;
-import com.flower.ephemra.ExpiryHook;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LostNode;
+import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodeRecord;
+import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.EphemraStore;
-import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
@@ -23,7 +22,9 @@ import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -50,18 +51,21 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
       "INSERT INTO {entity} (ephemeral_entity_id) VALUES (?) "
           + "ON DUPLICATE KEY UPDATE ephemeral_entity_id = ephemeral_entity_id";
   private static final String INSERT_NODE_SQL =
-      "INSERT INTO {node} "
-          + "(ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at, status) "
-          + "VALUES (?, ?, ?, 0, ?, 'ACTIVE')";
+      "INSERT INTO {node} (ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at) "
+          + "VALUES (?, ?, ?, 0, ?)";
   private static final String HEARTBEAT_SQL =
       "UPDATE {node} SET heartbeat_version = heartbeat_version + 1, last_heartbeat_at = ? "
-          + "WHERE ephemeral_node_id = ? AND status = 'ACTIVE'";
-  private static final String READ_EPHEMERAL_NODE_RECORDS_SQL =
-      "SELECT ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at "
-          + "FROM {node} WHERE status = 'ACTIVE'";
-  private static final String READ_MARKS_SQL =
-      "SELECT marked_node_id, marker_node_id, observed_version, elapsed_ms, marked_at "
-          + "FROM {mark}";
+          + "WHERE ephemeral_node_id = ?";
+  // One statement, so one snapshot: the records with their marks, then the marks on records that no longer exist
+  private static final String READ_EPHEMERAL_NODES_SNAPSHOT_SQL =
+      "SELECT n.ephemeral_node_id, n.owner_entity_id, n.voting, n.heartbeat_version, n.last_heartbeat_at, "
+          + "m.marked_node_id, m.marker_node_id, m.observed_version, m.elapsed_ms, m.marked_at "
+          + "FROM {node} n LEFT JOIN {mark} m ON m.marked_node_id = n.ephemeral_node_id "
+          + "UNION ALL "
+          + "SELECT NULL, NULL, NULL, NULL, NULL, "
+          + "m.marked_node_id, m.marker_node_id, m.observed_version, m.elapsed_ms, m.marked_at "
+          + "FROM {mark} m LEFT JOIN {node} n ON n.ephemeral_node_id = m.marked_node_id "
+          + "WHERE n.ephemeral_node_id IS NULL";
   // VALUES() rather than a row alias: MariaDB, the usual Galera, doesn't support the alias syntax
   private static final String UPSERT_MARK_SQL =
       "INSERT INTO {mark} "
@@ -69,32 +73,31 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
           + "VALUES (?, ?, ?, ?, ?) "
           + "ON DUPLICATE KEY UPDATE observed_version = VALUES(observed_version), "
           + "elapsed_ms = VALUES(elapsed_ms), marked_at = VALUES(marked_at)";
-  private static final String EXPIRE_PREFIX_SQL =
-      "UPDATE {node} n SET n.status = 'EXPIRED', n.expired_at = ?, n.expired_by = ? "
-          + "WHERE n.ephemeral_node_id = ? AND n.status = 'ACTIVE' AND n.heartbeat_version = ? "
+  // Locks the node if it's still at the version and has a quorum of marks at it from the live voters
+  private static final String LOCK_FOR_DELETE_PREFIX_SQL =
+      "SELECT n.ephemeral_node_id FROM {node} n "
+          + "WHERE n.ephemeral_node_id = ? AND n.heartbeat_version = ? "
           + "AND (SELECT COUNT(*) FROM {mark} m "
           + "WHERE m.marked_node_id = n.ephemeral_node_id AND m.observed_version = ? "
           + "AND m.marker_node_id IN (";
-  private static final String EXPIRE_SUFFIX = ")) >= ?";
-  private static final String SELECT_EXPIRED_SQL =
-      "SELECT ephemeral_node_id, owner_entity_id, voting, heartbeat_version, expired_at, expired_by "
-          + "FROM {node} WHERE status = 'EXPIRED' AND expired_at < ? ORDER BY expired_at LIMIT ? FOR UPDATE";
+  private static final String LOCK_FOR_DELETE_SUFFIX = ")) >= ? FOR UPDATE";
+  private static final String DELETE_NODE_MARKS_SQL = "DELETE FROM {mark} WHERE marked_node_id = ?";
+  private static final String DELETE_NODE_SQL = "DELETE FROM {node} WHERE ephemeral_node_id = ?";
   private static final String DELETE_STALE_MARKS_SQL =
       "DELETE m FROM {mark} m "
           + "LEFT JOIN {node} n ON n.ephemeral_node_id = m.marked_node_id "
-          + "WHERE n.ephemeral_node_id IS NULL "
-          + "OR (n.status = 'ACTIVE' AND n.heartbeat_version <> m.observed_version)";
+          + "WHERE n.ephemeral_node_id IS NULL OR n.heartbeat_version <> m.observed_version";
 
   private final Pool pool;
   private final MySqlTables tables;
   private final String ensureEntitySql;
   private final String insertNodeSql;
   private final String heartbeatSql;
-  private final String readEphemeralNodeRecordsSql;
-  private final String readMarksSql;
+  private final String readEphemeralNodesSnapshotSql;
   private final String upsertMarkSql;
-  private final String expirePrefixSql;
-  private final String selectExpiredSql;
+  private final String lockForDeletePrefixSql;
+  private final String deleteNodeMarksSql;
+  private final String deleteNodeSql;
   private final String deleteStaleMarksSql;
 
   /** A store on the {@linkplain MySqlTables#DEFAULT default} tables. */
@@ -108,11 +111,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     this.ensureEntitySql = tables.render(ENSURE_ENTITY_SQL);
     this.insertNodeSql = tables.render(INSERT_NODE_SQL);
     this.heartbeatSql = tables.render(HEARTBEAT_SQL);
-    this.readEphemeralNodeRecordsSql = tables.render(READ_EPHEMERAL_NODE_RECORDS_SQL);
-    this.readMarksSql = tables.render(READ_MARKS_SQL);
+    this.readEphemeralNodesSnapshotSql = tables.render(READ_EPHEMERAL_NODES_SNAPSHOT_SQL);
     this.upsertMarkSql = tables.render(UPSERT_MARK_SQL);
-    this.expirePrefixSql = tables.render(EXPIRE_PREFIX_SQL);
-    this.selectExpiredSql = tables.render(SELECT_EXPIRED_SQL);
+    this.lockForDeletePrefixSql = tables.render(LOCK_FOR_DELETE_PREFIX_SQL);
+    this.deleteNodeMarksSql = tables.render(DELETE_NODE_MARKS_SQL);
+    this.deleteNodeSql = tables.render(DELETE_NODE_SQL);
     this.deleteStaleMarksSql = tables.render(DELETE_STALE_MARKS_SQL);
   }
 
@@ -169,50 +172,42 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   @Override
-  public CompletableFuture<List<EphemeralNodeRecord>> readEphemeralNodeRecords() {
-    return toCompletable(readEphemeralNodeRecordsVertx());
+  public CompletableFuture<EphemeralNodesSnapshot> readEphemeralNodesSnapshot() {
+    return toCompletable(readEphemeralNodesSnapshotVertx());
   }
 
-  private Future<List<EphemeralNodeRecord>> readEphemeralNodeRecordsVertx() {
-    return pool.query(readEphemeralNodeRecordsSql)
+  private Future<EphemeralNodesSnapshot> readEphemeralNodesSnapshotVertx() {
+    return pool.query(readEphemeralNodesSnapshotSql)
         .execute()
         .map(
             rows -> {
-              List<EphemeralNodeRecord> nodes = new ArrayList<>(rows.size());
+              // A record comes once per mark on it, or once with no mark
+              Map<String, EphemeralNodeRecord> records = new LinkedHashMap<>();
+              List<NodeMark> marks = new ArrayList<>();
               for (Row row : rows) {
-                nodes.add(
-                    new EphemeralNodeRecord(
-                        row.getString("ephemeral_node_id"),
-                        row.getString("owner_entity_id"),
-                        row.getInteger("voting") != 0,
-                        row.getLong("heartbeat_version"),
-                        fromDb(row.getLocalDateTime("last_heartbeat_at"))));
+                String nodeId = row.getString("ephemeral_node_id");
+                if (nodeId != null && !records.containsKey(nodeId)) {
+                  records.put(
+                      nodeId,
+                      new EphemeralNodeRecord(
+                          nodeId,
+                          row.getString("owner_entity_id"),
+                          row.getInteger("voting") != 0,
+                          row.getLong("heartbeat_version"),
+                          fromDb(row.getLocalDateTime("last_heartbeat_at"))));
+                }
+                String markedNodeId = row.getString("marked_node_id");
+                if (markedNodeId != null) {
+                  marks.add(
+                      new NodeMark(
+                          markedNodeId,
+                          row.getString("marker_node_id"),
+                          row.getLong("observed_version"),
+                          row.getLong("elapsed_ms"),
+                          fromDb(row.getLocalDateTime("marked_at"))));
+                }
               }
-              return nodes;
-            });
-  }
-
-  @Override
-  public CompletableFuture<List<NodeMark>> readMarks() {
-    return toCompletable(readMarksVertx());
-  }
-
-  private Future<List<NodeMark>> readMarksVertx() {
-    return pool.query(readMarksSql)
-        .execute()
-        .map(
-            rows -> {
-              List<NodeMark> marks = new ArrayList<>(rows.size());
-              for (Row row : rows) {
-                marks.add(
-                    new NodeMark(
-                        row.getString("marked_node_id"),
-                        row.getString("marker_node_id"),
-                        row.getLong("observed_version"),
-                        row.getLong("elapsed_ms"),
-                        fromDb(row.getLocalDateTime("marked_at"))));
-              }
-              return marks;
+              return new EphemeralNodesSnapshot(new ArrayList<>(records.values()), marks);
             });
   }
 
@@ -221,127 +216,89 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     return toCompletable(upsertMarksVertx(marks));
   }
 
+  /** One statement per mark, one after another; a mark that fails doesn't stop the others. */
   private Future<Void> upsertMarksVertx(List<NodeMark> marks) {
-    if (marks.isEmpty()) {
-      return Future.succeededFuture();
-    }
-    List<Tuple> batch = new ArrayList<>(marks.size());
+    List<Throwable> errors = new ArrayList<>();
+    Future<Void> upserts = Future.succeededFuture();
     for (NodeMark mark : marks) {
-      batch.add(
-          Tuple.of(
-              mark.markedNodeId(),
-              mark.markerNodeId(),
-              mark.observedVersion(),
-              mark.elapsedMs(),
-              toDb(mark.markedAt())));
+      upserts =
+          upserts.compose(
+              v ->
+                  upsertMarkVertx(mark)
+                      .otherwise(
+                          err -> {
+                            // A conflict is left for the next tick, which marks the node again
+                            if (!isConflict(err)) {
+                              errors.add(err);
+                            }
+                            return null;
+                          }));
     }
+    return upserts.compose(
+        v -> {
+          if (errors.isEmpty()) {
+            return Future.succeededFuture();
+          } else {
+            Exception failed =
+                new IllegalStateException(
+                    errors.size() + " of " + marks.size() + " marks weren't written", errors.get(0));
+            errors.subList(1, errors.size()).forEach(failed::addSuppressed);
+            return Future.failedFuture(failed);
+          }
+        });
+  }
+
+  private Future<Void> upsertMarkVertx(NodeMark mark) {
     return pool.preparedQuery(upsertMarkSql)
-        .executeBatch(batch)
-        .<Void>mapEmpty()
-        .recover(err -> isConflict(err) ? Future.succeededFuture() : Future.failedFuture(err));
+        .execute(
+            Tuple.of(
+                mark.markedNodeId(),
+                mark.markerNodeId(),
+                mark.observedVersion(),
+                mark.elapsedMs(),
+                toDb(mark.markedAt())))
+        .mapEmpty();
   }
 
   @Override
-  public CompletableFuture<Boolean> expire(ExpireRequest request, ExpiryHook<SqlConnection> hook) {
-    return toCompletable(expireVertx(request, hook));
+  public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<SqlConnection> hook) {
+    return toCompletable(deleteVertx(request, hook));
   }
 
-  private Future<Boolean> expireVertx(ExpireRequest request, ExpiryHook<SqlConnection> hook) {
+  private Future<Boolean> deleteVertx(DeleteRequest request, DeleteHook<SqlConnection> hook) {
     List<String> liveVoters = request.liveVoters();
     if (liveVoters.isEmpty()) {
       return Future.succeededFuture(false);
     }
-    String sql =
-        expirePrefixSql + String.join(", ", Collections.nCopies(liveVoters.size(), "?")) + EXPIRE_SUFFIX;
+    String lockSql =
+        lockForDeletePrefixSql
+            + String.join(", ", Collections.nCopies(liveVoters.size(), "?"))
+            + LOCK_FOR_DELETE_SUFFIX;
     EphemeralNodeRecord node = request.node();
-    Tuple params =
-        Tuple.of(
-            toDb(request.now()),
-            request.expiredBy(),
-            node.nodeId(),
-            node.heartbeatVersion(),
-            node.heartbeatVersion());
+    Tuple params = Tuple.of(node.nodeId(), node.heartbeatVersion(), node.heartbeatVersion());
     for (String voter : liveVoters) {
       params.addString(voter);
     }
     params.addInteger(request.quorum());
+    Tuple id = Tuple.of(node.nodeId());
 
     return pool.<Boolean>withTransaction(
             connection ->
                 connection
-                    .preparedQuery(sql)
+                    .preparedQuery(lockSql)
                     .execute(params)
                     .compose(
-                        rows ->
-                            rows.rowCount() == 1
-                                ? runHook(() -> hook.onExpired(connection, request.expiredNode())).map(true)
-                                : Future.succeededFuture(false)))
-        .recover(err -> isConflict(err) ? Future.succeededFuture(false) : Future.failedFuture(err));
-  }
-
-  @Override
-  public CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit, DeleteHook<SqlConnection> hook) {
-    return toCompletable(deleteExpiredVertx(expiredBefore, limit, hook));
-  }
-
-  private Future<Integer> deleteExpiredVertx(Instant expiredBefore, int limit, DeleteHook<SqlConnection> hook) {
-    // The nodes are locked in the transaction that deletes them, so each one's hook commits exactly once
-    return pool.<Integer>withTransaction(
-            connection ->
-                connection
-                    .preparedQuery(selectExpiredSql)
-                    .execute(Tuple.of(toDb(expiredBefore), limit))
-                    .compose(
                         rows -> {
-                          List<ExpiredNode> expired = new ArrayList<>(rows.size());
-                          for (Row row : rows) {
-                            expired.add(
-                                new ExpiredNode(
-                                    row.getString("ephemeral_node_id"),
-                                    row.getString("owner_entity_id"),
-                                    row.getInteger("voting") != 0,
-                                    row.getLong("heartbeat_version"),
-                                    fromDb(row.getLocalDateTime("expired_at")),
-                                    row.getString("expired_by")));
-                          }
-                          if (!expired.isEmpty()) {
-                            return deleteNodes(connection, expired, hook);
+                          if (rows.size() == 1) {
+                            return runHook(() -> hook.onDelete(connection, request.deletedNode()))
+                                .compose(v -> connection.preparedQuery(deleteNodeMarksSql).execute(id))
+                                .compose(v -> connection.preparedQuery(deleteNodeSql).execute(id))
+                                .map(true);
                           } else {
-                            return Future.succeededFuture(0);
+                            return Future.succeededFuture(false);
                           }
                         }))
-        .recover(err -> isConflict(err) ? Future.succeededFuture(0) : Future.failedFuture(err));
-  }
-
-  /** Runs the delete hook for each node, then deletes the nodes' marks and the nodes. */
-  private Future<Integer> deleteNodes(
-      SqlConnection connection, List<ExpiredNode> expired, DeleteHook<SqlConnection> hook) {
-    Future<Void> hooks = Future.succeededFuture();
-    List<Object> ids = new ArrayList<>(expired.size());
-    for (ExpiredNode node : expired) {
-      hooks = hooks.compose(v -> runHook(() -> hook.onDelete(connection, node)));
-      ids.add(node.nodeId());
-    }
-    String in = String.join(", ", Collections.nCopies(ids.size(), "?"));
-    Tuple idParams = Tuple.tuple(ids);
-    return hooks
-        .compose(
-            v ->
-                connection
-                    .preparedQuery(
-                        "DELETE FROM " + tables.render("{mark}") + " WHERE marked_node_id IN (" + in + ")")
-                    .execute(idParams))
-        .compose(
-            v ->
-                connection
-                    .preparedQuery(
-                        "DELETE FROM "
-                            + tables.render("{node}")
-                            + " WHERE status = 'EXPIRED' AND ephemeral_node_id IN ("
-                            + in
-                            + ")")
-                    .execute(idParams))
-        .map(deleted -> deleted.rowCount());
+        .recover(err -> isConflict(err) ? Future.succeededFuture(false) : Future.failedFuture(err));
   }
 
   @Override

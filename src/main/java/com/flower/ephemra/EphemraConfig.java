@@ -13,8 +13,6 @@ import java.time.Duration;
  *   <li>{@code safetyMargin}: an owner gives up a node after {@code N - safetyMargin} without a successful heartbeat
  *   <li>{@code minQuorum}: lower bound on the quorum, however few voting nodes are live
  *   <li>{@code timestampTolerance}: how far timestamps may disagree with the reference time before it's an anomaly
- *   <li>{@code tombstoneGrace}: how long {@code EXPIRED} rows are kept before they're deleted
- *   <li>{@code deleteBatchSize}: maximum number of expired nodes deleted per transaction
  *   <li>{@code wrapUpTimeout}: how long a lost node's {@link EphemeralNodeListener#onLost} wrap-up may take before
  *     a new node is established anyway
  * </ul>
@@ -28,8 +26,6 @@ public record EphemraConfig(
     Duration safetyMargin,
     int minQuorum,
     Duration timestampTolerance,
-    Duration tombstoneGrace,
-    int deleteBatchSize,
     Duration wrapUpTimeout) {
 
   public static final EphemraConfig DEFAULTS = builder().build();
@@ -40,7 +36,6 @@ public record EphemraConfig(
     requirePositive(tickInterval, "tickInterval");
     requirePositive(safetyMargin, "safetyMargin");
     requirePositive(timestampTolerance, "timestampTolerance");
-    requirePositive(tombstoneGrace, "tombstoneGrace");
     requirePositive(wrapUpTimeout, "wrapUpTimeout");
     if (safetyMargin.compareTo(expiryThreshold) >= 0) {
       throw new IllegalArgumentException("safetyMargin must be less than expiryThreshold");
@@ -52,9 +47,6 @@ public record EphemraConfig(
     }
     if (minQuorum < 1) {
       throw new IllegalArgumentException("minQuorum must be at least 1");
-    }
-    if (deleteBatchSize < 1) {
-      throw new IllegalArgumentException("deleteBatchSize must be at least 1");
     }
   }
 
@@ -84,8 +76,6 @@ public record EphemraConfig(
         .safetyMargin(safetyMargin)
         .minQuorum(minQuorum)
         .timestampTolerance(timestampTolerance)
-        .tombstoneGrace(tombstoneGrace)
-        .deleteBatchSize(deleteBatchSize)
         .wrapUpTimeout(wrapUpTimeout);
   }
 
@@ -102,8 +92,6 @@ public record EphemraConfig(
     private Duration safetyMargin = Duration.ofSeconds(3);
     private int minQuorum = 1;
     private Duration timestampTolerance = Duration.ofSeconds(30);
-    private Duration tombstoneGrace = Duration.ofSeconds(60);
-    private int deleteBatchSize = 100;
     private Duration wrapUpTimeout = Duration.ofSeconds(10);
 
     private Builder() {}
@@ -138,16 +126,6 @@ public record EphemraConfig(
       return this;
     }
 
-    public Builder tombstoneGrace(Duration value) {
-      tombstoneGrace = value;
-      return this;
-    }
-
-    public Builder deleteBatchSize(int value) {
-      deleteBatchSize = value;
-      return this;
-    }
-
     public Builder wrapUpTimeout(Duration value) {
       wrapUpTimeout = value;
       return this;
@@ -161,8 +139,6 @@ public record EphemraConfig(
           safetyMargin,
           minQuorum,
           timestampTolerance,
-          tombstoneGrace,
-          deleteBatchSize,
           wrapUpTimeout);
     }
   }

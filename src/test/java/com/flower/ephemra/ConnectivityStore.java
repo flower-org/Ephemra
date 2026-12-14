@@ -1,8 +1,8 @@
 package com.flower.ephemra;
 
-import com.flower.ephemra.store.EphemeralNodeRecord;
+import com.flower.ephemra.store.DeleteRequest;
+import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.EphemraStore;
-import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -76,13 +76,8 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<List<EphemeralNodeRecord>> readEphemeralNodeRecords() {
-    return connected && !hang ? delegate.readEphemeralNodeRecords() : unavailable();
-  }
-
-  @Override
-  public CompletableFuture<List<NodeMark>> readMarks() {
-    return connected && !hang ? delegate.readMarks() : unavailable();
+  public CompletableFuture<EphemeralNodesSnapshot> readEphemeralNodesSnapshot() {
+    return connected && !hang ? delegate.readEphemeralNodesSnapshot() : unavailable();
   }
 
   @Override
@@ -91,13 +86,8 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<Boolean> expire(ExpireRequest request, ExpiryHook<TX> hook) {
-    return connected && !hang ? delegate.expire(request, hook) : unavailable();
-  }
-
-  @Override
-  public CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit, DeleteHook<TX> hook) {
-    return connected && !hang ? delegate.deleteExpired(expiredBefore, limit, hook) : unavailable();
+  public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<TX> hook) {
+    return connected && !hang ? delegate.delete(request, hook) : unavailable();
   }
 
   @Override

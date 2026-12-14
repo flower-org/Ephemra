@@ -32,7 +32,7 @@ public interface EphemeralNode {
 
   /**
    * Stops this node: if an instance is established, the listener is told it's {@link LossReason#CLOSED lost}. The
-   * row is left in the database for voting nodes to expire.
+   * row is left in the database for voting nodes to delete.
    *
    * @return completes once the node has stopped, after the listener's wrap-up
    */

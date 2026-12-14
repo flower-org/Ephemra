@@ -6,7 +6,7 @@ notes in `Expired nodes removal protocol.pdf`; decisions not present in the note
 
 Ephemra provides ZooKeeper-style **ephemeral nodes** on top of MySQL, either a single server or a Galera
 cluster. An ephemeral node exists only while its owner keeps it alive with heartbeats. When the owner stops
-heartbeating, the **voting nodes** agree that the node has expired, run any expiry logic, and delete it.
+heartbeating, the **voting nodes** agree that the node is dead and delete it, running any logic you attach.
 
 The point is to get session-bound liveness (membership, locks, leader election, "who is online") from a
 database you already run, without operating ZooKeeper or etcd.
@@ -19,15 +19,16 @@ and talks to the database through the Vert.x reactive MySQL client; see
 
 - Ephemeral nodes that disappear when their owner stops heartbeating.
 - No single voter decides expiry: a **quorum** of live voting nodes must agree.
-- Expiry is a single, race-free transition; heartbeats can't revive an expired node.
-- Expiry can trigger custom logic exactly once (e.g. an entity status change).
+- Deleting a dead node is a single, race-free transaction; heartbeats can't revive a deleted node.
+- Deleting a node can trigger custom logic exactly once (e.g. an entity status change, or deleting your rows
+  that reference it).
 - The same protocol works on a single MySQL server and on a Galera cluster.
 - Anomalies (clock skew, false expiry, inconsistent marks) are detected and reported, not silently ignored.
 - Fully non-blocking: no thread ever waits on I/O or sleeps.
 
 ## Non-goals (for now)
 
-- Hierarchical paths, sequential nodes, and watches. Callers poll or use expiry hooks.
+- Hierarchical paths, sequential nodes, and watches. Callers poll or use delete hooks.
 - Sub-second failure detection. Expiry takes seconds by design.
 - Replacing the database's own HA. Ephemra relies on MySQL/Galera for durability and write ordering.
 
@@ -38,11 +39,11 @@ and talks to the database through the Vert.x reactive MySQL client; see
 | **Entity** | The owner identity of nodes (`EphemeralEntity`), e.g. a process or a service instance. May be long-lived ("or not so ephemeral"); only its nodes are ephemeral. |
 | **Ephemeral node** | A node kept alive by heartbeats until it's closed (`EphemeralNode`). Every node is created the same way, and is either voting or non-voting. |
 | **Instance** | One row of a node, with its own id. When an instance is lost, the node continues with a new one. |
-| **Voting node** | A node that also runs an expiry sweep: it marks other nodes that stopped heartbeating, and expires them once a quorum agrees. Each voting node has one vote; an entity may have any number of them. |
+| **Voting node** | A node that also runs an expiry sweep: it marks other nodes that stopped heartbeating, and deletes them once a quorum agrees. Each voting node has one vote; an entity may have any number of them. |
 | **Live voter** | A voting node that the *observing* voting node has seen heartbeat within the last `N` seconds. Each voter keeps its own view; there's no shared "live" flag. |
 | **Heartbeat** | An update proving a node's instance is still alive. |
 | **Mark** | One voting node's vote that a node has been without a heartbeat for at least `N` seconds (`EphemeralNodeMark`). |
-| **Quorum** | The number of matching marks required before a node may be expired. |
+| **Quorum** | The number of matching marks required before a node may be deleted. |
 | **Reference time** | The "precise time signal" (сигнал точного времени) that timestamps are checked against. |
 
 ## Data model
@@ -69,11 +70,7 @@ CREATE TABLE ephemeral_node (
   voting             BOOLEAN     NOT NULL,          -- whether the node votes
   heartbeat_version  BIGINT      NOT NULL,          -- incremented by every heartbeat
   last_heartbeat_at  DATETIME(3) NOT NULL,          -- UTC, owner's reference time; diagnostics only
-  status             ENUM('ACTIVE', 'EXPIRED') NOT NULL,
-  expired_at         DATETIME(3) NULL,
-  expired_by         VARCHAR(64) NULL,              -- voting node that performed the transition
-  KEY idx_owner (owner_entity_id),
-  KEY idx_status (status, expired_at)
+  KEY idx_owner (owner_entity_id)
 ) ENGINE = InnoDB;
 
 CREATE TABLE ephemeral_node_mark (
@@ -91,10 +88,12 @@ Notes:
 - Ids are client-generated (e.g. UUIDs), so nothing depends on `AUTO_INCREMENT` behaviour under Galera.
 - All tables are InnoDB with primary keys, as Galera requires.
 - `DATETIME(3)` in UTC avoids `TIMESTAMP` time-zone conversion and the 2038 limit.
-- Foreign keys are optional. Deletion is done explicitly (see [Delete](#4-delete)) so it doesn't depend on
-  cascade behaviour.
+- A node exists while its row does: there's no status column. Voting nodes delete a dead node's row (see
+  [Delete](#3-delete)).
+- Foreign keys are optional. Deletion is done explicitly, with a delete hook for your references, so it doesn't
+  depend on cascade behaviour.
 - Table names are configurable (`MySqlTables`), so independent groups of ephemeral nodes can share a database,
-  each in its own three tables. Voting nodes only see, vote on and expire nodes in their own tables. The names
+  each in its own three tables. Voting nodes only see, vote on and delete nodes in their own tables. The names
   above are the defaults.
 - SQL in this doc uses `:name` placeholders for readability. The implementation uses `?` placeholders with a
   Vert.x `Tuple`, and expands lists such as `:liveVoters` into one `?` per element.
@@ -106,29 +105,29 @@ Notes:
 A node is kept alive for as long as it isn't closed, as a sequence of **instances**, each a row with a new
 id. This is the same for voting and non-voting nodes:
 
-1. **Create**: insert an instance with a new id, `status = ACTIVE`, `heartbeat_version = 0`.
+1. **Create**: insert an instance with a new id, `heartbeat_version = 0`.
 2. **Heartbeat** every `H` seconds:
 
    ```sql
    UPDATE ephemeral_node
       SET heartbeat_version = heartbeat_version + 1,
           last_heartbeat_at = :now
-    WHERE ephemeral_node_id = :id AND status = 'ACTIVE';
+    WHERE ephemeral_node_id = :id;
    ```
 
-   If this updates 0 rows, there's no `ACTIVE` row with the instance's id: it's **lost** (and an anomaly, if the
-   node believed itself healthy).
+   If this updates 0 rows, there's no row with the instance's id: it's **lost** (and an anomaly, if the node
+   believed itself healthy).
 3. **Local loss deadline**: if no heartbeat completes for `N - safetyMargin` seconds, measured on the node's
    monotonic clock from when it *sent* its last successful heartbeat, the instance is lost, even if the
    database is unreachable. Voting nodes can't start measuring before that heartbeat committed, so this keeps
-   a node from relying on an instance that voters may already have expired.
+   a node from relying on an instance that voters may already have deleted.
 4. **Lost means gone**: on any loss, the node's listener is told (`EphemeralNodeListener.onLost`), and stops
    acting on anything the node represented (lock, leadership, membership). The node waits for that wrap-up,
    at most `wrapUpTimeout`, and then starts again at step 1 with a **new** instance. A lost instance is
-   never revived, since voters may already have acted on its expiry, and the old and new instances' logic
+   never revived, since voters may already have deleted it, and the old and new instances' logic
    never overlap.
 5. **Failed attempts**: if creating an instance fails, or doesn't complete within `N - safetyMargin`, it's
-   lost too. It may still have been inserted, in which case voters expire it. The node retries with a new
+   lost too. It may still have been inserted, in which case voters delete it. The node retries with a new
    instance after `H`, doubling up to `N`, until it succeeds or the node is closed.
 
 Only closing ends this. For each instance the listener sees `onEstablished`, then `onLost`, in that order;
@@ -146,15 +145,15 @@ established, voting as that instance:
 - **One node, one vote**: voters are identified by node (instance) id, not by entity. An entity can run any
   number of voting nodes, and each counts.
 - **Liveness is local**: each voting node decides which other voting nodes are live by watching them in its own
-  stall map (see [Mark](#1-mark)). A voter is live in that view while it's `ACTIVE` and its version has changed
+  stall map (see [Mark](#1-mark)). A voter is live in that view while its row exists and its version has changed
   within the last `N` seconds. A voter seen for the first time counts as live until `N` passes without an
   update. A voter always counts itself as live.
-- **Dead voters are voted out** like any node: marked, expired and deleted by the live voters.
-- **Instance loss**: when a voting node's instance is lost, its sweep stops marking and expiring
+- **Dead voters are voted out** like any node: marked and deleted by the live voters.
+- **Instance loss**: when a voting node's instance is lost, its sweep stops marking and deleting
   immediately, because the others already count it as dead. It clears its stall map, and resumes as the new
   instance once one is established.
-- **No voting nodes, no expiry**: non-voting nodes only keep themselves alive. If no voting node runs, stalled
-  nodes stay `ACTIVE` until one does.
+- **No voting nodes, no deletes**: non-voting nodes only keep themselves alive. If no voting node runs, stalled
+  nodes stay until one does.
 
 ### Expiry sweep
 
@@ -164,8 +163,10 @@ Every voting node runs the following on every tick (interval `T`). This is the p
 
 Mark ephemeral nodes that have gone `N` seconds without activity.
 
-- Read `(ephemeral_node_id, owner_entity_id, voting, heartbeat_version)` of all `ACTIVE` nodes; every node but
-  the voter itself is observed, whoever owns it.
+- Read, in one statement and so from one snapshot, `(ephemeral_node_id, owner_entity_id, voting,
+  heartbeat_version)` of all nodes, and all marks: the nodes left-joined to their marks, plus, with
+  `UNION ALL`, the marks on nodes that no longer exist. Every node but the voter itself is observed, whoever owns
+  it.
 - Keep an in-memory map `node → (version, firstSeenMonotonic)`. When the version changes, reset the entry.
 - If a node's version has stayed the same for `elapsed ≥ N` on the voter's **monotonic** clock, upsert a
   mark `(node, self, observed_version = version, elapsed_ms, marked_at)`.
@@ -173,11 +174,11 @@ Mark ephemeral nodes that have gone `N` seconds without activity.
 The same stall map gives the voter its view of which voting nodes are live (see [Voting nodes](#voting-nodes)).
 
 Elapsed time is measured locally, so wall-clock skew between voters and database servers doesn't affect the
-decision. A voter's new instance starts with an empty map and measures again, which can only delay expiry.
+decision. A voter's new instance starts with an empty map and measures again, which can only delay deletes.
 
 #### 2. Check
 
-A node is expired only if:
+A node is deleted only if:
 
 - **A quorum agrees**: at least `Q` marks exist whose `observed_version` equals the node's **current**
   `heartbeat_version`, from markers that the checking voter sees as live, excluding the node itself. A
@@ -189,7 +190,7 @@ A node is expired only if:
     `timestampTolerance`. A marker that claims a longer stall than its own timestamp allows has a broken
     clock or a bug.
 
-  A violation is an anomaly. It is reported and blocks expiry of that node until the timestamps change.
+  A violation is an anomaly. It is reported and blocks deleting that node until the timestamps change.
 
 **Quorum**: a majority of the voting nodes the checking voter currently sees as live, itself included and the
 node being checked excluded, but never below `minQuorum`:
@@ -199,63 +200,51 @@ L = |live voters in this voter's view, minus the node being checked|
 Q = max(minQuorum, floor(L / 2) + 1)
 ```
 
-If `Q > L`, the node can't be expired from this voter's view.
+If `Q > L`, the node can't be deleted from this voter's view.
 
 Because liveness is a local view, voters that die drop out of `L` once they stop updating for `N`. After a
 mass failure the survivors can still reach quorum and vote the dead ones out. `minQuorum` sets how many voters
 must agree no matter how small the live set gets. The default of 1 lets a lone surviving voter clean up;
 raising it trades that availability for protection against a single faulty voter.
 
-The quorum guards against a faulty voter (bug, stalled reads) expiring healthy nodes while other voters are
+The quorum guards against a faulty voter (bug, stalled reads) deleting healthy nodes while other voters are
 running. Votes count per node: an entity running several voting nodes has several votes.
 
-#### 3. Mark expired
+#### 3. Delete
 
-Transition the node to `EXPIRED` with a single conditional update, so it can't race with heartbeats or with
-other voters (`:liveVoters` is the checking voter's view, excluding the node itself):
+Delete each node that passed Check, in a transaction of its own, combined with the logic of the delete hook that
+frees its resources. The node is locked only if it's still at the version the marks are for, with a quorum of
+marks from voters the checking voter sees as live (`:liveVoters`, excluding the node itself), so the delete can't
+race with heartbeats or with other voters:
 
 ```sql
-UPDATE ephemeral_node n
-   SET n.status = 'EXPIRED', n.expired_at = :now, n.expired_by = :self
+SELECT n.ephemeral_node_id FROM ephemeral_node n
  WHERE n.ephemeral_node_id = :id
-   AND n.status = 'ACTIVE'
    AND n.heartbeat_version = :observedVersion
    AND (SELECT COUNT(*) FROM ephemeral_node_mark m
          WHERE m.marked_node_id = n.ephemeral_node_id
            AND m.observed_version = :observedVersion
-           AND m.marker_node_id IN (:liveVoters)) >= :quorum;
+           AND m.marker_node_id IN (:liveVoters)) >= :quorum
+   FOR UPDATE;
+-- if it matched: the delete hook (see Delete hooks), then
+DELETE FROM ephemeral_node_mark WHERE marked_node_id = :id;
+DELETE FROM ephemeral_node WHERE ephemeral_node_id = :id;
 ```
 
-- Exactly one voter gets `1 row affected`. That voter runs the **expiry hooks in the same transaction**, so
-  expiry logic (e.g. setting the owner entity's `status`) commits atomically with the transition and runs
-  exactly once.
-- Everyone else gets `0 rows` (or a Galera certification conflict, see below) and moves on.
-- Once `EXPIRED`, the node's heartbeat no longer matches (`status = 'ACTIVE'`), so a late heartbeat can't
-  revive the node.
+- Exactly one voter locks and deletes the node. The **delete hook runs in the same transaction**, so its logic
+  (e.g. setting the owner entity's `status`, deleting your rows that reference the node) commits atomically with
+  the delete and runs exactly once.
+- Everyone else matches no row (the node is gone, or it heartbeated) or gets a Galera certification conflict
+  (see below), and moves on.
+- A heartbeat either commits first, changing the version so the delete matches nothing, or waits for the
+  delete's lock and then matches no row. A deleted node can't be revived.
+- A node that can't be deleted (a conflict, or a failing hook) doesn't stop the others, and is tried again on a
+  later tick.
 
 Hooks must be short. Long-running work should be queued from the hook, not executed inside the transaction.
 
-#### 4. Delete
-
-Delete `EXPIRED` nodes whose `expired_at` is older than `tombstoneGrace`, together with all references, in one
-transaction per batch:
-
-```sql
-SELECT ephemeral_node_id, ... FROM ephemeral_node
- WHERE status = 'EXPIRED' AND expired_at < :graceStart ORDER BY expired_at LIMIT :batch FOR UPDATE;
--- the delete hook, for each node: your references to it (see Delete hooks)
-DELETE FROM ephemeral_node_mark WHERE marked_node_id IN (:ids);
-DELETE FROM ephemeral_node WHERE ephemeral_node_id IN (:ids) AND status = 'EXPIRED';
-```
-
-Any voter may run it: the nodes are locked by the transaction that deletes them, so each one is deleted, and
-its delete hook committed, exactly once. On Galera, concurrent deletes on different nodes conflict at
-certification, and the loser rolls back. Batches keep transactions small. The tombstone
-period lets a node tell "I was expired" from "I never existed", and gives operators time to inspect
-recent expirations.
-
-Marks whose `observed_version` no longer matches their node are stale. They are ignored by Check and are
-garbage-collected in the same step.
+Marks whose `observed_version` no longer matches their node, or whose node no longer exists, are stale. They are
+ignored by Check, and deleted at the end of a tick whose read found some.
 
 ## Anomaly reporting
 
@@ -266,54 +255,38 @@ The notes list three anomalies. Each is reported through a callback and logged; 
 | A timestamp is in the future relative to the reference time by more than ±30 s | `FUTURE_TIMESTAMP` | Any voter reading `last_heartbeat_at` or `marked_at` | Clock skew on the node or marker |
 | A mark doesn't match the reference time signal for delete/expire | `MARK_TIME_MISMATCH` | Check step | Marker clock skew or a buggy/stalled marker |
 | "Someone marked me expired, but I'm OK" | `MARKED_WHILE_HEALTHY` | A voting node: marks exist at its own current version while it heartbeats fine | A slow or faulty marker |
-| ... and its heartbeat matches no `ACTIVE` row | `EXPIRED_WHILE_HEALTHY` | Any node: heartbeat updates 0 rows before its local loss deadline | False expiry: monotonic clock drift, a voter bug, or someone else deleting rows |
+| ... and its heartbeat matches no row | `EXPIRED_WHILE_HEALTHY` | Any node: heartbeat updates 0 rows before its local loss deadline | False expiry: monotonic clock drift, a voter bug, or someone else deleting rows |
 
 `Anomaly.suspectNodeId` names the node whose clock or behaviour is suspect. Each anomaly is reported once per
 node, anomaly type and suspect, not on every tick.
 
-## Expiry hooks
-
-When one or more ephemeral nodes expire, Ephemra can run your logic. The typical case is an entity
-status change, such as marking an entity `OFFLINE` when its last node expires. Hooks:
-
-- are set on voting nodes, and run in the transaction that performs the `ACTIVE → EXPIRED` transition, on
-  the voter that won it; voting nodes of one store should use the same hook;
-- receive the transaction's `SqlConnection` and the expired node with its owner entity;
-- may read and write other tables in the same database, asynchronously, through that connection;
-- return a future and must never block (see [Callbacks](#callbacks)).
-
-```java
-CompletableFuture<Void> onExpired(SqlConnection tx, ExpiredNode node);
-```
-
-Because the transition and the hook commit together, a hook never runs for a node that didn't expire, and
-never runs twice. If the hook's future fails, the whole transaction rolls back: the node stays `ACTIVE` and
-the next tick tries again.
-
-An expired node doesn't mean its entity is gone. A node gives an instance up locally before voters expire
-it and starts anew, and the entity may own other nodes, so it may already have another `ACTIVE` node. A hook that changes
-an entity's status should check that within the transaction, e.g. `UPDATE ephemeral_entity SET status =
-'OFFLINE' WHERE ephemeral_entity_id = ? AND NOT EXISTS (SELECT 1 FROM ephemeral_node WHERE owner_entity_id =
-? AND status = 'ACTIVE')`.
-
 ## Delete hooks
 
-Your tables may reference ephemeral nodes, in ways that differ per application. A delete hook deletes those
-references when Ephemra deletes the node. Delete hooks:
+When voting nodes delete a node they judged dead, Ephemra can run your logic. Typical cases are an entity status
+change, such as marking an entity `OFFLINE` when its last node is deleted, and deleting the rows of your tables
+that reference the node, which differ per application. Delete hooks:
 
 - are set on voting nodes, and run in the transaction that deletes the node, on the voter that deletes it,
   before the node's row is deleted, so references can be deleted first, also under foreign keys without
   `ON DELETE CASCADE`; voting nodes of one store should use the same hook;
-- receive the transaction's `SqlConnection` and the expired node (`ExpiredNode`, as for expiry hooks);
-- return a future and must never block.
+- receive the transaction's `SqlConnection` and the node being deleted (`DeletedNode`), with its owner entity;
+- may read and write other tables in the same database, asynchronously, through that connection;
+- return a future and must never block (see [Callbacks](#callbacks)).
 
 ```java
-CompletableFuture<Void> onDelete(SqlConnection tx, ExpiredNode node);
+CompletableFuture<Void> onDelete(SqlConnection tx, DeletedNode node);
 ```
 
-Each node's hook commits with its delete, exactly once. If a hook's future fails, the batch's transaction
-rolls back: its nodes stay `EXPIRED` and the next tick tries again. References can also be removed with
-`ON DELETE CASCADE` foreign keys, without a hook, or already at expiry, in the expiry hook.
+Because the delete and the hook commit together, in a transaction of that node only, a hook never runs for a
+node that wasn't deleted, and never runs twice. If the hook's future fails, that node's transaction rolls back:
+the node stays and the next tick tries again, while other nodes are still deleted. References can also be
+removed with `ON DELETE CASCADE` foreign keys, without a hook.
+
+A deleted node doesn't mean its entity is gone. A node gives an instance up locally before voters delete it and
+starts anew, and the entity may own other nodes, so it may already have another node. A hook that changes an
+entity's status should check that within the transaction, e.g. `UPDATE ephemeral_entity SET status = 'OFFLINE'
+WHERE ephemeral_entity_id = ? AND NOT EXISTS (SELECT 1 FROM ephemeral_node WHERE owner_entity_id = ? AND
+ephemeral_node_id <> ?)`, passing the deleted node's id last: its row still exists while the hook runs.
 
 ## Loss hooks
 
@@ -329,8 +302,8 @@ the listener and runs the loss hook together, and waits for both, at most `wrapU
 establishing a new instance. A failed hook rolls its transaction back, and is logged, not retried.
 
 A loss hook is best effort. An instance is often lost because the database is unreachable (`ABANDON`), and then
-the hook fails or times out. Cleanup that must happen belongs in an expiry or a delete hook, which voting nodes
-run when they expire and delete the instance's row.
+the hook fails or times out. Cleanup that must happen belongs in a delete hook, which voting nodes run when they
+delete the instance's row.
 
 ## Single server vs Galera
 
@@ -339,30 +312,32 @@ The protocol is the same on both. What differs is how the database behaves under
 ### Single MySQL server
 
 - One clock and one serialization point. The conditional update is trivially race-free.
-- The server is a single point of failure. While it is down, no heartbeats succeed and nothing expires.
+- The server is a single point of failure. While it is down, no heartbeats succeed and nothing is deleted.
   Nodes still apply their local loss deadline.
 
 ### Galera cluster
 
 - **Write anywhere, certify at commit.** Concurrent conflicting writes from different Galera nodes, such as
-  two voters expiring the same node, are resolved at certification: one commits and the others fail with a
+  two voters deleting the same node, are resolved at certification: one commits and the others fail with a
   deadlock error (`ER_LOCK_DEADLOCK`, 1213). Ephemra treats that as "someone else won"; the next tick
   re-reads and sees 0 matching rows.
 - **Stale reads.** Galera applies replicated write-sets asynchronously, so a read on one node can briefly miss
-  a heartbeat committed on another. The version-guarded update keeps this safe: the expire either sees the new
-  version and matches 0 rows, or conflicts with the heartbeat write-set and is aborted. To reduce false marks,
+  a heartbeat committed on another. The version-guarded delete keeps this safe: it either sees the new
+  version and matches no row, or conflicts with the heartbeat write-set and is aborted. To reduce false marks,
   Check reads should use `wsrep_sync_wait` (causal reads).
 - **Primary component.** Galera nodes outside the primary component reject queries. Ephemeral nodes connected to
-  them stop heartbeating, and voters among them stop marking. The majority side expires them after `N`; they
+  them stop heartbeating, and voters among them stop marking. The majority side deletes them after `N`; they
   have already given their instances up through their local loss deadline.
-- **No cluster-wide row locks.** `SELECT … FOR UPDATE` locks only on the local node. Correctness therefore
-  relies on conditional updates and certification, never on pessimistic locks.
+- **No cluster-wide row locks.** The delete's `SELECT … FOR UPDATE` locks only on the local node. Two voters
+  deleting the same node through different database nodes can both lock it and run their hooks; certification
+  then fails one of them at commit, rolling its hook back too. So a hook still commits exactly once.
 - **Clocks per node.** `NOW()` is evaluated on whichever Galera node runs the statement. Ephemra doesn't use
   database time for liveness decisions; timestamps are for diagnostics and anomaly checks only.
-- **Small transactions.** Galera handles large write-sets poorly, so Delete runs in batches.
+- **Small transactions.** Galera handles large write-sets poorly; each node is deleted in a transaction of its
+  own.
 
 The protocol's quorum and Galera's quorum are separate. Galera's quorum decides which database nodes accept
-writes; Ephemra's quorum decides which voting nodes must agree before a node expires.
+writes; Ephemra's quorum decides which voting nodes must agree before a node is deleted.
 
 ## Implementation on Flower
 
@@ -408,8 +383,9 @@ future is a bug, and fails the Flow.
 - `WAIT` is `FlowEventBus.next(T)` on the Flow's `@EventBus`, with two futures registered: the instance's
   loss, and the close signal. So the sweep pauses for `T` between ticks, but wakes immediately when the
   instance is lost (stop voting, clear the stall map, back to `AWAIT_INSTANCE`) or on close.
-- `READ`'s Transit Function runs Mark and Check on the stall map. `EXPIRE` loops over the candidates, one
-  conditional `UPDATE` per iteration, and stops early if the instance is lost meanwhile.
+- `READ`'s Transit Function runs Mark and Check on the stall map. `DELETE` loops over the candidates, one
+  conditional delete transaction per iteration, and stops early if the instance is lost meanwhile.
+  `DELETE_STALE_MARKS` ends a tick whose read found stale marks.
 
 `Ephemra.registerFlows(engine)` registers both Flows before `engine.initialize()`, which validates them
 along with your own Flows.
@@ -442,7 +418,9 @@ The diagrams in [flows/](flows/) are generated by Flower from the Flows' annotat
 
 ### Database access
 
-- Mark upserts from one tick are sent together with `executeBatch`.
+- A tick reads nodes and marks with one query, so they come from one snapshot.
+- Mark upserts are sent one by one, each committing on its own. One that fails doesn't stop the others or the
+  tick; the next tick doesn't find the mark and writes it again.
 - The same few statements run on every tick, so callers should enable prepared-statement caching
   (`MySQLConnectOptions.setCachePreparedStatements(true)`).
 - On Galera, `wsrep_sync_wait` is a session variable. It is set on every pooled connection when the connection
@@ -454,9 +432,8 @@ The diagrams in [flows/](flows/) are generated by Flower from the Flows' annotat
 
 ### Callbacks
 
-- Hooks run inside a transaction and return a future: expiry hooks in the expire transaction, delete hooks in
-  the delete transaction, and loss hooks in one of their own (see [Expiry hooks](#expiry-hooks),
-  [Delete hooks](#delete-hooks) and [Loss hooks](#loss-hooks)). With `MySqlEphemraStore` they run on the
+- Hooks run inside a transaction and return a future: delete hooks in the delete transaction, and loss hooks in
+  one of their own (see [Delete hooks](#delete-hooks) and [Loss hooks](#loss-hooks)). With `MySqlEphemraStore` they run on the
   transaction's Vert.x context. Blocking or long-running work must not run inside a hook; start it after the
   commit or queue it.
 - Anomaly and `EphemeralNodeListener` callbacks run on a Flower thread and must not block.
@@ -465,8 +442,8 @@ The diagrams in [flows/](flows/) are generated by Flower from the Flows' annotat
 
 | Package | Contents |
 |---------|----------|
-| `com.flower.ephemra` | The API: `Ephemra` (`registerFlows`, and the `node(...)` builder), `EphemeralNode`, `EphemeralNodeListener`, `LossReason`, `EphemraConfig`, `ExpiryHook`, `ExpiredNode`, `DeleteHook`, `LossHook`, `LostNode`, `Anomaly`. |
-| `com.flower.ephemra.store` | The storage SPI: `EphemraStore`, and the rows and requests it exchanges (`EphemeralNodeRecord`, `NodeMark`, `ExpireRequest`). |
+| `com.flower.ephemra` | The API: `Ephemra` (`registerFlows`, and the `node(...)` builder), `EphemeralNode`, `EphemeralNodeListener`, `LossReason`, `EphemraConfig`, `DeleteHook`, `DeletedNode`, `LossHook`, `LostNode`, `Anomaly`. |
+| `com.flower.ephemra.store` | The storage SPI: `EphemraStore`, and the rows and requests it exchanges (`EphemeralNodeRecord`, `EphemeralNodesSnapshot`, `NodeMark`, `DeleteRequest`). |
 | `com.flower.ephemra.mysql` | `MySqlEphemraStore`, the SQL from this doc, `MySqlTables` (configurable, validated table names, and the schema's `CREATE TABLE` statements for them), and `ephemra-schema.sql`. The only package that uses Vert.x. Ephemra doesn't create tables itself. |
 | `com.flower.ephemra.flow` | Internals: `HeartbeatFlow`, `ExpirySweepFlow`, `EphemeralNodesObservationState` (stall map, Mark/Check logic without I/O), `NodeRuntime` (one node: the `EphemeralNode` implementation and the state its Flows share) and `EphemeralNodeInstance`. Some are public so that `Ephemra` can run them; they aren't API. |
 
@@ -486,12 +463,10 @@ against a real database when `EPHEMRA_MYSQL_HOST` is set; see the README.
 |---------|-----------------------|---------|---------|
 | `H` | `heartbeatInterval` | Pause between a node's heartbeats | 3 s |
 | `N` | `expiryThreshold` | Stall time before a voter marks a node, or stops counting a voting node as live | 10 s (≥ 3 × `H`) |
-| `T` | `tickInterval` | Pause between a voting node's Mark/Check/Expire/Delete ticks | 2 s (≤ `H`) |
+| `T` | `tickInterval` | Pause between a voting node's Mark/Check/Delete ticks | 2 s (≤ `H`) |
 | | `safetyMargin` | A node gives an instance up this much earlier than `N` | 3 s |
 | | `minQuorum` | Lower bound on `Q` | 1 |
 | | `timestampTolerance` | Allowed timestamp disagreement before an anomaly | 30 s |
-| | `tombstoneGrace` | How long `EXPIRED` rows are kept before Delete | 60 s |
-| | `deleteBatchSize` | Maximum expired nodes deleted per transaction | 100 |
 | | `wrapUpTimeout` | How long `onLost`'s wrap-up may take before a new instance is established anyway | 10 s |
 
 Failed attempts to establish an instance are retried after `H`, doubling up to `N`
@@ -506,30 +481,29 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 
 | Scenario | Outcome |
 |----------|---------|
-| A process crashes | Its nodes' versions stop changing; after `N`, voters mark them; once `Q` marks match, one voter expires each and runs the hook. |
-| A process pauses (GC, VM freeze) longer than `N` | Its instances are expired; on resume their local deadlines have passed, so each node reports a loss and establishes a new instance. |
+| A process crashes | Its nodes' versions stop changing; after `N`, voters mark them; once `Q` marks match, one voter deletes each and runs the hook. |
+| A process pauses (GC, VM freeze) longer than `N` | Its instances are deleted; on resume their local deadlines have passed, so each node reports a loss and establishes a new instance. |
 | A node can't reach the database | It reports its instance lost at its local deadline, retries establishing new ones with backoff, and succeeds once the database is back. |
-| Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is expired by voters. |
-| A node heartbeats while being expired | Either the heartbeat commits first (version changes, expire matches 0 rows) or the expire commits first (heartbeat matches 0 rows). Never both. |
+| Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is deleted by voters. |
+| A node heartbeats while being deleted | Either the heartbeat commits first (version changes, the delete matches no row) or the delete commits first (the heartbeat matches no row). Never both. |
 | One voter has a fast clock or a bug | It marks early, but can't reach `Q` alone while other voters are live. Mark/timestamp disagreements are reported. |
-| Two voters expire the same node | One commits; the other gets 0 rows or a Galera certification conflict. Hooks run once. |
-| A voter's instance is lost | Its sweep stops marking and expiring, clears its stall map, and votes as the new instance once established. |
-| A node is closed | Its listener is told it's lost (`CLOSED`); the row is left for voters to expire. |
-| Galera partition | Minority side can't write; majority side expires the minority's nodes after `N`. |
+| Two voters delete the same node | One commits; the other matches no row or gets a Galera certification conflict. Hooks commit once. |
+| A voter's instance is lost | Its sweep stops marking and deleting, clears its stall map, and votes as the new instance once established. |
+| A node is closed | Its listener is told it's lost (`CLOSED`); the row is left for voters to delete. |
+| Galera partition | Minority side can't write; majority side deletes the minority's nodes after `N`. |
 | Many voters die at once | Dead voters drop out of each survivor's live set after `N`, so the survivors can still reach quorum, down to `minQuorum`. |
-| No voting node runs | Nothing is expired until one does. |
+| No voting node runs | Nothing is deleted until one does. |
 
 ## Open questions
 
 1. **Reference time.** What is the "precise time signal" (сигнал точного времени): NTP-synchronized host
    clocks, the time of one designated database node, or something external? This doc uses it only for
    anomaly checks, not for liveness.
-2. **Should timestamp anomalies block expiry** (proposed) or only be reported?
-3. **Named nodes.** Locks and leader election need unique names. A tombstone would block re-creating the same
-   name until Delete runs. Should names live in a separate unique table, or should Delete for named nodes be
-   immediate?
+2. **Should timestamp anomalies block deletes** (proposed) or only be reported?
+3. **Named nodes.** Locks and leader election need unique names. A dead node's row blocks re-creating the same
+   name until voters delete it, `N` after its last heartbeat. Should names live in a separate unique table?
 4. **References.** Answered: your tables' references to ephemeral nodes are deleted by a delete hook (see
    [Delete hooks](#delete-hooks)), or by `ON DELETE CASCADE` foreign keys.
 5. **Anomaly sink.** Log and callback only, or also an `ephemeral_anomaly` table so all nodes can see them?
-6. **Scale.** Every voting node reads all `ACTIVE` nodes every tick (`voters × nodes` row reads per tick). Is
+6. **Scale.** Every voting node reads all nodes every tick (`voters × nodes` row reads per tick). Is
    that acceptable for the expected sizes, or should voters shard the work?

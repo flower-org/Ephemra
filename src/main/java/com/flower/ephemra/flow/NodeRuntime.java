@@ -5,22 +5,19 @@ import com.flower.ephemra.DeleteHook;
 import com.flower.ephemra.EphemeralNode;
 import com.flower.ephemra.EphemeralNodeListener;
 import com.flower.ephemra.EphemraConfig;
-import com.flower.ephemra.ExpiryHook;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.LostNode;
 import com.flower.ephemra.store.EphemraStore;
-import com.flower.ephemra.store.ExpireRequest;
+import com.flower.ephemra.store.DeleteRequest;
 import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -44,8 +41,8 @@ public final class NodeRuntime implements EphemeralNode {
   final EphemraStore<?> store;
   final Clock clock;
   private final LongSupplier nanoTime;
-  private final Function<ExpireRequest, CompletableFuture<Boolean>> expirer;
-  private final BiFunction<Instant, Integer, CompletableFuture<Integer>> deleter;
+  /** Runs the conditional delete, with the delete hook. */
+  private final Function<DeleteRequest, CompletableFuture<Boolean>> deleter;
   /** Runs the loss hook in a transaction; null without a loss hook. */
   @Nullable private final Function<LostNode, CompletableFuture<Void>> lossHookRunner;
   private final EphemeralNodeListener listener;
@@ -68,8 +65,7 @@ public final class NodeRuntime implements EphemeralNode {
       boolean voting,
       EphemraConfig config,
       EphemraStore<?> store,
-      Function<ExpireRequest, CompletableFuture<Boolean>> expirer,
-      BiFunction<Instant, Integer, CompletableFuture<Integer>> deleter,
+      Function<DeleteRequest, CompletableFuture<Boolean>> deleter,
       @Nullable Function<LostNode, CompletableFuture<Void>> lossHookRunner,
       Clock clock,
       LongSupplier nanoTime,
@@ -79,7 +75,6 @@ public final class NodeRuntime implements EphemeralNode {
     this.voting = voting;
     this.config = config;
     this.store = store;
-    this.expirer = expirer;
     this.deleter = deleter;
     this.lossHookRunner = lossHookRunner;
     this.clock = clock;
@@ -93,7 +88,6 @@ public final class NodeRuntime implements EphemeralNode {
       boolean voting,
       EphemraConfig config,
       EphemraStore<TX> store,
-      ExpiryHook<TX> expiryHook,
       DeleteHook<TX> deleteHook,
       @Nullable LossHook<TX> lossHook,
       Clock clock,
@@ -105,8 +99,7 @@ public final class NodeRuntime implements EphemeralNode {
         voting,
         config,
         store,
-        request -> store.expire(request, expiryHook),
-        (expiredBefore, limit) -> store.deleteExpired(expiredBefore, limit, deleteHook),
+        request -> store.delete(request, deleteHook),
         lossHook == null ? null : lostNode -> store.runLossHook(lostNode, lossHook),
         clock,
         nanoTime,
@@ -175,12 +168,8 @@ public final class NodeRuntime implements EphemeralNode {
     return closeSignal.isDone();
   }
 
-  CompletableFuture<Boolean> expire(ExpireRequest request) {
-    return expirer.apply(request);
-  }
-
-  CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit) {
-    return deleter.apply(expiredBefore, limit);
+  CompletableFuture<Boolean> delete(DeleteRequest request) {
+    return deleter.apply(request);
   }
 
   long expiryNanos() {

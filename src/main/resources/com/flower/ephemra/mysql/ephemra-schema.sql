@@ -13,11 +13,7 @@ CREATE TABLE IF NOT EXISTS ephemeral_node (
   voting             BOOLEAN     NOT NULL,
   heartbeat_version  BIGINT      NOT NULL,
   last_heartbeat_at  DATETIME(3) NOT NULL,
-  status             ENUM('ACTIVE', 'EXPIRED') NOT NULL,
-  expired_at         DATETIME(3) NULL,
-  expired_by         VARCHAR(64) NULL,
-  KEY idx_owner (owner_entity_id),
-  KEY idx_status (status, expired_at)
+  KEY idx_owner (owner_entity_id)
 ) ENGINE = InnoDB;
 
 CREATE TABLE IF NOT EXISTS ephemeral_node_mark (

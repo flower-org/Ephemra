@@ -14,13 +14,13 @@ import com.flower.ephemra.EphemeralNode;
 import com.flower.ephemra.Ephemra;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.EphemraFlowerTest;
-import com.flower.ephemra.ExpiredNode;
-import com.flower.ephemra.ExpiryHook;
+import com.flower.ephemra.DeletedNode;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.LostNode;
+import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodeRecord;
-import com.flower.ephemra.store.ExpireRequest;
+import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.NodeMark;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -36,6 +36,8 @@ import io.vertx.sqlclient.Tuple;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -65,7 +67,6 @@ public class MySqlEphemraStoreIT {
           .expiryThreshold(Duration.ofSeconds(2))
           .tickInterval(Duration.ofMillis(100))
           .safetyMargin(Duration.ofMillis(500))
-          .tombstoneGrace(Duration.ofMillis(500))
           .build();
 
   private static Vertx vertx;
@@ -98,7 +99,13 @@ public class MySqlEphemraStoreIT {
             .build();
     store = new MySqlEphemraStore(pool);
     store2 = new MySqlEphemraStore(pool, GROUP2);
-    // Twice: the schema must be re-runnable
+    // From scratch, so a schema change takes effect; then twice: the schema must be re-runnable
+    for (MySqlTables tables : List.of(MySqlTables.DEFAULT, GROUP2)) {
+      sql("DROP TABLE IF EXISTS " + REFERENCES);
+      for (String table : List.of(tables.mark(), tables.node(), tables.entity())) {
+        sql("DROP TABLE IF EXISTS " + table);
+      }
+    }
     applySchema(MySqlTables.DEFAULT);
     applySchema(MySqlTables.DEFAULT);
     applySchema(GROUP2);
@@ -140,7 +147,7 @@ public class MySqlEphemraStoreIT {
     await(store.insertNode("h1", "A", true, T0));
     assertThrows(ExecutionException.class, () -> await(store.insertNode("n1", "A", false, T0)));
 
-    List<EphemeralNodeRecord> nodes = await(store.readEphemeralNodeRecords());
+    List<EphemeralNodeRecord> nodes = await(store.readEphemeralNodesSnapshot()).records();
     assertEquals(2, nodes.size());
     EphemeralNodeRecord n1 = nodes.stream().filter(n -> n.nodeId().equals("n1")).findFirst().orElseThrow();
     assertEquals(new EphemeralNodeRecord("n1", "A", false, 0, Instant.parse("2026-01-01T00:00:00.123Z")), n1);
@@ -148,14 +155,14 @@ public class MySqlEphemraStoreIT {
 
     assertTrue(await(store.heartbeat("n1", T0.plusSeconds(1))));
     assertTrue(await(store.heartbeat("n1", T0.plusSeconds(2))));
-    n1 = active("n1");
+    n1 = record("n1");
     assertEquals(2, n1.heartbeatVersion());
     assertEquals(Instant.parse("2026-01-01T00:00:02.123Z"), n1.lastHeartbeatAt());
 
     assertFalse(await(store.heartbeat("missing", T0)));
-    expireWithQuorum("n1", 2, "B");
-    assertFalse(await(store.heartbeat("n1", T0.plusSeconds(3))), "an EXPIRED node can't be revived");
-    assertEquals(2L, one("SELECT heartbeat_version FROM ephemeral_node WHERE ephemeral_node_id = 'n1'").getLong(0));
+    deleteWithQuorum("n1", 2, "B");
+    assertFalse(await(store.heartbeat("n1", T0.plusSeconds(3))), "a deleted node can't be revived");
+    assertEquals("DELETED", nodeStatus("n1"));
   }
 
   @Test
@@ -169,90 +176,128 @@ public class MySqlEphemraStoreIT {
                 new NodeMark("n1", "C", 0, 6000, T0.plusSeconds(6)))));
     await(store.upsertMarks(List.of(new NodeMark("n1", "B", 3, 7000, T0.plusSeconds(9)))));
 
-    List<NodeMark> marks = await(store.readMarks());
+    List<NodeMark> marks = await(store.readEphemeralNodesSnapshot()).marks();
     assertEquals(2, marks.size());
     assertTrue(marks.contains(new NodeMark("n1", "B", 3, 7000, Instant.parse("2026-01-01T00:00:09.123Z"))));
     assertTrue(marks.contains(new NodeMark("n1", "C", 0, 6000, Instant.parse("2026-01-01T00:00:06.123Z"))));
   }
 
   @Test
-  void expireRequiresActiveVersionAndQuorumAndRunsHookInTransaction() throws Exception {
+  void aMarkThatFailsDoesntStopTheOthers() throws Exception {
+    await(store.insertNode("n1", "A", false, T0));
+    NodeMark tooLong = new NodeMark("n1", "x".repeat(65), 0, 5000, T0);
+
+    ExecutionException failed =
+        assertThrows(
+            ExecutionException.class,
+            () ->
+                await(
+                    store.upsertMarks(
+                        List.of(
+                            new NodeMark("n1", "B", 0, 5000, T0), tooLong, new NodeMark("n1", "C", 0, 6000, T0)))));
+    assertTrue(failed.getCause().getMessage().startsWith("1 of 3 marks weren't written"), failed.toString());
+
+    assertEquals(
+        List.of("B", "C"),
+        await(store.readEphemeralNodesSnapshot()).marks().stream().map(NodeMark::markerNodeId).sorted().toList());
+  }
+
+  @Test
+  void deleteRequiresVersionAndQuorumAndRunsHookInTransaction() throws Exception {
     await(store.ensureEntity("A"));
     await(store.insertNode("n1", "A", false, T0));
     await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
-    EphemeralNodeRecord node = active("n1");
-    List<ExpiredNode> hooked = new CopyOnWriteArrayList<>();
-    ExpiryHook<SqlConnection> hook =
-        (tx, expired) -> {
-          hooked.add(expired);
-          return setStatus(tx, expired.ownerEntityId(), "OFFLINE");
+    EphemeralNodeRecord node = record("n1");
+    List<DeletedNode> hooked = new CopyOnWriteArrayList<>();
+    DeleteHook<SqlConnection> hook =
+        (tx, deleted) -> {
+          hooked.add(deleted);
+          return setStatus(tx, deleted.ownerEntityId(), "OFFLINE");
         };
 
     // Quorum 2 of {B, C}, only B marked
-    assertFalse(await(store.expire(request(node, List.of("B", "C"), 2), hook)));
+    assertFalse(await(store.delete(request(node, List.of("B", "C"), 2), hook)));
     // C's mark is at an older version
     await(store.upsertMarks(List.of(new NodeMark("n1", "C", 7, 5000, T0))));
-    assertFalse(await(store.expire(request(node, List.of("B", "C"), 2), hook)));
+    assertFalse(await(store.delete(request(node, List.of("B", "C"), 2), hook)));
     // Marks from voters outside the live set don't count
     await(store.upsertMarks(List.of(new NodeMark("n1", "C", 0, 5000, T0))));
-    assertFalse(await(store.expire(request(node, List.of("B", "D"), 2), hook)));
+    assertFalse(await(store.delete(request(node, List.of("B", "D"), 2), hook)));
     // The node heartbeated since it was read
     await(store.heartbeat("n1", T0));
-    assertFalse(await(store.expire(request(node, List.of("B", "C"), 2), hook)));
+    assertFalse(await(store.delete(request(node, List.of("B", "C"), 2), hook)));
     assertTrue(hooked.isEmpty());
     assertEquals("ACTIVE", nodeStatus("n1"));
 
-    node = active("n1");
+    node = record("n1");
     await(
         store.upsertMarks(
             List.of(new NodeMark("n1", "B", 1, 5000, T0), new NodeMark("n1", "C", 1, 5000, T0))));
-    assertTrue(await(store.expire(request(node, List.of("B", "C"), 2), hook)));
-    assertFalse(await(store.expire(request(node, List.of("B", "C"), 2), hook)), "only once");
+    assertTrue(await(store.delete(request(node, List.of("B", "C"), 2), hook)));
+    assertFalse(await(store.delete(request(node, List.of("B", "C"), 2), hook)), "only once");
 
-    assertEquals(1, hooked.size());
-    assertEquals(new ExpiredNode("n1", "A", false, 1, T0, "B"), hooked.get(0));
-    Row row = one("SELECT status, expired_at, expired_by FROM ephemeral_node WHERE ephemeral_node_id = 'n1'");
-    assertEquals("EXPIRED", row.getString("status"));
-    assertEquals(MySqlEphemraStore.toDb(T0), row.getLocalDateTime("expired_at"));
-    assertEquals("B", row.getString("expired_by"));
+    assertEquals(List.of(new DeletedNode("n1", "A", false, 1, "B")), hooked);
+    assertEquals("DELETED", nodeStatus("n1"));
     assertEquals("OFFLINE", entityStatus("A"));
-    assertTrue(await(store.readEphemeralNodeRecords()).isEmpty());
+    EphemeralNodesSnapshot snapshot = await(store.readEphemeralNodesSnapshot());
+    assertTrue(snapshot.records().isEmpty());
+    assertTrue(snapshot.marks().isEmpty(), "the node's marks are deleted with it");
   }
 
   @Test
-  void failedHookRollsBackTheTransition() throws Exception {
+  void failedDeleteHookRollsBackTheDelete() throws Exception {
     await(store.ensureEntity("A"));
     await(store.insertNode("n1", "A", false, T0));
     await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
-    EphemeralNodeRecord node = active("n1");
+    EphemeralNodeRecord node = record("n1");
 
-    ExpiryHook<SqlConnection> failing =
-        (tx, expired) ->
-            setStatus(tx, expired.ownerEntityId(), "OFFLINE")
+    DeleteHook<SqlConnection> failing =
+        (tx, deleted) ->
+            setStatus(tx, deleted.ownerEntityId(), "OFFLINE")
                 .thenCompose(v -> CompletableFuture.failedFuture(new RuntimeException("hook failed")));
-    assertThrows(ExecutionException.class, () -> await(store.expire(request(node, List.of("B"), 1), failing)));
-    ExpiryHook<SqlConnection> throwing =
-        (tx, expired) -> {
+    assertThrows(ExecutionException.class, () -> await(store.delete(request(node, List.of("B"), 1), failing)));
+    DeleteHook<SqlConnection> throwing =
+        (tx, deleted) -> {
           throw new IllegalStateException("hook threw");
         };
-    assertThrows(ExecutionException.class, () -> await(store.expire(request(node, List.of("B"), 1), throwing)));
+    assertThrows(ExecutionException.class, () -> await(store.delete(request(node, List.of("B"), 1), throwing)));
 
     assertEquals("ACTIVE", nodeStatus("n1"));
     assertNull(entityStatus("A"));
-    assertTrue(await(store.expire(request(node, List.of("B"), 1), ExpiryHook.none())));
+    assertEquals(1, await(store.readEphemeralNodesSnapshot()).marks().size());
+    assertTrue(await(store.delete(request(node, List.of("B"), 1), DeleteHook.none())));
   }
 
   @Test
-  void concurrentExpiresHaveExactlyOneWinner() throws Exception {
+  void deleteHookRunsBeforeTheNodeIsDeleted() throws Exception {
+    await(store.insertNode("n1", "A", false, T0));
+    await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+    sql("INSERT INTO " + REFERENCES + " (ref_id, node_id) VALUES ('r1', 'n1')");
+    EphemeralNodeRecord node = record("n1");
+
+    // The foreign key keeps a node that's still referenced
+    assertThrows(
+        ExecutionException.class,
+        () -> await(store.delete(request(node, List.of("B"), 1), DeleteHook.none())));
+    assertEquals("ACTIVE", nodeStatus("n1"));
+
+    // The hook deletes the references first, in the same transaction
+    assertTrue(await(store.delete(request(node, List.of("B"), 1), (tx, n) -> deleteReferences(tx, n.nodeId()))));
+    assertEquals("DELETED", nodeStatus("n1"));
+    assertEquals(List.of(), references());
+  }
+
+  @Test
+  void concurrentDeletesHaveExactlyOneWinner() throws Exception {
     await(store.insertNode("n1", "A", false, T0));
     await(
         store.upsertMarks(
             List.of(new NodeMark("n1", "B", 0, 5000, T0), new NodeMark("n1", "C", 0, 5000, T0))));
-    EphemeralNodeRecord node = active("n1");
+    EphemeralNodeRecord node = record("n1");
     AtomicInteger hookRuns = new AtomicInteger();
-    // Holds the row lock for a while, so the other transaction has to wait for it
-    ExpiryHook<SqlConnection> slow =
-        (tx, expired) -> {
+    // Holds the row lock for a while, so the other transactions have to wait for it
+    DeleteHook<SqlConnection> slow =
+        (tx, deleted) -> {
           hookRuns.incrementAndGet();
           Promise<Void> done = Promise.promise();
           vertx.setTimer(300, id -> done.complete());
@@ -261,7 +306,7 @@ public class MySqlEphemraStoreIT {
 
     List<CompletableFuture<Boolean>> results = new CopyOnWriteArrayList<>();
     for (String voter : List.of("B", "C", "B", "C")) {
-      results.add(store.expire(new ExpireRequest(node, List.of("B", "C"), 2, voter, T0), slow));
+      results.add(store.delete(new DeleteRequest(node, List.of("B", "C"), 2, voter), slow));
     }
     int winners = 0;
     for (CompletableFuture<Boolean> result : results) {
@@ -271,97 +316,7 @@ public class MySqlEphemraStoreIT {
     }
     assertEquals(1, winners);
     assertEquals(1, hookRuns.get());
-    assertEquals("EXPIRED", nodeStatus("n1"));
-  }
-
-  @Test
-  void deleteExpiredRespectsGraceAndLimitAndRemovesMarks() throws Exception {
-    for (String id : List.of("e1", "e2", "e3", "a1")) {
-      await(store.insertNode(id, "A", false, T0));
-      await(store.upsertMarks(List.of(new NodeMark(id, "B", 0, 5000, T0))));
-    }
-    expireWithQuorum("e1", 0, "B", T0);
-    expireWithQuorum("e2", 0, "B", T0.plusSeconds(1));
-    expireWithQuorum("e3", 0, "B", T0.plusSeconds(60));
-
-    assertEquals(1, await(store.deleteExpired(T0.plusSeconds(30), 1, DeleteHook.none())));
-    assertEquals("DELETED", nodeStatus("e1"));
-    assertEquals(1, await(store.deleteExpired(T0.plusSeconds(30), 10, DeleteHook.none())));
-    assertEquals("DELETED", nodeStatus("e2"));
-    assertEquals(0, await(store.deleteExpired(T0.plusSeconds(30), 10, DeleteHook.none())));
-    assertEquals("EXPIRED", nodeStatus("e3"));
-    assertEquals("ACTIVE", nodeStatus("a1"));
-    assertEquals(
-        List.of("a1", "e3"),
-        await(store.readMarks()).stream().map(NodeMark::markedNodeId).sorted().toList());
-  }
-
-  @Test
-  void deleteHookRunsInTheDeleteTransactionBeforeTheNodeIsDeleted() throws Exception {
-    await(store.insertNode("e1", "A", true, T0));
-    await(store.insertNode("e2", "A", false, T0));
-    expireWithQuorum("e1", 0, "B", T0);
-    expireWithQuorum("e2", 0, "B", T0.plusSeconds(1));
-    sql("INSERT INTO " + REFERENCES + " (ref_id, node_id) VALUES ('r1', 'e1'), ('r2', 'e2')");
-
-    // The foreign key keeps nodes that are still referenced
-    assertThrows(
-        ExecutionException.class, () -> await(store.deleteExpired(T0.plusSeconds(30), 10, DeleteHook.none())));
-    // A failed hook rolls back the whole batch, the hook's own writes included
-    DeleteHook<SqlConnection> failing =
-        (tx, node) ->
-            deleteReferences(tx, node.nodeId())
-                .thenCompose(v -> CompletableFuture.failedFuture(new RuntimeException("hook failed")));
-    assertThrows(ExecutionException.class, () -> await(store.deleteExpired(T0.plusSeconds(30), 10, failing)));
-    assertEquals(2L, one("SELECT COUNT(*) FROM " + REFERENCES).getLong(0));
-    assertEquals("EXPIRED", nodeStatus("e1"));
-    assertEquals("EXPIRED", nodeStatus("e2"));
-
-    List<ExpiredNode> hooked = new CopyOnWriteArrayList<>();
-    DeleteHook<SqlConnection> hook =
-        (tx, node) -> {
-          hooked.add(node);
-          return deleteReferences(tx, node.nodeId());
-        };
-    assertEquals(2, await(store.deleteExpired(T0.plusSeconds(30), 10, hook)));
-    Instant expiredAt = T0.truncatedTo(ChronoUnit.MILLIS);
-    assertEquals(
-        List.of(
-            new ExpiredNode("e1", "A", true, 0, expiredAt, "B"),
-            new ExpiredNode("e2", "A", false, 0, expiredAt.plusSeconds(1), "B")),
-        hooked);
-    assertEquals("DELETED", nodeStatus("e1"));
-    assertEquals("DELETED", nodeStatus("e2"));
-    assertEquals(0L, one("SELECT COUNT(*) FROM " + REFERENCES).getLong(0));
-  }
-
-  @Test
-  void concurrentDeletesRunEachDeleteHookOnce() throws Exception {
-    List<String> ids = List.of("e1", "e2", "e3");
-    for (String id : ids) {
-      await(store.insertNode(id, "A", false, T0));
-      expireWithQuorum(id, 0, "B", T0);
-    }
-    List<String> hooked = new CopyOnWriteArrayList<>();
-    // Holds the row locks for a while, so the other transactions have to wait for them
-    DeleteHook<SqlConnection> slow =
-        (tx, node) -> {
-          hooked.add(node.nodeId());
-          Promise<Void> done = Promise.promise();
-          vertx.setTimer(100, id -> done.complete());
-          return done.future().toCompletionStage().toCompletableFuture();
-        };
-
-    List<CompletableFuture<Integer>> results = new CopyOnWriteArrayList<>();
-    for (int i = 0; i < 4; i++) {
-      results.add(store.deleteExpired(T0.plusSeconds(30), 10, slow));
-    }
-    int deleted = 0;
-    for (CompletableFuture<Integer> result : results) {
-      deleted += await(result);
-    }
-    assertEquals(3, deleted);
-    assertEquals(ids, hooked.stream().sorted().toList());
+    assertEquals("DELETED", nodeStatus("n1"));
   }
 
   @Test
@@ -392,6 +347,27 @@ public class MySqlEphemraStoreIT {
   }
 
   @Test
+  void snapshotHasEachRecordOnceAndAllMarks() throws Exception {
+    await(store.insertNode("n1", "A", true, T0));
+    await(store.insertNode("n2", "A", false, T0));
+    await(
+        store.upsertMarks(
+            List.of(new NodeMark("n1", "B", 0, 5000, T0), new NodeMark("n1", "C", 0, 6000, T0))));
+    // A mark on a node that no longer exists
+    await(store.upsertMarks(List.of(new NodeMark("gone", "B", 0, 5000, T0))));
+
+    EphemeralNodesSnapshot snapshot = await(store.readEphemeralNodesSnapshot());
+
+    Instant at = T0.truncatedTo(ChronoUnit.MILLIS);
+    assertEquals(
+        List.of(new EphemeralNodeRecord("n1", "A", true, 0, at), new EphemeralNodeRecord("n2", "A", false, 0, at)),
+        snapshot.records().stream().sorted(Comparator.comparing(EphemeralNodeRecord::nodeId)).toList());
+    assertEquals(
+        List.of("gone/B", "n1/B", "n1/C"),
+        snapshot.marks().stream().map(m -> m.markedNodeId() + "/" + m.markerNodeId()).sorted().toList());
+  }
+
+  @Test
   void deleteStaleMarksKeepsOnlyMarksAtTheCurrentVersion() throws Exception {
     await(store.insertNode("n1", "A", false, T0));
     await(store.insertNode("n2", "A", false, T0));
@@ -405,7 +381,7 @@ public class MySqlEphemraStoreIT {
 
     assertEquals(2, await(store.deleteStaleMarks()));
     assertEquals(List.of(new NodeMark("n1", "B", 0, 5000, Instant.parse("2026-01-01T00:00:00.123Z"))),
-        await(store.readMarks()));
+        await(store.readEphemeralNodesSnapshot()).marks());
   }
 
   @Test
@@ -433,15 +409,15 @@ public class MySqlEphemraStoreIT {
   }
 
   @Test
-  void votersExpireClosedNodesEndToEnd() throws Exception {
-    List<ExpiredNode> expired = new CopyOnWriteArrayList<>();
+  void votersDeleteClosedNodesEndToEnd() throws Exception {
+    List<DeletedNode> deleted = new CopyOnWriteArrayList<>();
     List<Anomaly> anomalies = new CopyOnWriteArrayList<>();
     List<EphemeralNode> nodes = new CopyOnWriteArrayList<>();
     Flower flower = new Flower(2);
     Ephemra.registerFlows(flower);
     flower.initialize();
     try {
-      runEndToEnd(flower, nodes, expired, anomalies);
+      runEndToEnd(flower, nodes, deleted, anomalies);
     } finally {
       // Leftover nodes would keep running and interfere with other tests
       for (EphemeralNode node : nodes) {
@@ -452,19 +428,20 @@ public class MySqlEphemraStoreIT {
   }
 
   private void runEndToEnd(
-      Flower flower, List<EphemeralNode> nodes, List<ExpiredNode> expired, List<Anomaly> anomalies)
+      Flower flower, List<EphemeralNode> nodes, List<DeletedNode> deleted, List<Anomaly> anomalies)
       throws Exception {
     for (String entityId : List.of("A", "B", "C")) {
       nodes.add(
           Ephemra.node(flower, store, entityId)
               .voting(true)
               .config(END_TO_END)
-              .expiryHook(
+              .deleteHook(
                   (tx, node) -> {
-                    expired.add(node);
-                    return setStatusIfNoActiveNode(tx, node.ownerEntityId(), "OFFLINE");
+                    deleted.add(node);
+                    return deleteReferences(tx, node.nodeId())
+                        .thenCompose(
+                            v -> setStatusIfNoOtherNode(tx, node.ownerEntityId(), node.nodeId(), "OFFLINE"));
                   })
-              .deleteHook((tx, node) -> deleteReferences(tx, node.nodeId()))
               .onAnomaly(anomalies::add)
               .start());
     }
@@ -474,16 +451,16 @@ public class MySqlEphemraStoreIT {
     }
     String cVoter = nodes.get(2).currentNodeId();
     String cNode = nodes.get(3).currentNodeId();
-    // Referenced rows are deleted only once their references are, by the voters' delete hook
+    // Referenced nodes can be deleted only because the voters' delete hook deletes the references first
     sql("INSERT INTO " + REFERENCES + " (ref_id, node_id) VALUES ('c-voter', '" + cVoter + "'), "
         + "('c-node', '" + cNode + "')");
 
     Thread.sleep(3000);
     assertEquals("ACTIVE", nodeStatus(cNode));
-    assertEquals(3L, one("SELECT COUNT(*) FROM ephemeral_node WHERE voting AND status = 'ACTIVE'").getLong(0));
-    assertTrue(expired.isEmpty());
+    assertEquals(3L, one("SELECT COUNT(*) FROM ephemeral_node WHERE voting").getLong(0));
+    assertTrue(deleted.isEmpty());
 
-    // Closing one of C's nodes doesn't make C offline: it still has another ACTIVE node
+    // Closing one of C's nodes doesn't make C offline: it still has another node
     nodes.get(3).close().get(10, TimeUnit.SECONDS);
     waitForStatus(MySqlTables.DEFAULT, cNode, "DELETED");
     assertNull(entityStatus("C"));
@@ -491,11 +468,11 @@ public class MySqlEphemraStoreIT {
     nodes.get(2).close().get(10, TimeUnit.SECONDS);
     waitForStatus(MySqlTables.DEFAULT, cVoter, "DELETED");
 
-    assertEquals(2, expired.size(), expired.toString());
-    assertTrue(expired.stream().allMatch(n -> n.ownerEntityId().equals("C")));
+    assertEquals(2, deleted.size(), deleted.toString());
+    assertTrue(deleted.stream().allMatch(n -> n.ownerEntityId().equals("C")));
     assertEquals("OFFLINE", entityStatus("C"));
     assertNull(entityStatus("A"));
-    assertEquals(2L, one("SELECT COUNT(*) FROM ephemeral_node WHERE status = 'ACTIVE'").getLong(0));
+    assertEquals(2L, one("SELECT COUNT(*) FROM ephemeral_node").getLong(0));
     assertEquals(0L, one("SELECT COUNT(*) FROM " + REFERENCES).getLong(0));
     assertTrue(anomalies.isEmpty(), anomalies.toString());
   }
@@ -511,27 +488,23 @@ public class MySqlEphemraStoreIT {
     await(store2.heartbeat("n1", T0));
     await(store2.upsertMarks(List.of(new NodeMark("n1", "B", 1, 5000, T0))));
 
-    assertEquals(0, active("n1").heartbeatVersion());
-    assertEquals(1, await(store2.readEphemeralNodeRecords()).get(0).heartbeatVersion());
-    assertTrue(await(store.readMarks()).isEmpty());
+    assertEquals(0, record("n1").heartbeatVersion());
+    assertEquals(1, await(store2.readEphemeralNodesSnapshot()).records().get(0).heartbeatVersion());
+    assertTrue(await(store.readEphemeralNodesSnapshot()).marks().isEmpty());
     // Group 1's housekeeping leaves group 2's marks alone
     assertEquals(0, await(store.deleteStaleMarks()));
-    assertEquals(1, await(store2.readMarks()).size());
+    assertEquals(1, await(store2.readEphemeralNodesSnapshot()).marks().size());
 
-    EphemeralNodeRecord n1InGroup2 = await(store2.readEphemeralNodeRecords()).get(0);
-    assertTrue(
-        await(store2.expire(new ExpireRequest(n1InGroup2, List.of("B"), 1, "B", T0), ExpiryHook.none())));
-    assertEquals("EXPIRED", nodeStatus(GROUP2, "n1"));
-    assertEquals("ACTIVE", nodeStatus(MySqlTables.DEFAULT, "n1"));
-    assertEquals(1, await(store2.deleteExpired(T0.plusSeconds(1), 10, DeleteHook.none())));
+    EphemeralNodeRecord n1InGroup2 = await(store2.readEphemeralNodesSnapshot()).records().get(0);
+    assertTrue(await(store2.delete(new DeleteRequest(n1InGroup2, List.of("B"), 1, "B"), DeleteHook.none())));
     assertEquals("DELETED", nodeStatus(GROUP2, "n1"));
-    assertEquals(0, await(store.deleteExpired(T0.plusSeconds(1), 10, DeleteHook.none())));
+    assertEquals("ACTIVE", nodeStatus(MySqlTables.DEFAULT, "n1"));
   }
 
   @Test
   void votersOfDifferentGroupsDontInteract() throws Exception {
-    List<ExpiredNode> expired1 = new CopyOnWriteArrayList<>();
-    List<ExpiredNode> expired2 = new CopyOnWriteArrayList<>();
+    List<DeletedNode> deleted1 = new CopyOnWriteArrayList<>();
+    List<DeletedNode> deleted2 = new CopyOnWriteArrayList<>();
     List<EphemeralNode> nodes = new CopyOnWriteArrayList<>();
     Flower flower = new Flower(2);
     Ephemra.registerFlows(flower);
@@ -539,22 +512,21 @@ public class MySqlEphemraStoreIT {
     try {
       // Same entity ids in both groups
       for (String entityId : List.of("A", "B")) {
-        nodes.add(startVoter(flower, store, entityId, expired1));
-        nodes.add(startVoter(flower, store2, entityId, expired2));
+        nodes.add(startVoter(flower, store, entityId, deleted1));
+        nodes.add(startVoter(flower, store2, entityId, deleted2));
       }
       EphemeralNode bInGroup2 = nodes.get(3);
       String bVoter = bInGroup2.currentNodeId();
       Thread.sleep(3000);
-      assertTrue(expired1.isEmpty() && expired2.isEmpty());
+      assertTrue(deleted1.isEmpty() && deleted2.isEmpty());
 
       bInGroup2.close().get(10, TimeUnit.SECONDS);
       waitForStatus(GROUP2, bVoter, "DELETED");
 
-      assertEquals(1, expired2.size(), expired2.toString());
-      assertEquals(bVoter, expired2.get(0).nodeId());
-      assertTrue(expired1.isEmpty(), expired1.toString());
-      assertEquals(
-          2L, one("SELECT COUNT(*) FROM ephemeral_node WHERE voting AND status = 'ACTIVE'").getLong(0));
+      assertEquals(1, deleted2.size(), deleted2.toString());
+      assertEquals(bVoter, deleted2.get(0).nodeId());
+      assertTrue(deleted1.isEmpty(), deleted1.toString());
+      assertEquals(2L, one("SELECT COUNT(*) FROM ephemeral_node WHERE voting").getLong(0));
     } finally {
       for (EphemeralNode node : nodes) {
         node.close().get(10, TimeUnit.SECONDS);
@@ -564,15 +536,15 @@ public class MySqlEphemraStoreIT {
   }
 
   private static EphemeralNode startVoter(
-      Flower flower, MySqlEphemraStore groupStore, String entityId, List<ExpiredNode> expired)
+      Flower flower, MySqlEphemraStore groupStore, String entityId, List<DeletedNode> deleted)
       throws Exception {
     EphemeralNode voter =
         Ephemra.node(flower, groupStore, entityId)
             .voting(true)
             .config(END_TO_END)
-            .expiryHook(
+            .deleteHook(
                 (tx, node) -> {
-                  expired.add(node);
+                  deleted.add(node);
                   return CompletableFuture.completedFuture(null);
                 })
             .start();
@@ -594,39 +566,42 @@ public class MySqlEphemraStoreIT {
 
   // ---------------------------------------------------------------- helpers
 
-  private static ExpireRequest request(EphemeralNodeRecord node, List<String> liveVoters, int quorum) {
-    return new ExpireRequest(node, liveVoters, quorum, "B", T0);
+  private static DeleteRequest request(EphemeralNodeRecord node, List<String> liveVoters, int quorum) {
+    return new DeleteRequest(node, liveVoters, quorum, "B");
   }
 
-  private static void expireWithQuorum(String nodeId, long version, String marker) throws Exception {
-    expireWithQuorum(nodeId, version, marker, T0);
+  private static void deleteWithQuorum(String nodeId, long version, String marker) throws Exception {
+    await(store.upsertMarks(List.of(new NodeMark(nodeId, marker, version, 5000, T0))));
+    EphemeralNodeRecord node = record(nodeId);
+    assertTrue(await(store.delete(new DeleteRequest(node, List.of(marker), 1, marker), DeleteHook.none())));
   }
 
-  private static void expireWithQuorum(String nodeId, long version, String marker, Instant now)
-      throws Exception {
-    await(store.upsertMarks(List.of(new NodeMark(nodeId, marker, version, 5000, now))));
-    EphemeralNodeRecord node = active(nodeId);
-    assertTrue(
-        await(store.expire(new ExpireRequest(node, List.of(marker), 1, marker, now), ExpiryHook.none())));
-  }
-
-  private static EphemeralNodeRecord active(String nodeId) throws Exception {
-    return await(store.readEphemeralNodeRecords()).stream()
+  private static EphemeralNodeRecord record(String nodeId) throws Exception {
+    return await(store.readEphemeralNodesSnapshot()).records().stream()
         .filter(n -> n.nodeId().equals(nodeId))
         .findFirst()
         .orElseThrow();
   }
 
-  /** The documented expiry hook pattern: the entity may still have another ACTIVE node. */
-  private static CompletableFuture<Void> setStatusIfNoActiveNode(
-      SqlConnection tx, String entityId, String status) {
+  /** The documented delete hook pattern: the entity may still have another node. */
+  private static CompletableFuture<Void> setStatusIfNoOtherNode(
+      SqlConnection tx, String entityId, String deletedNodeId, String status) {
     return tx.preparedQuery(
             "UPDATE ephemeral_entity SET status = ? WHERE ephemeral_entity_id = ? AND NOT EXISTS "
-                + "(SELECT 1 FROM ephemeral_node WHERE owner_entity_id = ? AND status = 'ACTIVE')")
-        .execute(Tuple.of(status, entityId, entityId))
+                + "(SELECT 1 FROM ephemeral_node WHERE owner_entity_id = ? AND ephemeral_node_id <> ?)")
+        .execute(Tuple.of(status, entityId, entityId, deletedNodeId))
         .<Void>mapEmpty()
         .toCompletionStage()
         .toCompletableFuture();
+  }
+
+  /** The node ids referenced from the references table, sorted. */
+  private static List<String> references() throws Exception {
+    List<String> nodeIds = new ArrayList<>();
+    for (Row row : await(pool.query("SELECT node_id FROM " + REFERENCES + " ORDER BY node_id").execute())) {
+      nodeIds.add(row.getString(0));
+    }
+    return nodeIds;
   }
 
   private static CompletableFuture<Void> deleteReferences(SqlConnection tx, String nodeId) {
@@ -653,9 +628,9 @@ public class MySqlEphemraStoreIT {
     RowSet<Row> rows =
         await(
             pool.preparedQuery(
-                    tables.render("SELECT status FROM {node} WHERE ephemeral_node_id = ?"))
+                    tables.render("SELECT 1 FROM {node} WHERE ephemeral_node_id = ?"))
                 .execute(Tuple.of(nodeId)));
-    return rows.size() == 0 ? "DELETED" : rows.iterator().next().getString(0);
+    return rows.size() == 0 ? "DELETED" : "ACTIVE";
   }
 
   @Nullable

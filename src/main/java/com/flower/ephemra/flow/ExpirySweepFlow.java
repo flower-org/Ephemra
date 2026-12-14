@@ -7,7 +7,6 @@ import com.flower.anno.flow.State;
 import com.flower.anno.functions.StepFunction;
 import com.flower.anno.functions.TransitFunction;
 import com.flower.anno.params.common.EventBus;
-import com.flower.anno.params.common.Exec;
 import com.flower.anno.params.common.In;
 import com.flower.anno.params.common.Out;
 import com.flower.anno.params.common.Output;
@@ -18,18 +17,15 @@ import com.flower.anno.params.transit.Terminal;
 import com.flower.conf.OutPrm;
 import com.flower.conf.ReturnValueOrException;
 import com.flower.conf.Transition;
-import com.flower.ephemra.store.EphemeralNodeRecord;
-import com.flower.ephemra.store.ExpireRequest;
-import com.flower.ephemra.store.NodeMark;
+import com.flower.ephemra.store.EphemeralNodesSnapshot;
+import com.flower.ephemra.store.DeleteRequest;
 import com.flower.eventbus.FlowEventBus;
-import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 
 /**
- * A voting node's expiry sweep: runs the Mark / Check / Mark expired / Delete tick every {@code T}, voting as the
- * node's current instance while one is established. See docs/design.md#expiry-sweep.
+ * A voting node's expiry sweep: runs the Mark / Check / Delete tick every {@code T}, voting as the node's current
+ * instance while one is established. See docs/design.md#expiry-sweep.
  *
  * <p>Started by the node's {@link HeartbeatFlow} as a child Flow. Public only so that Flower can run it; not part
  * of Ephemra's API.
@@ -39,7 +35,7 @@ import java.util.concurrent.Executor;
  */
 @FlowType(
     firstStep = "AWAIT_INSTANCE",
-    note = "Voting node's expiry sweep: Mark, Check, Mark expired, Delete every T")
+    note = "Voting node's expiry sweep: Mark, Check, Delete every T")
 @DisableDefaultEventProfiles(all = true)
 public class ExpirySweepFlow {
   @State final NodeRuntime node;
@@ -51,8 +47,8 @@ public class ExpirySweepFlow {
   /** The future AWAIT_INSTANCE waits for: the node's next established instance. */
   @State(init = Init.INITIALIZED)
   CompletableFuture<EphemeralNodeInstance> awaited = new CompletableFuture<>();
-  /** The candidate EXPIRE is expiring. */
-  @State(init = Init.INITIALIZED) String expiring = "";
+  /** The candidate DELETE is deleting. */
+  @State(init = Init.INITIALIZED) String deleting = "";
 
   public ExpirySweepFlow(NodeRuntime node) {
     this.node = node;
@@ -128,12 +124,9 @@ public class ExpirySweepFlow {
     return onClose(node, fired.get(), END);
   }
 
-  @StepFunction(transit = "AFTER_READ", note = "Read ACTIVE nodes and marks, then Mark and Check")
-  static CompletableFuture<Snapshot> READ(@In NodeRuntime node, @Exec Executor exec) {
-    return node.store
-        .readEphemeralNodeRecords()
-        .thenComposeAsync(
-            nodes -> node.store.readMarks().thenApply(marks -> new Snapshot(nodes, marks)), exec);
+  @StepFunction(transit = "AFTER_READ", note = "Read nodes and all marks in one query, then Mark and Check")
+  static CompletableFuture<EphemeralNodesSnapshot> READ(@In NodeRuntime node) {
+    return node.store.readEphemeralNodesSnapshot();
   }
 
   /** Mark and Check, on this voter's stall map. */
@@ -142,20 +135,20 @@ public class ExpirySweepFlow {
       @In NodeRuntime node,
       @In EphemeralNodeInstance voter,
       @In EphemeralNodesObservationState observedNodes,
-      @InRetOrException ReturnValueOrException<Snapshot> read,
+      @InRetOrException ReturnValueOrException<EphemeralNodesSnapshot> read,
       @Out(out = Output.OPTIONAL) OutPrm<EphemeralNodesObservationState.TickPlan> plan,
       @StepRef(note = "tick planned") Transition WRITE_MARKS,
       @StepRef(note = "read failed, or node lost") Transition WAIT) {
     if (read.exception().isEmpty() && !voter.ended.isDone()) {
-      Snapshot snapshot = read.returnValue().orElseThrow();
-      plan.setOutValue(observedNodes.process(node, voter, snapshot.nodes, snapshot.marks));
+      EphemeralNodesSnapshot snapshot = read.returnValue().orElseThrow();
+      plan.setOutValue(observedNodes.process(node, voter, snapshot.records(), snapshot.marks()));
       return WRITE_MARKS;
     }
     read.exception().ifPresent(error -> node.warn("tick read failed", error));
     return WAIT;
   }
 
-  @StepFunction(transit = "AFTER_WRITE_MARKS", note = "Upsert this voter's new marks")
+  @StepFunction(transit = "AFTER_WRITE_MARKS", note = "Upsert this voter's new marks, one by one")
   static CompletableFuture<Void> WRITE_MARKS(@In NodeRuntime node, @In EphemeralNodesObservationState.TickPlan plan) {
     return node.store.upsertMarks(plan.newMarks);
   }
@@ -166,80 +159,87 @@ public class ExpirySweepFlow {
       @In EphemeralNodeInstance voter,
       @In EphemeralNodesObservationState.TickPlan plan,
       @InRetOrException ReturnValueOrException<Void> written,
-      @StepRef(note = "written, candidates to expire") Transition EXPIRE,
-      @StepRef(note = "write failed, or nothing to expire") Transition DELETE) {
-    if (written.exception().isEmpty()) {
-      return mayExpire(node, voter, plan) ? EXPIRE : DELETE;
-    }
-    node.warn("writing marks failed", written.exception().get());
-    return DELETE;
+      @StepRef(note = "candidates to delete") Transition DELETE,
+      @StepRef(note = "no candidate; stale marks seen") Transition DELETE_STALE_MARKS,
+      @StepRef(note = "no candidate, no stale marks") Transition WAIT) {
+    // Marks that weren't written don't stop the tick: DELETE counts the marks in the database
+    written.exception().ifPresent(error -> node.warn("writing marks failed; the next tick writes them again", error));
+    return next(node, voter, plan, DELETE, DELETE_STALE_MARKS, WAIT);
   }
 
-  /** Mark expired: one conditional transition, for the next candidate. */
+  /** Deletes one candidate, with the delete hook, if it's still at its version with a quorum of marks. */
   @StepFunction(
-      transit = "AFTER_EXPIRE",
-      note = "Conditional ACTIVE -> EXPIRED with the expiry hook, for one candidate")
-  static CompletableFuture<Boolean> EXPIRE(
+      transit = "AFTER_DELETE",
+      note = "Delete one candidate with the delete hook, if still at its version with a quorum of marks")
+  static CompletableFuture<Boolean> DELETE(
       @In NodeRuntime node,
       @In EphemeralNodesObservationState.TickPlan plan,
-      @Out OutPrm<String> expiring) {
-    ExpireRequest request = plan.toExpire.remove();
-    expiring.setOutValue(request.node().nodeId());
-    return node.expire(request);
-  }
-
-  @TransitFunction
-  static Transition AFTER_EXPIRE(
-      @In NodeRuntime node,
-      @In EphemeralNodeInstance voter,
-      @In EphemeralNodesObservationState observedNodes,
-      @In EphemeralNodesObservationState.TickPlan plan,
-      @In String expiring,
-      @InRetOrException ReturnValueOrException<Boolean> expired,
-      @StepRef(note = "next candidate") Transition EXPIRE,
-      @StepRef(note = "no candidate left, or stopped voting") Transition DELETE) {
-    if (expired.returnValue().orElse(false)) {
-      observedNodes.expired(expiring);
-      NodeRuntime.LOGGER.info("Ephemra: expired node " + expiring);
-    }
-    // Not expired by this voter: another voter expired it, it heartbeated, the quorum isn't met, or it failed
-    expired.exception().ifPresent(error -> node.warn("expire of " + expiring + " failed", error));
-    return mayExpire(node, voter, plan) ? EXPIRE : DELETE;
-  }
-
-  /** Delete: tombstones past {@code tombstoneGrace} with their marks and the delete hook, then stale marks. */
-  @StepFunction(transit = "AFTER_DELETE", note = "Delete old tombstones with the delete hook, and stale marks")
-  static CompletableFuture<Void> DELETE(
-      @In NodeRuntime node, @In EphemeralNodesObservationState.TickPlan plan, @Exec Executor exec) {
-    CompletableFuture<Integer> deleted =
-        node.deleteExpired(plan.wallNow.minus(node.config.tombstoneGrace()), node.config.deleteBatchSize());
-    if (plan.hasStaleMarks) {
-      return deleted.thenComposeAsync(count -> node.store.deleteStaleMarks(), exec).thenApply(count -> null);
-    } else {
-      return deleted.thenApply(count -> null);
-    }
+      @Out OutPrm<String> deleting) {
+    DeleteRequest request = plan.toDelete.remove();
+    deleting.setOutValue(request.node().nodeId());
+    return node.delete(request);
   }
 
   @TransitFunction
   static Transition AFTER_DELETE(
       @In NodeRuntime node,
-      @InRetOrException ReturnValueOrException<Void> deleted,
-      @StepRef(note = "done") Transition WAIT) {
-    if (deleted.exception().isPresent()) {
-      node.warn("delete failed", deleted.exception().get());
+      @In EphemeralNodeInstance voter,
+      @In EphemeralNodesObservationState observedNodes,
+      @In EphemeralNodesObservationState.TickPlan plan,
+      @In String deleting,
+      @InRetOrException ReturnValueOrException<Boolean> deleted,
+      @StepRef(note = "next candidate") Transition DELETE,
+      @StepRef(note = "no candidate left, or stopped voting; stale marks seen") Transition DELETE_STALE_MARKS,
+      @StepRef(note = "no candidate left, or stopped voting; no stale marks") Transition WAIT) {
+    if (deleted.returnValue().orElse(false)) {
+      observedNodes.deleted(deleting);
+      NodeRuntime.LOGGER.info("Ephemra: deleted node " + deleting);
     }
+    // Not deleted by this voter: another voter deleted it, it heartbeated, the quorum isn't met, or it failed
+    deleted.exception().ifPresent(error -> node.warn("delete of " + deleting + " failed", error));
+    return next(node, voter, plan, DELETE, DELETE_STALE_MARKS, WAIT);
+  }
+
+  @StepFunction(transit = "AFTER_DELETE_STALE_MARKS", note = "Delete marks of deleted nodes, or at an old version")
+  static CompletableFuture<Integer> DELETE_STALE_MARKS(@In NodeRuntime node) {
+    return node.store.deleteStaleMarks();
+  }
+
+  @TransitFunction
+  static Transition AFTER_DELETE_STALE_MARKS(
+      @In NodeRuntime node,
+      @InRetOrException ReturnValueOrException<Integer> deleted,
+      @StepRef(note = "done") Transition WAIT) {
+    deleted.exception().ifPresent(error -> node.warn("deleting stale marks failed", error));
     return WAIT;
   }
 
-  /** Whether EXPIRE should run: candidates are left, and this node still votes as {@code voter}. */
-  private static boolean mayExpire(
+  /** The next step after marking or a delete: the next candidate, else stale marks, else the end of the tick. */
+  private static Transition next(
+      NodeRuntime node,
+      EphemeralNodeInstance voter,
+      EphemeralNodesObservationState.TickPlan plan,
+      Transition delete,
+      Transition deleteStaleMarks,
+      Transition waitForNextTick) {
+    if (mayDelete(node, voter, plan)) {
+      return delete;
+    } else if (plan.hasStaleMarks) {
+      return deleteStaleMarks;
+    } else {
+      return waitForNextTick;
+    }
+  }
+
+  /** Whether DELETE should run: candidates are left, and this node still votes as {@code voter}. */
+  private static boolean mayDelete(
       NodeRuntime node, EphemeralNodeInstance voter, EphemeralNodesObservationState.TickPlan plan) {
     boolean stillVoting = !voter.ended.isDone() && !node.closing();
     if (stillVoting) {
-      return !plan.toExpire.isEmpty();
+      return !plan.toDelete.isEmpty();
     } else {
       // A node whose instance is lost stops voting immediately
-      plan.toExpire.clear();
+      plan.toDelete.clear();
       return false;
     }
   }
@@ -256,16 +256,5 @@ public class ExpirySweepFlow {
       throw new IllegalStateException("unexpected future on the event bus: " + fired);
     }
     return stopVoting(node, end);
-  }
-
-  /** One read of the {@code ACTIVE} nodes and all marks. */
-  static final class Snapshot {
-    final List<EphemeralNodeRecord> nodes;
-    final List<NodeMark> marks;
-
-    Snapshot(List<EphemeralNodeRecord> nodes, List<NodeMark> marks) {
-      this.nodes = nodes;
-      this.marks = marks;
-    }
   }
 }

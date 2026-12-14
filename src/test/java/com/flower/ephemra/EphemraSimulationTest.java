@@ -34,25 +34,18 @@ public class EphemraSimulationTest {
           .tickInterval(Duration.ofMillis(500))
           .safetyMargin(Duration.ofSeconds(1))
           .timestampTolerance(Duration.ofSeconds(30))
-          .tombstoneGrace(Duration.ofSeconds(10))
           .wrapUpTimeout(Duration.ofSeconds(3))
           .build();
 
   private final Sim sim = new Sim();
   private final InMemoryEphemraStore store = new InMemoryEphemraStore();
   private final List<Anomaly> anomalies = new ArrayList<>();
-  private final List<ExpiredNode> expired = new ArrayList<>();
   private final List<Flower> engines = new ArrayList<>();
-  private ExpiryHook<InMemoryEphemraStore.Tx> hook =
-      (tx, node) -> {
-        expired.add(node);
-        tx.setEntityStatus(node.ownerEntityId(), "OFFLINE");
-        return CompletableFuture.completedFuture(null);
-      };
-  private final List<ExpiredNode> deleted = new ArrayList<>();
+  private final List<DeletedNode> deleted = new ArrayList<>();
   private DeleteHook<InMemoryEphemraStore.Tx> deleteHook =
       (tx, node) -> {
         deleted.add(node);
+        tx.setEntityStatus(node.ownerEntityId(), "OFFLINE");
         return CompletableFuture.completedFuture(null);
       };
   /** Set by the tests of the loss hook only. */
@@ -123,7 +116,6 @@ public class EphemraSimulationTest {
               .config(config)
               .clock(sim.clock(clockSkew))
               .nanoTime(sim::nanoTime)
-              .expiryHook((tx, node) -> hook.onExpired(tx, node))
               .deleteHook((tx, node) -> deleteHook.onDelete(tx, node))
               .onAnomaly(anomalies::add);
       LossHook<InMemoryEphemraStore.Tx> loss = lossHook;
@@ -205,13 +197,13 @@ public class EphemraSimulationTest {
     }
     assertEquals(List.of("established " + nodes.get(0)), recorder.events);
     assertEquals(nodes.get(0), node.established().join());
-    assertTrue(expired.isEmpty());
+    assertTrue(deleted.isEmpty());
     assertTrue(anomalies.isEmpty(), anomalies.toString());
     assertTrue(store.marks().isEmpty());
   }
 
   @Test
-  void crashedProcessesNodesAreExpiredOnceByQuorumThenDeleted() {
+  void crashedProcessesNodesAreDeletedOnceByQuorum() {
     SimProcess a = new SimProcess("A");
     SimProcess b = new SimProcess("B");
     SimProcess c = new SimProcess("C");
@@ -227,26 +219,16 @@ public class EphemraSimulationTest {
     assertEquals("ACTIVE", store.status(cNode));
 
     advanceSeconds(4);
-    assertEquals("EXPIRED", store.status(cNode));
-    assertEquals("EXPIRED", store.status(cVoter));
-    assertEquals(2, expired.size(), "hook runs exactly once per node");
-    assertEquals(Set.of(cNode, cVoter), Set.of(expired.get(0).nodeId(), expired.get(1).nodeId()));
-    assertEquals("OFFLINE", store.entityStatus("C"));
-    assertTrue(ids(va, vb).contains(store.row(cNode).expiredBy));
-    // A's and B's voters no longer count C's
-    assertEquals(ids(va, vb), va.lastLiveVoters());
-    assertEquals(ids(va, vb), vb.lastLiveVoters());
-
-    // Tombstones are kept for tombstoneGrace, then deleted together with their marks
-    advanceSeconds(5);
-    assertEquals("EXPIRED", store.status(cNode));
-    assertTrue(deleted.isEmpty());
-    advanceSeconds(7);
     assertEquals("DELETED", store.status(cNode));
     assertEquals("DELETED", store.status(cVoter));
-    assertTrue(store.marks().isEmpty());
     assertEquals(2, deleted.size(), "the delete hook runs exactly once per node");
     assertEquals(Set.of(cNode, cVoter), Set.of(deleted.get(0).nodeId(), deleted.get(1).nodeId()));
+    assertEquals("OFFLINE", store.entityStatus("C"));
+    assertTrue(ids(va, vb).contains(deleted.get(0).deletedBy()));
+    // A's and B's voters no longer count C's, and the deleted nodes' marks are gone with them
+    assertEquals(ids(va, vb), va.lastLiveVoters());
+    assertEquals(ids(va, vb), vb.lastLiveVoters());
+    assertTrue(store.marks().isEmpty());
     assertTrue(anomalies.isEmpty(), anomalies.toString());
   }
 
@@ -273,9 +255,9 @@ public class EphemraSimulationTest {
     String qVoterId = qVoter.currentNodeId();
     q.crash();
     advanceSeconds(7);
-    assertEquals("EXPIRED", store.status(qNode));
-    assertEquals("EXPIRED", store.status(qVoterId));
-    assertEquals(2, expired.size());
+    assertEquals("DELETED", store.status(qNode));
+    assertEquals("DELETED", store.status(qVoterId));
+    assertEquals(2, deleted.size());
 
     // Closing some voters: the others expire them
     List<String> closed = new ArrayList<>();
@@ -285,7 +267,7 @@ public class EphemraSimulationTest {
     }
     advanceSeconds(8);
     for (String id : closed) {
-      assertEquals("EXPIRED", store.status(id));
+      assertEquals("DELETED", store.status(id));
     }
     for (NodeRuntime voter : voters.subList(3, 10)) {
       assertEquals("ACTIVE", store.status(voter.currentNodeId()));
@@ -307,7 +289,7 @@ public class EphemraSimulationTest {
     assertEquals("ACTIVE", store.status(aNode));
     assertEquals("ACTIVE", store.status(bNode));
     assertTrue(store.marks().isEmpty());
-    assertTrue(expired.isEmpty());
+    assertTrue(deleted.isEmpty());
   }
 
   @Test
@@ -332,8 +314,8 @@ public class EphemraSimulationTest {
     // B's voter stops counting as live, so A's is a quorum of one and expires x and B's voter
     advanceSeconds(2);
     assertEquals(Set.of(va.currentNodeId()), va.lastLiveVoters());
-    assertEquals("EXPIRED", store.status("x"));
-    assertEquals("EXPIRED", store.status(bVoter));
+    assertEquals("DELETED", store.status("x"));
+    assertEquals("DELETED", store.status(bVoter));
     // B's voter gave its instance up on its own deadline, stopped voting, and keeps trying to establish one
     assertFalse(vb.isVotingNow());
 
@@ -378,8 +360,8 @@ public class EphemraSimulationTest {
     advanceSeconds(2);
     c.scheduler.paused = true;
     advanceSeconds(13);
-    assertEquals("EXPIRED", store.status(first));
-    assertEquals("EXPIRED", store.status(oldVoter));
+    assertEquals("DELETED", store.status(first));
+    assertEquals("DELETED", store.status(oldVoter));
 
     // Its overdue timers fire on resume: the deadline has passed, so it gives its nodes up and starts anew
     c.scheduler.paused = false;
@@ -422,7 +404,7 @@ public class EphemraSimulationTest {
     // ...while voters can't expire it before 2 + N = 7s
     assertEquals("ACTIVE", store.status(first));
     advanceSeconds(2);
-    assertEquals("EXPIRED", store.status(first));
+    assertEquals("DELETED", store.status(first));
 
     // Attempts to establish a new instance fail while the database is unreachable
     assertFalse(recorder.failures.isEmpty());
@@ -525,7 +507,7 @@ public class EphemraSimulationTest {
     String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(first, sim.realNow());
+    store.forceDelete(first);
     advanceSeconds(1);
     assertEquals(List.of("established " + first, "lost " + first + " RECORD_NOT_FOUND"), recorder.events);
 
@@ -548,7 +530,7 @@ public class EphemraSimulationTest {
     String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(first, sim.realNow());
+    store.forceDelete(first);
     advanceSeconds(1);
 
     List<Anomaly> reported = anomalies(Anomaly.Type.EXPIRED_WHILE_HEALTHY);
@@ -570,7 +552,7 @@ public class EphemraSimulationTest {
     String first = va.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(first, sim.realNow());
+    store.forceDelete(first);
     advanceSeconds(1);
 
     assertTrue(va.isVotingNow());
@@ -592,7 +574,7 @@ public class EphemraSimulationTest {
     String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(first, sim.realNow());
+    store.forceDelete(first);
     advanceSeconds(2);
     assertEquals(List.of("established " + first, "lost " + first + " RECORD_NOT_FOUND"), recorder.events);
     assertNull(node.currentNodeId());
@@ -612,8 +594,8 @@ public class EphemraSimulationTest {
     String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(first, sim.realNow());
-    // The heartbeat at 3s finds it expired; wrapUpTimeout is 3s
+    store.forceDelete(first);
+    // The heartbeat at 3s finds it deleted; wrapUpTimeout is 3s
     advanceSeconds(3.6);
     assertEquals(1, recorder.established.size());
     advanceSeconds(0.4);
@@ -684,15 +666,15 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void failedHookRollsBackAndIsRetried() {
+  void failedDeleteHookRollsBackAndIsRetried() {
     AtomicInteger calls = new AtomicInteger();
-    hook =
+    deleteHook =
         (tx, node) -> {
           tx.setEntityStatus(node.ownerEntityId(), "OFFLINE");
           if (calls.incrementAndGet() == 1) {
             return CompletableFuture.failedFuture(new RuntimeException("hook failed"));
           }
-          expired.add(node);
+          deleted.add(node);
           return CompletableFuture.completedFuture(null);
         };
     NodeRuntime va = new SimProcess("A").voter();
@@ -706,46 +688,14 @@ public class EphemraSimulationTest {
       advanceSeconds(0.1);
     }
     assertEquals("ACTIVE", store.status(bVoter));
-    assertNull(store.entityStatus("B"));
-
-    advanceSeconds(1);
-    assertEquals(2, calls.get());
-    assertEquals("EXPIRED", store.status(bVoter));
-    assertEquals("OFFLINE", store.entityStatus("B"));
-    assertEquals(1, expired.size());
-    assertEquals(ids(va), va.lastLiveVoters());
-  }
-
-  @Test
-  void failedDeleteHookKeepsTheNodeAndIsRetried() {
-    AtomicInteger calls = new AtomicInteger();
-    deleteHook =
-        (tx, node) -> {
-          tx.setEntityStatus(node.ownerEntityId(), "GONE");
-          if (calls.incrementAndGet() == 1) {
-            return CompletableFuture.failedFuture(new RuntimeException("hook failed"));
-          }
-          deleted.add(node);
-          return CompletableFuture.completedFuture(null);
-        };
-    new SimProcess("A").voter();
-    SimProcess b = new SimProcess("B");
-    String bVoter = b.voter().currentNodeId();
-
-    advanceSeconds(2);
-    b.crash();
-    // First attempt as soon as B's voter has been expired for tombstoneGrace
-    while (calls.get() == 0) {
-      advanceSeconds(0.1);
-    }
-    assertEquals("EXPIRED", store.status(bVoter));
-    assertEquals("OFFLINE", store.entityStatus("B"), "the failed hook's write is rolled back");
+    assertNull(store.entityStatus("B"), "the failed hook's write is rolled back");
 
     advanceSeconds(1);
     assertEquals(2, calls.get());
     assertEquals("DELETED", store.status(bVoter));
-    assertEquals("GONE", store.entityStatus("B"));
-    assertEquals(List.of(bVoter), deleted.stream().map(ExpiredNode::nodeId).toList());
+    assertEquals("OFFLINE", store.entityStatus("B"));
+    assertEquals(List.of(bVoter), deleted.stream().map(DeletedNode::nodeId).toList());
+    assertEquals(ids(va), va.lastLiveVoters());
   }
 
   @Test
@@ -763,7 +713,7 @@ public class EphemraSimulationTest {
     String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(first, sim.realNow());
+    store.forceDelete(first);
     advanceSeconds(1);
     assertEquals(List.of(new LostNode(first, "A", false, LossReason.RECORD_NOT_FOUND)), lost);
     assertEquals("LOST RECORD_NOT_FOUND", store.entityStatus("A"));
@@ -794,7 +744,7 @@ public class EphemraSimulationTest {
     String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(first, sim.realNow());
+    store.forceDelete(first);
     advanceSeconds(1);
     assertEquals(2, recorder.established.size());
     assertEquals("ACTIVE", store.status(recorder.last()));
@@ -810,8 +760,8 @@ public class EphemraSimulationTest {
     String first = node.currentNodeId();
 
     advanceSeconds(2.2);
-    store.forceExpire(first, sim.realNow());
-    // The heartbeat at 3s finds it expired; wrapUpTimeout is 3s
+    store.forceDelete(first);
+    // The heartbeat at 3s finds it deleted; wrapUpTimeout is 3s
     advanceSeconds(3.6);
     assertEquals(1, recorder.established.size());
     advanceSeconds(0.4);
@@ -837,7 +787,7 @@ public class EphemraSimulationTest {
     assertTrue(closed.established().isCompletedExceptionally());
 
     advanceSeconds(10);
-    assertEquals("EXPIRED", store.status(closedId));
+    assertEquals("DELETED", store.status(closedId));
     assertEquals("ACTIVE", store.status(kept));
     assertTrue(va.isVotingNow());
     assertEquals(1, closedRecorder.established.size(), "a closed node isn't re-established");
@@ -860,7 +810,7 @@ public class EphemraSimulationTest {
     assertFalse(vb.isVotingNow());
 
     advanceSeconds(10);
-    assertEquals("EXPIRED", store.status(bVoter));
+    assertEquals("DELETED", store.status(bVoter));
     assertEquals(ids(va), va.lastLiveVoters());
   }
 
