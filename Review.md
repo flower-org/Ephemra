@@ -256,6 +256,7 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
+| EPH-21 | 🔴 High | Node establishment creates or recreates durable entities without application consent |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
 | EPH-10 | 🟠 Medium | Delete hook invocation is not exactly once |
 | EPH-11 | 🟠 Medium | Failed causal-read configuration is silently tolerated operationally |
@@ -264,6 +265,37 @@ These are the findings I would prioritize.
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
 | EPH-19 | 🟡 Medium | The Galera membership test can mistake unrelated failures for certification conflicts |
 | EPH-20 | 🟡 Low | Concurrent sweep health sampling can report negative ages |
+
+## EPH-21. Ephemra creates and modifies entities it does not own
+
+**Severity: High**
+
+**Location:** `mysql/MySqlEphemraStore.java:77–81,191–193,299–301`, `mysql/ephemra-schema.sql:6–11`
+
+Ephemra owns ephemeral nodes and marks. `owner_entity_id` is an opaque application
+identifier, not permission to create or modify a durable owner record.
+
+Even with no hooks configured, establishment upserts `ephemeral_entity`. If an application
+retires an owner and deletes its row, a worker still configured with that ID can recreate
+the row on its next successful establishment. The new row has no previous status. Deletion
+also writes `membership_version`, so even applications that never materialize owner status
+depend on an entity table and incur same-owner write conflicts. Heartbeats do not touch it.
+
+**Recommendation:** Remove the entity table and both entity writes from the core schema
+and store. Do not replace the upsert with a mandatory update or drop existing application
+data during migration. Keep the owner ID and index on `ephemeral_node`.
+
+Move the `membership_version` example to application-owned `InsertHook` and `DeleteHook`
+implementations in the README. For materialized `ONLINE`/`OFFLINE` status, both hooks must
+write the same owner row in their respective node transactions to prevent Galera write skew
+(section 4.1). The application decides how to handle a missing owner.
+
+**Regression:** Establish, heartbeat and expire a node with only the node and mark tables.
+With an application entity table present and no hooks, verify that re-establishment neither
+recreates a retired owner nor changes an existing one. Retain the two-member membership race
+test using the opt-in hooks.
+
+---
 
 ## EPH-09. Voter loss can race with the next sweep step
 
@@ -507,7 +539,7 @@ worker-3
 
 However, if an application uses process-generated entity IDs, the entity table will grow indefinitely.
 
-This doesn't require an immediate algorithmic change. I would explicitly document that entity lifecycle is owned by the application.
+This accumulation is a consequence of EPH-21. Existing rows need an application-owned retention policy.
 
 With `membership_version`, an entity row is also the serialization point for membership changes.
 Do not prune it while nodes still reference it. `deleteVertx()` currently ignores the affected
@@ -1210,17 +1242,9 @@ Either define a case-insensitive identity policy intentionally or specify a comp
 
 The node table has an owner index but no foreign key to `ephemeral_entity`.
 
-The application creates the entity before inserting the node, but the database doesn't enforce that relationship.
-
-This may be intentional to avoid additional locking or Galera interactions.
-
-I would document whether:
-
-```text
-Every ephemeral node must have an existing entity.
-```
-
-is a database invariant or simply an application convention.
+The store currently upserts the entity before inserting the node. As discussed in EPH-21,
+the core should not require an entity row or a foreign key to one. Any owner-existence
+requirement belongs to the application.
 
 ## Configurable tables
 
@@ -1511,6 +1535,9 @@ A small amount of bounded jitter can improve database load distribution without 
 # 13. Suggested development roadmap
 
 ## Phase 1 — Correctness hardening
+
+Address EPH-21 first: move durable entity management out of the core without losing
+serialization in the optional status hooks.
 
 I would do these before adding new features.
 
