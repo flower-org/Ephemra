@@ -38,10 +38,11 @@ public interface EphemeralNodeListener {
   /**
    * The node failed and is stopped, e.g. on an exception a store threw where it should have returned a failed
    * future. A voting node stops voting, and no instance is established after the failure. An established instance
-   * is lost first ({@link LossReason#FAILED}), and this is called only once its wrap-up is done, under the same
-   * {@link EphemraConfig#wrapUpTimeoutPolicy()} as any loss, so a replacement node started from here doesn't
-   * overlap it. {@link EphemeralNode#established()} fails with {@code error}, and {@link EphemeralNode#close()}
-   * too, once this has been called. Start a new node to continue. Called once.
+   * is lost first ({@link LossReason#FAILED}), and this is called only once its wrap-up, and that of an instance
+   * lost just before, is done, under the same {@link EphemraConfig#wrapUpTimeoutPolicy()} as any loss, so a
+   * replacement node started from here doesn't overlap them. {@link EphemeralNode#established()} fails with
+   * {@code error}, and {@link EphemeralNode#close()} too, once this has been called. Start a new node to continue.
+   * Called once.
    */
   default void onFailed(Throwable error) {}
 }

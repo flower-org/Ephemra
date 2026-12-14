@@ -26,6 +26,8 @@ import org.junit.jupiter.api.Test;
 /** The node's lifecycle when one of its Flows fails: what's published, and what the listener is told. */
 public class NodeRuntimeTest {
   private final List<String> events = new CopyOnWriteArrayList<>();
+  /** The listener's wrap-up of a lost instance. */
+  private CompletableFuture<Void> wrapUp = CompletableFuture.completedFuture(null);
   private final NodeRuntime node =
       NodeRuntime.create(
           "A",
@@ -45,7 +47,7 @@ public class NodeRuntimeTest {
             @Override
             public CompletableFuture<Void> onLost(String nodeId, LossReason reason) {
               events.add("lost " + nodeId + " " + reason);
-              return CompletableFuture.completedFuture(null);
+              return wrapUp;
             }
 
             @Override
@@ -85,6 +87,41 @@ public class NodeRuntimeTest {
     // Lost once: the same wrap-up, and no second onLost
     assertTrue(node.lost(instance, LossReason.CLOSED).isDone());
     assertEquals(3, events.size());
+  }
+
+  @Test
+  void aFailureDuringAnEarlierLossWaitsForItsWrapUp() {
+    EphemeralNodeInstance instance = new EphemeralNodeInstance("a");
+    instance.start(System.nanoTime());
+    CompletableFuture<Void> flow = new CompletableFuture<>();
+    node.trackFlow("SomeFlow", flow);
+    assertTrue(node.established(instance));
+    wrapUp = new CompletableFuture<>();
+
+    // The instance is lost, its wrap-up pending, when another Flow fails
+    CompletableFuture<Void> lost = node.lost(instance, LossReason.ABANDON);
+    flow.completeExceptionally(new IllegalStateException("boom"));
+    assertEquals(List.of("established a", "lost a ABANDON"), events, "onFailed waits for the wrap-up");
+
+    wrapUp.complete(null);
+    assertTrue(lost.isDone());
+    assertEquals(List.of("established a", "lost a ABANDON", "failed"), events, "one onLost");
+  }
+
+  @Test
+  void aLossRacingWithTheFailureIsReportedAsFailed() {
+    EphemeralNodeInstance instance = new EphemeralNodeInstance("a");
+    instance.start(System.nanoTime());
+    CompletableFuture<Void> flow = new CompletableFuture<>();
+    node.trackFlow("SomeFlow", flow);
+    assertTrue(node.established(instance));
+    // The heartbeat Flow, woken by the close signal the failure completes, closes the instance first
+    CompletableFuture<Void> unused = node.closeSignal.thenRun(() -> {
+      CompletableFuture<Void> closed = node.lost(instance, LossReason.CLOSED);
+    });
+
+    flow.completeExceptionally(new IllegalStateException("boom"));
+    assertEquals(List.of("established a", "lost a FAILED", "failed"), events);
   }
 
   /** The lifecycle doesn't touch the store. */

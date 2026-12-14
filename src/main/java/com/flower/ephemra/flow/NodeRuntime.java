@@ -58,6 +58,12 @@ public final class NodeRuntime implements EphemeralNode {
   /** Completes once a failed node's wrap-up is done and the listener is told; see {@link #failed}. */
   @Nullable private volatile CompletableFuture<Void> failureHandled;
   /**
+   * When the node may go on after the last lost instance: once its wrap-up is done, or, with {@link
+   * WrapUpTimeoutPolicy#CONTINUE}, {@code wrapUpTimeout} after the loss. Kept after the instance is no longer
+   * current, so a failure during the wrap-up waits for it. Guarded by this object's lock.
+   */
+  private CompletableFuture<Void> lastWrapUpProceed = CompletableFuture.completedFuture(null);
+  /**
    * Listener callbacks, queued under this object's lock in the order of the state changes they report, and run one
    * at a time outside it, so application code never runs under the lock; see {@link #notifyListener}.
    */
@@ -253,6 +259,7 @@ public final class NodeRuntime implements EphemeralNode {
             : error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
     CompletableFuture<Void> handled = new CompletableFuture<>();
     EphemeralNodeInstance instance;
+    CompletableFuture<Void> earlierWrapUp;
     synchronized (this) {
       if (failure != null) {
         return;
@@ -260,6 +267,8 @@ public final class NodeRuntime implements EphemeralNode {
       failure = cause;
       failureHandled = handled;
       instance = current;
+      // An instance lost before the failure may still be wrapping up
+      earlierWrapUp = lastWrapUpProceed;
       nextEstablished.completeExceptionally(cause);
     }
     LOGGER.log(
@@ -269,12 +278,15 @@ public final class NodeRuntime implements EphemeralNode {
     // Stops the other Flow
     closeSignal.complete(null);
     votingNow(false);
-    CompletableFuture<Void> wrapUp =
-        instance == null ? CompletableFuture.completedFuture(null) : lost(instance, LossReason.FAILED);
-    CompletableFuture<Void> waited =
-        config.wrapUpTimeoutPolicy() == WrapUpTimeoutPolicy.KEEP_WAITING
-            ? wrapUp
-            : wrapUp.copy().completeOnTimeout(null, config.wrapUpTimeout().toNanos(), TimeUnit.NANOSECONDS);
+    if (instance != null) {
+      CompletableFuture<Void> unusedWrapUp = lost(instance, LossReason.FAILED);
+    }
+    CompletableFuture<Void> latestWrapUp;
+    synchronized (this) {
+      latestWrapUp = lastWrapUpProceed;
+    }
+    // Under the same policy as any loss, and from when each loss happened
+    CompletableFuture<Void> waited = CompletableFuture.allOf(earlierWrapUp, latestWrapUp);
     CompletableFuture<?> unused =
         waited.whenComplete(
             (v, e) -> {
@@ -368,6 +380,7 @@ public final class NodeRuntime implements EphemeralNode {
     CompletableFuture<Void> listenerWrapUp = new CompletableFuture<>();
     CompletableFuture<Void> lossHookDone = new CompletableFuture<>();
     CompletableFuture<Void> wrapUp;
+    LossReason lossReason;
     synchronized (this) {
       CompletableFuture<Void> earlier = instance.wrapUp;
       if (earlier != null) {
@@ -375,21 +388,28 @@ public final class NodeRuntime implements EphemeralNode {
       }
       wrapUp = CompletableFuture.allOf(listenerWrapUp, lossHookDone);
       instance.wrapUp = wrapUp;
+      lastWrapUpProceed =
+          config.wrapUpTimeoutPolicy() == WrapUpTimeoutPolicy.KEEP_WAITING
+              ? wrapUp
+              : wrapUp.copy().completeOnTimeout(null, config.wrapUpTimeout().toNanos(), TimeUnit.NANOSECONDS);
+      // Once the node has failed, any loss is because of it: e.g. its other Flow, woken by the failure, closing
+      // the instance before the failure path does
+      lossReason = failure != null ? LossReason.FAILED : reason;
       current = null;
       // Before completing instance.ended, so whoever wakes on it gets the future for the next instance
       Throwable failed = failure;
       nextEstablished = failed == null ? new CompletableFuture<>() : CompletableFuture.failedFuture(failed);
-      instance.ended.complete(reason);
-      enqueueNotification("onLost", () -> tellListenerLost(instance, reason, listenerWrapUp));
+      instance.ended.complete(lossReason);
+      enqueueNotification("onLost", () -> tellListenerLost(instance, lossReason, listenerWrapUp));
     }
-    if (reason != LossReason.CLOSED) {
-      LOGGER.warning("Ephemra: lost " + instance + " of " + ownerEntityId + " (" + reason + ")");
+    if (lossReason != LossReason.CLOSED) {
+      LOGGER.warning("Ephemra: lost " + instance + " of " + ownerEntityId + " (" + lossReason + ")");
     }
     drainNotifications();
     Function<LostNode, CompletableFuture<Void>> runner = lossHookRunner;
     if (runner != null) {
       CompletableFuture<?> unused =
-          runLossHook(runner, new LostNode(instance.nodeId, ownerEntityId, voting, reason))
+          runLossHook(runner, new LostNode(instance.nodeId, ownerEntityId, voting, lossReason))
               .thenRun(() -> lossHookDone.complete(null));
     } else {
       lossHookDone.complete(null);
