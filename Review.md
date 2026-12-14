@@ -1508,33 +1508,13 @@ That is a genuinely useful capability, and I think it warrants a standalone proj
 
 **Baseline:** `a32494d`, implementation through `1d6f8d7`. The scores and test counts above
 describe the original review. EPH-01 through EPH-08 remain closed. EPH-09 through EPH-14
-remain open, with three additional findings below.
+remain open, with two additional findings below.
 
 **Current assessment:** I'd pilot Ephemra for worker membership and transactional cleanup with
 a small group of independently deployed voters. Final local expiry, supervised Flows, explicit
 wrap-up policies and separate limits for abandoned operations materially improve recovery.
-The two most important remaining questions are whether the group can still vote when a database
-path degrades, and whether application invariants hold across different Galera members.
-
-## EPH-15. Heartbeating voters can stop contributing votes
-
-**Impact: Availability.** See `flow/ExpirySweepFlow.java:138–182`,
-`flow/EphemeralNodesObservationState.java:184,246–260` and
-`EphemraSimulationTest.abandonedSweepReadsAreBoundedSeparatelyFromHeartbeats`.
-
-With three voters, let two retain healthy heartbeat connections while their sweep reads
-continually fail. The third still needs two marks for a newly stalled worker. Cleanup stops
-even though all three node handles look healthy. Fast failed reads need not increment the
-abandoned-operation counters at all.
-
-The independent budgets are working as intended. What's missing is a way to distinguish
-**a live process from a functioning voter**. Expose the age of the last successful snapshot
-and completed sweep, consecutive failures and mark/delete outcomes. Alert on sustained loss
-of voting capacity rather than automatically lowering quorum on a transient error.
-
-**Regression test:** Fail two sweep paths, crash a non-voter, and verify that one vote cannot
-delete it. Restore one sweep and verify that cleanup commits once. Exercise both immediately
-failed and hung reads, and check that degraded voting is observable in both cases.
+The most important remaining question is whether application invariants hold across different
+Galera members.
 
 ## EPH-16. The entity `OFFLINE` example can miss the last departure
 
