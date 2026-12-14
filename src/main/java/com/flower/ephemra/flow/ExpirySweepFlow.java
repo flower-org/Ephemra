@@ -18,7 +18,7 @@ import com.flower.anno.params.transit.Terminal;
 import com.flower.conf.OutPrm;
 import com.flower.conf.ReturnValueOrException;
 import com.flower.conf.Transition;
-import com.flower.ephemra.store.ActiveNode;
+import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
 import com.flower.eventbus.FlowEventBus;
@@ -43,10 +43,11 @@ import java.util.concurrent.Executor;
 @DisableDefaultEventProfiles(all = true)
 public class ExpirySweepFlow {
   @State final NodeRuntime node;
-  @State final ObservedEphemeralNodes observedNodes = new ObservedEphemeralNodes();
+  @State final EphemeralNodesObservationState observedNodes = new EphemeralNodesObservationState();
   /** The instance this sweep votes as. */
   @State(init = Init.INITIALIZED) EphemeralNodeInstance voter = new EphemeralNodeInstance("");
-  @State(init = Init.INITIALIZED) ObservedEphemeralNodes.TickPlan plan = ObservedEphemeralNodes.TickPlan.empty();
+  @State(init = Init.INITIALIZED)
+  EphemeralNodesObservationState.TickPlan plan = EphemeralNodesObservationState.TickPlan.empty();
   /** The future AWAIT_INSTANCE waits for: the node's next established instance. */
   @State(init = Init.INITIALIZED)
   CompletableFuture<EphemeralNodeInstance> awaited = new CompletableFuture<>();
@@ -73,7 +74,7 @@ public class ExpirySweepFlow {
   @TransitFunction
   static Transition AFTER_AWAIT_INSTANCE(
       @In NodeRuntime node,
-      @In ObservedEphemeralNodes observedNodes,
+      @In EphemeralNodesObservationState observedNodes,
       @In CompletableFuture<EphemeralNodeInstance> awaited,
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
@@ -110,7 +111,7 @@ public class ExpirySweepFlow {
   @TransitFunction
   static Transition AFTER_WAIT(
       @In NodeRuntime node,
-      @In ObservedEphemeralNodes observedNodes,
+      @In EphemeralNodesObservationState observedNodes,
       @In EphemeralNodeInstance voter,
       @InRet Optional<CompletableFuture<?>> fired,
       @StepRef(note = "tick interval elapsed") Transition READ,
@@ -130,7 +131,7 @@ public class ExpirySweepFlow {
   @StepFunction(transit = "AFTER_READ", note = "Read ACTIVE nodes and marks, then Mark and Check")
   static CompletableFuture<Snapshot> READ(@In NodeRuntime node, @Exec Executor exec) {
     return node.store
-        .readActiveNodes()
+        .readEphemeralNodeRecords()
         .thenComposeAsync(
             nodes -> node.store.readMarks().thenApply(marks -> new Snapshot(nodes, marks)), exec);
   }
@@ -140,9 +141,9 @@ public class ExpirySweepFlow {
   static Transition AFTER_READ(
       @In NodeRuntime node,
       @In EphemeralNodeInstance voter,
-      @In ObservedEphemeralNodes observedNodes,
+      @In EphemeralNodesObservationState observedNodes,
       @InRetOrException ReturnValueOrException<Snapshot> read,
-      @Out(out = Output.OPTIONAL) OutPrm<ObservedEphemeralNodes.TickPlan> plan,
+      @Out(out = Output.OPTIONAL) OutPrm<EphemeralNodesObservationState.TickPlan> plan,
       @StepRef(note = "tick planned") Transition WRITE_MARKS,
       @StepRef(note = "read failed, or node lost") Transition WAIT) {
     if (read.exception().isEmpty() && !voter.ended.isDone()) {
@@ -155,7 +156,7 @@ public class ExpirySweepFlow {
   }
 
   @StepFunction(transit = "AFTER_WRITE_MARKS", note = "Upsert this voter's new marks")
-  static CompletableFuture<Void> WRITE_MARKS(@In NodeRuntime node, @In ObservedEphemeralNodes.TickPlan plan) {
+  static CompletableFuture<Void> WRITE_MARKS(@In NodeRuntime node, @In EphemeralNodesObservationState.TickPlan plan) {
     return node.store.upsertMarks(plan.newMarks);
   }
 
@@ -163,7 +164,7 @@ public class ExpirySweepFlow {
   static Transition AFTER_WRITE_MARKS(
       @In NodeRuntime node,
       @In EphemeralNodeInstance voter,
-      @In ObservedEphemeralNodes.TickPlan plan,
+      @In EphemeralNodesObservationState.TickPlan plan,
       @InRetOrException ReturnValueOrException<Void> written,
       @StepRef(note = "written, candidates to expire") Transition EXPIRE,
       @StepRef(note = "write failed, or nothing to expire") Transition DELETE) {
@@ -180,7 +181,7 @@ public class ExpirySweepFlow {
       note = "Conditional ACTIVE -> EXPIRED with the expiry hook, for one candidate")
   static CompletableFuture<Boolean> EXPIRE(
       @In NodeRuntime node,
-      @In ObservedEphemeralNodes.TickPlan plan,
+      @In EphemeralNodesObservationState.TickPlan plan,
       @Out OutPrm<String> expiring) {
     ExpireRequest request = plan.toExpire.remove();
     expiring.setOutValue(request.node().nodeId());
@@ -191,8 +192,8 @@ public class ExpirySweepFlow {
   static Transition AFTER_EXPIRE(
       @In NodeRuntime node,
       @In EphemeralNodeInstance voter,
-      @In ObservedEphemeralNodes observedNodes,
-      @In ObservedEphemeralNodes.TickPlan plan,
+      @In EphemeralNodesObservationState observedNodes,
+      @In EphemeralNodesObservationState.TickPlan plan,
       @In String expiring,
       @InRetOrException ReturnValueOrException<Boolean> expired,
       @StepRef(note = "next candidate") Transition EXPIRE,
@@ -209,7 +210,7 @@ public class ExpirySweepFlow {
   /** Delete: tombstones past {@code tombstoneGrace} with their marks and the delete hook, then stale marks. */
   @StepFunction(transit = "AFTER_DELETE", note = "Delete old tombstones with the delete hook, and stale marks")
   static CompletableFuture<Void> DELETE(
-      @In NodeRuntime node, @In ObservedEphemeralNodes.TickPlan plan, @Exec Executor exec) {
+      @In NodeRuntime node, @In EphemeralNodesObservationState.TickPlan plan, @Exec Executor exec) {
     CompletableFuture<Integer> deleted =
         node.deleteExpired(plan.wallNow.minus(node.config.tombstoneGrace()), node.config.deleteBatchSize());
     if (plan.hasStaleMarks) {
@@ -232,7 +233,7 @@ public class ExpirySweepFlow {
 
   /** Whether EXPIRE should run: candidates are left, and this node still votes as {@code voter}. */
   private static boolean mayExpire(
-      NodeRuntime node, EphemeralNodeInstance voter, ObservedEphemeralNodes.TickPlan plan) {
+      NodeRuntime node, EphemeralNodeInstance voter, EphemeralNodesObservationState.TickPlan plan) {
     boolean stillVoting = !voter.ended.isDone() && !node.closing();
     if (stillVoting) {
       return !plan.toExpire.isEmpty();
@@ -259,10 +260,10 @@ public class ExpirySweepFlow {
 
   /** One read of the {@code ACTIVE} nodes and all marks. */
   static final class Snapshot {
-    final List<ActiveNode> nodes;
+    final List<EphemeralNodeRecord> nodes;
     final List<NodeMark> marks;
 
-    Snapshot(List<ActiveNode> nodes, List<NodeMark> marks) {
+    Snapshot(List<EphemeralNodeRecord> nodes, List<NodeMark> marks) {
       this.nodes = nodes;
       this.marks = marks;
     }

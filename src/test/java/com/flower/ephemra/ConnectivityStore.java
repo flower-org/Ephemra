@@ -1,6 +1,6 @@
 package com.flower.ephemra;
 
-import com.flower.ephemra.store.ActiveNode;
+import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
@@ -76,8 +76,8 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<List<ActiveNode>> readActiveNodes() {
-    return connected && !hang ? delegate.readActiveNodes() : unavailable();
+  public CompletableFuture<List<EphemeralNodeRecord>> readEphemeralNodeRecords() {
+    return connected && !hang ? delegate.readEphemeralNodeRecords() : unavailable();
   }
 
   @Override

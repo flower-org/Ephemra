@@ -1,6 +1,6 @@
 package com.flower.ephemra;
 
-import com.flower.ephemra.store.ActiveNode;
+import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
@@ -93,12 +93,12 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   @Override
-  public synchronized CompletableFuture<List<ActiveNode>> readActiveNodes() {
-    List<ActiveNode> result = new ArrayList<>();
+  public synchronized CompletableFuture<List<EphemeralNodeRecord>> readEphemeralNodeRecords() {
+    List<EphemeralNodeRecord> result = new ArrayList<>();
     for (NodeRow row : nodes.values()) {
       if (row.status.equals("ACTIVE")) {
         result.add(
-            new ActiveNode(row.nodeId, row.ownerEntityId, row.voting, row.version, row.lastHeartbeatAt));
+            new EphemeralNodeRecord(row.nodeId, row.ownerEntityId, row.voting, row.version, row.lastHeartbeatAt));
       }
     }
     return CompletableFuture.completedFuture(result);
@@ -122,7 +122,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     NodeRow before;
     Map<String, String> entitiesBefore;
     synchronized (this) {
-      ActiveNode node = request.node();
+      EphemeralNodeRecord node = request.node();
       NodeRow row = nodes.get(node.nodeId());
       if (row == null || !row.status.equals("ACTIVE") || row.version != node.heartbeatVersion()) {
         return CompletableFuture.completedFuture(false);

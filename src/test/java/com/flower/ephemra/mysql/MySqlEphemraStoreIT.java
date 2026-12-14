@@ -19,7 +19,7 @@ import com.flower.ephemra.ExpiryHook;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.LostNode;
-import com.flower.ephemra.store.ActiveNode;
+import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
 import io.vertx.core.Future;
@@ -140,11 +140,11 @@ public class MySqlEphemraStoreIT {
     await(store.insertNode("h1", "A", true, T0));
     assertThrows(ExecutionException.class, () -> await(store.insertNode("n1", "A", false, T0)));
 
-    List<ActiveNode> nodes = await(store.readActiveNodes());
+    List<EphemeralNodeRecord> nodes = await(store.readEphemeralNodeRecords());
     assertEquals(2, nodes.size());
-    ActiveNode n1 = nodes.stream().filter(n -> n.nodeId().equals("n1")).findFirst().orElseThrow();
-    assertEquals(new ActiveNode("n1", "A", false, 0, Instant.parse("2026-01-01T00:00:00.123Z")), n1);
-    assertTrue(nodes.stream().anyMatch(ActiveNode::voting));
+    EphemeralNodeRecord n1 = nodes.stream().filter(n -> n.nodeId().equals("n1")).findFirst().orElseThrow();
+    assertEquals(new EphemeralNodeRecord("n1", "A", false, 0, Instant.parse("2026-01-01T00:00:00.123Z")), n1);
+    assertTrue(nodes.stream().anyMatch(EphemeralNodeRecord::voting));
 
     assertTrue(await(store.heartbeat("n1", T0.plusSeconds(1))));
     assertTrue(await(store.heartbeat("n1", T0.plusSeconds(2))));
@@ -180,7 +180,7 @@ public class MySqlEphemraStoreIT {
     await(store.ensureEntity("A"));
     await(store.insertNode("n1", "A", false, T0));
     await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
-    ActiveNode node = active("n1");
+    EphemeralNodeRecord node = active("n1");
     List<ExpiredNode> hooked = new CopyOnWriteArrayList<>();
     ExpiryHook<SqlConnection> hook =
         (tx, expired) -> {
@@ -216,7 +216,7 @@ public class MySqlEphemraStoreIT {
     assertEquals(MySqlEphemraStore.toDb(T0), row.getLocalDateTime("expired_at"));
     assertEquals("B", row.getString("expired_by"));
     assertEquals("OFFLINE", entityStatus("A"));
-    assertTrue(await(store.readActiveNodes()).isEmpty());
+    assertTrue(await(store.readEphemeralNodeRecords()).isEmpty());
   }
 
   @Test
@@ -224,7 +224,7 @@ public class MySqlEphemraStoreIT {
     await(store.ensureEntity("A"));
     await(store.insertNode("n1", "A", false, T0));
     await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
-    ActiveNode node = active("n1");
+    EphemeralNodeRecord node = active("n1");
 
     ExpiryHook<SqlConnection> failing =
         (tx, expired) ->
@@ -248,7 +248,7 @@ public class MySqlEphemraStoreIT {
     await(
         store.upsertMarks(
             List.of(new NodeMark("n1", "B", 0, 5000, T0), new NodeMark("n1", "C", 0, 5000, T0))));
-    ActiveNode node = active("n1");
+    EphemeralNodeRecord node = active("n1");
     AtomicInteger hookRuns = new AtomicInteger();
     // Holds the row lock for a while, so the other transaction has to wait for it
     ExpiryHook<SqlConnection> slow =
@@ -512,13 +512,13 @@ public class MySqlEphemraStoreIT {
     await(store2.upsertMarks(List.of(new NodeMark("n1", "B", 1, 5000, T0))));
 
     assertEquals(0, active("n1").heartbeatVersion());
-    assertEquals(1, await(store2.readActiveNodes()).get(0).heartbeatVersion());
+    assertEquals(1, await(store2.readEphemeralNodeRecords()).get(0).heartbeatVersion());
     assertTrue(await(store.readMarks()).isEmpty());
     // Group 1's housekeeping leaves group 2's marks alone
     assertEquals(0, await(store.deleteStaleMarks()));
     assertEquals(1, await(store2.readMarks()).size());
 
-    ActiveNode n1InGroup2 = await(store2.readActiveNodes()).get(0);
+    EphemeralNodeRecord n1InGroup2 = await(store2.readEphemeralNodeRecords()).get(0);
     assertTrue(
         await(store2.expire(new ExpireRequest(n1InGroup2, List.of("B"), 1, "B", T0), ExpiryHook.none())));
     assertEquals("EXPIRED", nodeStatus(GROUP2, "n1"));
@@ -594,7 +594,7 @@ public class MySqlEphemraStoreIT {
 
   // ---------------------------------------------------------------- helpers
 
-  private static ExpireRequest request(ActiveNode node, List<String> liveVoters, int quorum) {
+  private static ExpireRequest request(EphemeralNodeRecord node, List<String> liveVoters, int quorum) {
     return new ExpireRequest(node, liveVoters, quorum, "B", T0);
   }
 
@@ -605,13 +605,13 @@ public class MySqlEphemraStoreIT {
   private static void expireWithQuorum(String nodeId, long version, String marker, Instant now)
       throws Exception {
     await(store.upsertMarks(List.of(new NodeMark(nodeId, marker, version, 5000, now))));
-    ActiveNode node = active(nodeId);
+    EphemeralNodeRecord node = active(nodeId);
     assertTrue(
         await(store.expire(new ExpireRequest(node, List.of(marker), 1, marker, now), ExpiryHook.none())));
   }
 
-  private static ActiveNode active(String nodeId) throws Exception {
-    return await(store.readActiveNodes()).stream()
+  private static EphemeralNodeRecord active(String nodeId) throws Exception {
+    return await(store.readEphemeralNodeRecords()).stream()
         .filter(n -> n.nodeId().equals(nodeId))
         .findFirst()
         .orElseThrow();

@@ -96,10 +96,10 @@ public record EphemraConfig(
   }
 
   public static final class Builder {
-    private Duration heartbeatInterval = Duration.ofSeconds(2);
+    private Duration heartbeatInterval = Duration.ofSeconds(3);
     private Duration expiryThreshold = Duration.ofSeconds(10);
-    private Duration tickInterval = Duration.ofSeconds(1);
-    private Duration safetyMargin = Duration.ofSeconds(2);
+    private Duration tickInterval = Duration.ofSeconds(2);
+    private Duration safetyMargin = Duration.ofSeconds(3);
     private int minQuorum = 1;
     private Duration timestampTolerance = Duration.ofSeconds(30);
     private Duration tombstoneGrace = Duration.ofSeconds(60);

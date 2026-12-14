@@ -16,7 +16,7 @@ import java.util.List;
  * </ul>
  */
 public record ExpireRequest(
-    ActiveNode node, List<String> liveVoters, int quorum, String expiredBy, Instant now) {
+    EphemeralNodeRecord node, List<String> liveVoters, int quorum, String expiredBy, Instant now) {
   public ExpireRequest {
     liveVoters = List.copyOf(liveVoters);
   }

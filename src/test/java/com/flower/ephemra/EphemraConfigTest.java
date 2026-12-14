@@ -10,23 +10,23 @@ public class EphemraConfigTest {
   @Test
   void defaultsMatchTheDesignDoc() {
     EphemraConfig config = EphemraConfig.DEFAULTS;
-    assertEquals(Duration.ofSeconds(2), config.heartbeatInterval());
+    assertEquals(Duration.ofSeconds(3), config.heartbeatInterval());
     assertEquals(Duration.ofSeconds(10), config.expiryThreshold());
-    assertEquals(Duration.ofSeconds(1), config.tickInterval());
-    assertEquals(Duration.ofSeconds(2), config.safetyMargin());
+    assertEquals(Duration.ofSeconds(2), config.tickInterval());
+    assertEquals(Duration.ofSeconds(3), config.safetyMargin());
     assertEquals(1, config.minQuorum());
     assertEquals(Duration.ofSeconds(30), config.timestampTolerance());
     assertEquals(Duration.ofSeconds(60), config.tombstoneGrace());
-    assertEquals(Duration.ofSeconds(8), config.localLossTimeout());
+    assertEquals(Duration.ofSeconds(7), config.localLossTimeout());
     assertEquals(Duration.ofSeconds(10), config.wrapUpTimeout());
   }
 
   @Test
   void retryDelayDoublesFromHeartbeatIntervalUpToExpiryThreshold() {
     EphemraConfig config = EphemraConfig.DEFAULTS;
-    assertEquals(Duration.ofSeconds(2), config.retryDelay(1));
-    assertEquals(Duration.ofSeconds(4), config.retryDelay(2));
-    assertEquals(Duration.ofSeconds(8), config.retryDelay(3));
+    assertEquals(Duration.ofSeconds(3), config.retryDelay(1));
+    assertEquals(Duration.ofSeconds(6), config.retryDelay(2));
+    assertEquals(Duration.ofSeconds(10), config.retryDelay(3));
     assertEquals(Duration.ofSeconds(10), config.retryDelay(4));
     assertEquals(Duration.ofSeconds(10), config.retryDelay(1000));
   }

@@ -5,7 +5,7 @@ import com.flower.ephemra.ExpiredNode;
 import com.flower.ephemra.ExpiryHook;
 import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LostNode;
-import com.flower.ephemra.store.ActiveNode;
+import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
@@ -56,7 +56,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private static final String HEARTBEAT_SQL =
       "UPDATE {node} SET heartbeat_version = heartbeat_version + 1, last_heartbeat_at = ? "
           + "WHERE ephemeral_node_id = ? AND status = 'ACTIVE'";
-  private static final String READ_ACTIVE_NODES_SQL =
+  private static final String READ_EPHEMERAL_NODE_RECORDS_SQL =
       "SELECT ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at "
           + "FROM {node} WHERE status = 'ACTIVE'";
   private static final String READ_MARKS_SQL =
@@ -90,7 +90,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private final String ensureEntitySql;
   private final String insertNodeSql;
   private final String heartbeatSql;
-  private final String readActiveNodesSql;
+  private final String readEphemeralNodeRecordsSql;
   private final String readMarksSql;
   private final String upsertMarkSql;
   private final String expirePrefixSql;
@@ -108,7 +108,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     this.ensureEntitySql = tables.render(ENSURE_ENTITY_SQL);
     this.insertNodeSql = tables.render(INSERT_NODE_SQL);
     this.heartbeatSql = tables.render(HEARTBEAT_SQL);
-    this.readActiveNodesSql = tables.render(READ_ACTIVE_NODES_SQL);
+    this.readEphemeralNodeRecordsSql = tables.render(READ_EPHEMERAL_NODE_RECORDS_SQL);
     this.readMarksSql = tables.render(READ_MARKS_SQL);
     this.upsertMarkSql = tables.render(UPSERT_MARK_SQL);
     this.expirePrefixSql = tables.render(EXPIRE_PREFIX_SQL);
@@ -169,19 +169,19 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   @Override
-  public CompletableFuture<List<ActiveNode>> readActiveNodes() {
-    return toCompletable(readActiveNodesVertx());
+  public CompletableFuture<List<EphemeralNodeRecord>> readEphemeralNodeRecords() {
+    return toCompletable(readEphemeralNodeRecordsVertx());
   }
 
-  private Future<List<ActiveNode>> readActiveNodesVertx() {
-    return pool.query(readActiveNodesSql)
+  private Future<List<EphemeralNodeRecord>> readEphemeralNodeRecordsVertx() {
+    return pool.query(readEphemeralNodeRecordsSql)
         .execute()
         .map(
             rows -> {
-              List<ActiveNode> nodes = new ArrayList<>(rows.size());
+              List<EphemeralNodeRecord> nodes = new ArrayList<>(rows.size());
               for (Row row : rows) {
                 nodes.add(
-                    new ActiveNode(
+                    new EphemeralNodeRecord(
                         row.getString("ephemeral_node_id"),
                         row.getString("owner_entity_id"),
                         row.getInteger("voting") != 0,
@@ -253,7 +253,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     }
     String sql =
         expirePrefixSql + String.join(", ", Collections.nCopies(liveVoters.size(), "?")) + EXPIRE_SUFFIX;
-    ActiveNode node = request.node();
+    EphemeralNodeRecord node = request.node();
     Tuple params =
         Tuple.of(
             toDb(request.now()),

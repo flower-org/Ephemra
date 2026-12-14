@@ -29,7 +29,8 @@ public interface EphemraStore<TX> {
    */
   CompletableFuture<Boolean> heartbeat(String nodeId, Instant now);
 
-  CompletableFuture<List<ActiveNode>> readActiveNodes();
+  /** Reads the {@code ACTIVE} rows of {@code ephemeral_node}, voting nodes' and others'. */
+  CompletableFuture<List<EphemeralNodeRecord>> readEphemeralNodeRecords();
 
   CompletableFuture<List<NodeMark>> readMarks();
 

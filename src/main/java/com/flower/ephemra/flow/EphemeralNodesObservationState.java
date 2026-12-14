@@ -1,7 +1,7 @@
 package com.flower.ephemra.flow;
 
 import com.flower.ephemra.Anomaly;
-import com.flower.ephemra.store.ActiveNode;
+import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.ExpireRequest;
 import com.flower.ephemra.store.NodeMark;
 import java.time.Instant;
@@ -21,7 +21,7 @@ import javax.annotation.Nullable;
  * One voting node's view of the other nodes: the stall map of docs/design.md#1-mark, and the anomalies already
  * reported. Owned by {@link ExpirySweepFlow}, whose Steps run one at a time, so it needs no locking.
  */
-final class ObservedEphemeralNodes {
+final class EphemeralNodesObservationState {
   /** What a tick decided, from one read of nodes and marks. */
   static final class TickPlan {
     static TickPlan empty() {
@@ -67,33 +67,34 @@ final class ObservedEphemeralNodes {
   }
 
   /** Mark and Check: updates the stall map, reports anomalies, and plans the tick's writes. */
-  TickPlan process(NodeRuntime env, EphemeralNodeInstance voter, List<ActiveNode> nodes, List<NodeMark> marks) {
+  TickPlan process(
+      NodeRuntime env, EphemeralNodeInstance voter, List<EphemeralNodeRecord> nodes, List<NodeMark> marks) {
     long now = env.nanoTime();
     Instant wallNow = env.clock.instant();
     String self = voter.nodeId;
 
-    Map<String, ActiveNode> active = new LinkedHashMap<>();
-    for (ActiveNode node : nodes) {
-      active.put(node.nodeId(), node);
+    Map<String, EphemeralNodeRecord> recordsById = new LinkedHashMap<>();
+    for (EphemeralNodeRecord node : nodes) {
+      recordsById.put(node.nodeId(), node);
     }
-    observed.keySet().retainAll(active.keySet());
-    reported.keySet().retainAll(active.keySet());
+    observed.keySet().retainAll(recordsById.keySet());
+    reported.keySet().retainAll(recordsById.keySet());
 
     Map<String, List<NodeMark>> marksByNode = new HashMap<>();
     boolean hasStaleMarks = false;
     for (NodeMark mark : marks) {
       marksByNode.computeIfAbsent(mark.markedNodeId(), k -> new ArrayList<>()).add(mark);
-      ActiveNode node = active.get(mark.markedNodeId());
+      EphemeralNodeRecord node = recordsById.get(mark.markedNodeId());
       if (node != null && node.heartbeatVersion() != mark.observedVersion()) {
         hasStaleMarks = true;
       }
     }
     // Marks on nodes that aren't ACTIVE: either tombstones, removed by Delete, or orphans
-    if (!marksByNode.keySet().stream().allMatch(active::containsKey)) {
+    if (!marksByNode.keySet().stream().allMatch(recordsById::containsKey)) {
       hasStaleMarks = true;
     }
 
-    for (ActiveNode node : nodes) {
+    for (EphemeralNodeRecord node : nodes) {
       if (node.nodeId().equals(self)) {
         continue;
       }
@@ -113,7 +114,7 @@ final class ObservedEphemeralNodes {
       }
     }
     for (NodeMark mark : marks) {
-      if (active.containsKey(mark.markedNodeId()) && isFuture(env, mark.markedAt(), wallNow)) {
+      if (recordsById.containsKey(mark.markedNodeId()) && isFuture(env, mark.markedAt(), wallNow)) {
         report(
             env,
             new Anomaly(
@@ -124,15 +125,15 @@ final class ObservedEphemeralNodes {
             mark.markerNodeId());
       }
     }
-    checkSelf(env, voter, active, marksByNode);
+    checkSelf(env, voter, recordsById, marksByNode);
 
     Set<String> liveVoters = liveVoters(self, nodes, now, env.expiryNanos());
     env.liveVoters(liveVoters);
 
     // 1. Mark
     List<NodeMark> newMarks = new ArrayList<>();
-    List<ActiveNode> stalled = new ArrayList<>();
-    for (ActiveNode node : nodes) {
+    List<EphemeralNodeRecord> stalled = new ArrayList<>();
+    for (EphemeralNodeRecord node : nodes) {
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());
       if (seen == null) {
         continue;
@@ -158,7 +159,7 @@ final class ObservedEphemeralNodes {
 
     // 2. Check
     Deque<ExpireRequest> toExpire = new ArrayDeque<>();
-    for (ActiveNode node : stalled) {
+    for (EphemeralNodeRecord node : stalled) {
       ExpireRequest request =
           check(env, self, node, marksByNode.getOrDefault(node.nodeId(), List.of()), liveVoters, wallNow);
       if (request != null) {
@@ -173,7 +174,7 @@ final class ObservedEphemeralNodes {
   private ExpireRequest check(
       NodeRuntime env,
       String self,
-      ActiveNode node,
+      EphemeralNodeRecord node,
       List<NodeMark> nodeMarks,
       Set<String> liveVoters,
       Instant wallNow) {
@@ -223,8 +224,11 @@ final class ObservedEphemeralNodes {
 
   /** "Someone marked me expired, but I'm OK": marks at the voter's own current version while it heartbeats fine. */
   private void checkSelf(
-      NodeRuntime env, EphemeralNodeInstance voter, Map<String, ActiveNode> active, Map<String, List<NodeMark>> marksByNode) {
-    ActiveNode self = active.get(voter.nodeId);
+      NodeRuntime env,
+      EphemeralNodeInstance voter,
+      Map<String, EphemeralNodeRecord> recordsById,
+      Map<String, List<NodeMark>> marksByNode) {
+    EphemeralNodeRecord self = recordsById.get(voter.nodeId);
     if (self == null || voter.ended.isDone() || env.remainingNanos(voter) <= 0) {
       return;
     }
@@ -243,10 +247,10 @@ final class ObservedEphemeralNodes {
   }
 
   /** This voter plus every other voting node that changed within the last {@code N}. */
-  private Set<String> liveVoters(String self, List<ActiveNode> nodes, long now, long expiryNanos) {
+  private Set<String> liveVoters(String self, List<EphemeralNodeRecord> nodes, long now, long expiryNanos) {
     Set<String> live = new TreeSet<>();
     live.add(self);
-    for (ActiveNode node : nodes) {
+    for (EphemeralNodeRecord node : nodes) {
       if (!node.voting()) {
         continue;
       }
