@@ -281,17 +281,19 @@ the row on its next successful establishment. The new row has no previous status
 also writes `membership_version`, so even applications that never materialize owner status
 depend on an entity table and incur same-owner write conflicts. Heartbeats do not touch it.
 
-**Recommendation:** Remove the entity table and both entity writes from the core schema
-and store. Do not replace the upsert with a mandatory update or drop existing application
-data during migration. Keep the owner ID and index on `ephemeral_node`.
+**Recommendation:** Keep `ephemeral_entity` as the base table that application entities
+inherit from. Its only core column should be `ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY`.
+Remove `status` and `membership_version` from the base schema and both entity writes from
+the core store. The application owns entity creation and retirement. Preserve existing
+application data during migration and keep the owner ID and index on `ephemeral_node`.
 
-Move the `membership_version` example to application-owned `InsertHook` and `DeleteHook`
-implementations in the README. For materialized `ONLINE`/`OFFLINE` status, both hooks must
-write the same owner row in their respective node transactions to prevent Galera write skew
+If an application stores `ONLINE`/`OFFLINE` status, put that state and any serialization
+counter on its extension table, not the base. Show in the README how `InsertHook` and
+`DeleteHook` write the same application row in their node transactions to prevent Galera write skew
 (section 4.1). The application decides how to handle a missing owner.
 
-**Regression:** Establish, heartbeat and expire a node with only the node and mark tables.
-With an application entity table present and no hooks, verify that re-establishment neither
+**Regression:** Establish, heartbeat and expire a node with an ID-only base table and no
+application hooks. Verify that re-establishment neither
 recreates a retired owner nor changes an existing one. Retain the two-member membership race
 test using the opt-in hooks.
 
@@ -1242,9 +1244,9 @@ Either define a case-insensitive identity policy intentionally or specify a comp
 
 The node table has an owner index but no foreign key to `ephemeral_entity`.
 
-The store currently upserts the entity before inserting the node. As discussed in EPH-21,
-the core should not require an entity row or a foreign key to one. Any owner-existence
-requirement belongs to the application.
+The store currently upserts the entity before inserting the node. Keep `ephemeral_entity`
+as the identity base for application entities (EPH-21). Retaining the table does not mean
+that starting a node should create its owner or update application state.
 
 ## Configurable tables
 
