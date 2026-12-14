@@ -28,6 +28,7 @@ public final class MySqlTables {
   private static final String SCHEMA_RESOURCE = "ephemra-schema.sql";
   private static final Pattern CREATE_TABLE =
       Pattern.compile("CREATE TABLE IF NOT EXISTS (\\w+) \\(");
+  private static final Pattern REFERENCES = Pattern.compile("REFERENCES (\\w+) \\(");
 
   // After PART: of() validates with it during class initialization
   /** {@code ephemeral_entity}, {@code ephemeral_node} and {@code ephemeral_node_mark}. */
@@ -107,10 +108,16 @@ public final class MySqlTables {
       if (!create.find()) {
         throw new IllegalStateException("unexpected statement in " + SCHEMA_RESOURCE + ": " + statement);
       }
+      String renamed =
+          statement.substring(0, create.start(1))
+              + quote(forDefault(create.group(1)))
+              + statement.substring(create.end(1));
       statements.add(
-          (statement.substring(0, create.start(1))
-                  + quote(forDefault(create.group(1)))
-                  + statement.substring(create.end(1)))
+          REFERENCES
+              .matcher(renamed)
+              .replaceAll(
+                  reference ->
+                      Matcher.quoteReplacement("REFERENCES " + quote(forDefault(reference.group(1))) + " ("))
               .strip());
     }
     return statements;

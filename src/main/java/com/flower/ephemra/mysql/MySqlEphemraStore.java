@@ -46,6 +46,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   /** {@code ER_LOCK_DEADLOCK}; also how Galera reports a certification conflict. */
   static final int ER_LOCK_DEADLOCK = 1213;
+  /** {@code ER_NO_REFERENCED_ROW_2}: a foreign key's target doesn't exist. */
+  static final int ER_NO_REFERENCED_ROW = 1452;
 
   private static final String ENSURE_ENTITY_SQL =
       "INSERT INTO {entity} (ephemeral_entity_id) VALUES (?) "
@@ -56,16 +58,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private static final String HEARTBEAT_SQL =
       "UPDATE {node} SET heartbeat_version = heartbeat_version + 1, last_heartbeat_at = ? "
           + "WHERE ephemeral_node_id = ?";
-  // One statement, so one snapshot: the records with their marks, then the marks on records that no longer exist
+  // One statement, so one snapshot; a mark always has its node (foreign keys)
   private static final String READ_EPHEMERAL_NODES_SNAPSHOT_SQL =
       "SELECT n.ephemeral_node_id, n.owner_entity_id, n.voting, n.heartbeat_version, n.last_heartbeat_at, "
           + "m.marked_node_id, m.marker_node_id, m.observed_version, m.elapsed_ms, m.marked_at "
-          + "FROM {node} n LEFT JOIN {mark} m ON m.marked_node_id = n.ephemeral_node_id "
-          + "UNION ALL "
-          + "SELECT NULL, NULL, NULL, NULL, NULL, "
-          + "m.marked_node_id, m.marker_node_id, m.observed_version, m.elapsed_ms, m.marked_at "
-          + "FROM {mark} m LEFT JOIN {node} n ON n.ephemeral_node_id = m.marked_node_id "
-          + "WHERE n.ephemeral_node_id IS NULL";
+          + "FROM {node} n LEFT JOIN {mark} m ON m.marked_node_id = n.ephemeral_node_id";
   // VALUES() rather than a row alias: MariaDB, the usual Galera, doesn't support the alias syntax
   private static final String UPSERT_MARK_SQL =
       "INSERT INTO {mark} "
@@ -81,12 +78,10 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
           + "WHERE m.marked_node_id = n.ephemeral_node_id AND m.observed_version = ? "
           + "AND m.marker_node_id IN (";
   private static final String LOCK_FOR_DELETE_SUFFIX = ")) >= ? FOR UPDATE";
-  private static final String DELETE_NODE_MARKS_SQL = "DELETE FROM {mark} WHERE marked_node_id = ?";
+  // Marks on the node, and marks by it as a voter: a mark can't outlive either of its nodes
+  private static final String DELETE_NODE_MARKS_SQL =
+      "DELETE FROM {mark} WHERE marked_node_id = ? OR marker_node_id = ?";
   private static final String DELETE_NODE_SQL = "DELETE FROM {node} WHERE ephemeral_node_id = ?";
-  private static final String DELETE_STALE_MARKS_SQL =
-      "DELETE m FROM {mark} m "
-          + "LEFT JOIN {node} n ON n.ephemeral_node_id = m.marked_node_id "
-          + "WHERE n.ephemeral_node_id IS NULL OR n.heartbeat_version <> m.observed_version";
 
   private final Pool pool;
   private final MySqlTables tables;
@@ -98,7 +93,6 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private final String lockForDeletePrefixSql;
   private final String deleteNodeMarksSql;
   private final String deleteNodeSql;
-  private final String deleteStaleMarksSql;
 
   /** A store on the {@linkplain MySqlTables#DEFAULT default} tables. */
   public MySqlEphemraStore(Pool pool) {
@@ -116,7 +110,6 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     this.lockForDeletePrefixSql = tables.render(LOCK_FOR_DELETE_PREFIX_SQL);
     this.deleteNodeMarksSql = tables.render(DELETE_NODE_MARKS_SQL);
     this.deleteNodeSql = tables.render(DELETE_NODE_SQL);
-    this.deleteStaleMarksSql = tables.render(DELETE_STALE_MARKS_SQL);
   }
 
   public MySqlTables tables() {
@@ -186,7 +179,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
               List<NodeMark> marks = new ArrayList<>();
               for (Row row : rows) {
                 String nodeId = row.getString("ephemeral_node_id");
-                if (nodeId != null && !records.containsKey(nodeId)) {
+                if (!records.containsKey(nodeId)) {
                   records.put(
                       nodeId,
                       new EphemeralNodeRecord(
@@ -227,8 +220,9 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                   upsertMarkVertx(mark)
                       .otherwise(
                           err -> {
-                            // A conflict is left for the next tick, which marks the node again
-                            if (!isConflict(err)) {
+                            // A conflict is left for the next tick, which marks the node again. A node that
+                            // was deleted meanwhile, marked or marker, takes its marks with it
+                            if (!isConflict(err) && !isNodeGone(err)) {
                               errors.add(err);
                             }
                             return null;
@@ -291,7 +285,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                         rows -> {
                           if (rows.size() == 1) {
                             return runHook(() -> hook.onDelete(connection, request.deletedNode()))
-                                .compose(v -> connection.preparedQuery(deleteNodeMarksSql).execute(id))
+                                .compose(
+                                    v ->
+                                        connection
+                                            .preparedQuery(deleteNodeMarksSql)
+                                            .execute(Tuple.of(node.nodeId(), node.nodeId())))
                                 .compose(v -> connection.preparedQuery(deleteNodeSql).execute(id))
                                 .map(true);
                           } else {
@@ -299,18 +297,6 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                           }
                         }))
         .recover(err -> isConflict(err) ? Future.succeededFuture(false) : Future.failedFuture(err));
-  }
-
-  @Override
-  public CompletableFuture<Integer> deleteStaleMarks() {
-    return toCompletable(deleteStaleMarksVertx());
-  }
-
-  private Future<Integer> deleteStaleMarksVertx() {
-    return pool.query(deleteStaleMarksSql)
-        .execute()
-        .map(rows -> rows.rowCount())
-        .recover(err -> isConflict(err) ? Future.succeededFuture(0) : Future.failedFuture(err));
   }
 
   @Override
@@ -338,6 +324,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   static boolean isConflict(Throwable err) {
     return err instanceof MySQLException && ((MySQLException) err).getErrorCode() == ER_LOCK_DEADLOCK;
+  }
+
+  /** A mark's node, marked or marker, no longer exists. */
+  static boolean isNodeGone(Throwable err) {
+    return err instanceof MySQLException && ((MySQLException) err).getErrorCode() == ER_NO_REFERENCED_ROW;
   }
 
   static LocalDateTime toDb(Instant instant) {

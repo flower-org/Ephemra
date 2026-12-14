@@ -167,6 +167,7 @@ public class MySqlEphemraStoreIT {
 
   @Test
   void marksAreUpsertedPerMarker() throws Exception {
+    insertVoters("B", "C");
     await(store.insertNode("n1", "A", false, T0));
     await(store.upsertMarks(List.of()));
     await(
@@ -184,6 +185,7 @@ public class MySqlEphemraStoreIT {
 
   @Test
   void aMarkThatFailsDoesntStopTheOthers() throws Exception {
+    insertVoters("B", "C");
     await(store.insertNode("n1", "A", false, T0));
     NodeMark tooLong = new NodeMark("n1", "x".repeat(65), 0, 5000, T0);
 
@@ -205,6 +207,7 @@ public class MySqlEphemraStoreIT {
   @Test
   void deleteRequiresVersionAndQuorumAndRunsHookInTransaction() throws Exception {
     await(store.ensureEntity("A"));
+    insertVoters("B", "C");
     await(store.insertNode("n1", "A", false, T0));
     await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
     EphemeralNodeRecord node = record("n1");
@@ -240,13 +243,14 @@ public class MySqlEphemraStoreIT {
     assertEquals("DELETED", nodeStatus("n1"));
     assertEquals("OFFLINE", entityStatus("A"));
     EphemeralNodesSnapshot snapshot = await(store.readEphemeralNodesSnapshot());
-    assertTrue(snapshot.records().isEmpty());
+    assertEquals(List.of("B", "C"), snapshot.records().stream().map(EphemeralNodeRecord::nodeId).sorted().toList());
     assertTrue(snapshot.marks().isEmpty(), "the node's marks are deleted with it");
   }
 
   @Test
   void failedDeleteHookRollsBackTheDelete() throws Exception {
     await(store.ensureEntity("A"));
+    insertVoters("B");
     await(store.insertNode("n1", "A", false, T0));
     await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
     EphemeralNodeRecord node = record("n1");
@@ -270,6 +274,7 @@ public class MySqlEphemraStoreIT {
 
   @Test
   void deleteHookRunsBeforeTheNodeIsDeleted() throws Exception {
+    insertVoters("B");
     await(store.insertNode("n1", "A", false, T0));
     await(store.upsertMarks(List.of(new NodeMark("n1", "B", 0, 5000, T0))));
     sql("INSERT INTO " + REFERENCES + " (ref_id, node_id) VALUES ('r1', 'n1')");
@@ -289,6 +294,7 @@ public class MySqlEphemraStoreIT {
 
   @Test
   void concurrentDeletesHaveExactlyOneWinner() throws Exception {
+    insertVoters("B", "C");
     await(store.insertNode("n1", "A", false, T0));
     await(
         store.upsertMarks(
@@ -348,40 +354,42 @@ public class MySqlEphemraStoreIT {
 
   @Test
   void snapshotHasEachRecordOnceAndAllMarks() throws Exception {
+    insertVoters("B", "C");
     await(store.insertNode("n1", "A", true, T0));
     await(store.insertNode("n2", "A", false, T0));
     await(
         store.upsertMarks(
             List.of(new NodeMark("n1", "B", 0, 5000, T0), new NodeMark("n1", "C", 0, 6000, T0))));
-    // A mark on a node that no longer exists
-    await(store.upsertMarks(List.of(new NodeMark("gone", "B", 0, 5000, T0))));
 
     EphemeralNodesSnapshot snapshot = await(store.readEphemeralNodesSnapshot());
 
-    Instant at = T0.truncatedTo(ChronoUnit.MILLIS);
     assertEquals(
-        List.of(new EphemeralNodeRecord("n1", "A", true, 0, at), new EphemeralNodeRecord("n2", "A", false, 0, at)),
-        snapshot.records().stream().sorted(Comparator.comparing(EphemeralNodeRecord::nodeId)).toList());
+        List.of("B", "C", "n1", "n2"),
+        snapshot.records().stream().map(EphemeralNodeRecord::nodeId).sorted().toList());
+    assertEquals(new EphemeralNodeRecord("n1", "A", true, 0, T0.truncatedTo(ChronoUnit.MILLIS)), record("n1"));
     assertEquals(
-        List.of("gone/B", "n1/B", "n1/C"),
+        List.of("n1/B", "n1/C"),
         snapshot.marks().stream().map(m -> m.markedNodeId() + "/" + m.markerNodeId()).sorted().toList());
   }
 
   @Test
-  void deleteStaleMarksKeepsOnlyMarksAtTheCurrentVersion() throws Exception {
+  void aMarkExistsOnlyWhileBothItsNodesDo() throws Exception {
+    insertVoters("B", "C");
     await(store.insertNode("n1", "A", false, T0));
-    await(store.insertNode("n2", "A", false, T0));
+    // Marks on a node, or by a voter, that no longer exist are skipped, without failing the others
     await(
         store.upsertMarks(
             List.of(
+                new NodeMark("gone", "B", 0, 5000, T0),
+                new NodeMark("n1", "gone", 0, 5000, T0),
                 new NodeMark("n1", "B", 0, 5000, T0),
-                new NodeMark("n2", "B", 0, 5000, T0),
-                new NodeMark("gone", "B", 0, 5000, T0))));
-    await(store.heartbeat("n2", T0));
+                new NodeMark("n1", "C", 0, 5000, T0),
+                new NodeMark("B", "C", 0, 5000, T0))));
+    assertEquals(List.of("B/C", "n1/B", "n1/C"), markIds());
 
-    assertEquals(2, await(store.deleteStaleMarks()));
-    assertEquals(List.of(new NodeMark("n1", "B", 0, 5000, Instant.parse("2026-01-01T00:00:00.123Z"))),
-        await(store.readEphemeralNodesSnapshot()).marks());
+    // Deleting a voter deletes the marks on it and the marks by it, in the same transaction
+    assertTrue(await(store.delete(new DeleteRequest(record("B"), List.of("C"), 1, "C"), DeleteHook.none())));
+    assertEquals(List.of("n1/C"), markIds());
   }
 
   @Test
@@ -485,17 +493,20 @@ public class MySqlEphemraStoreIT {
       await(s.ensureEntity("A"));
       await(s.insertNode("n1", "A", false, T0));
     }
+    await(store2.insertNode("B", "V", true, T0));
     await(store2.heartbeat("n1", T0));
     await(store2.upsertMarks(List.of(new NodeMark("n1", "B", 1, 5000, T0))));
+    EphemeralNodeRecord n1InGroup2 =
+        await(store2.readEphemeralNodesSnapshot()).records().stream()
+            .filter(n -> n.nodeId().equals("n1"))
+            .findFirst()
+            .orElseThrow();
 
     assertEquals(0, record("n1").heartbeatVersion());
-    assertEquals(1, await(store2.readEphemeralNodesSnapshot()).records().get(0).heartbeatVersion());
+    assertEquals(1, n1InGroup2.heartbeatVersion());
     assertTrue(await(store.readEphemeralNodesSnapshot()).marks().isEmpty());
-    // Group 1's housekeeping leaves group 2's marks alone
-    assertEquals(0, await(store.deleteStaleMarks()));
     assertEquals(1, await(store2.readEphemeralNodesSnapshot()).marks().size());
 
-    EphemeralNodeRecord n1InGroup2 = await(store2.readEphemeralNodesSnapshot()).records().get(0);
     assertTrue(await(store2.delete(new DeleteRequest(n1InGroup2, List.of("B"), 1, "B"), DeleteHook.none())));
     assertEquals("DELETED", nodeStatus(GROUP2, "n1"));
     assertEquals("ACTIVE", nodeStatus(MySqlTables.DEFAULT, "n1"));
@@ -571,9 +582,25 @@ public class MySqlEphemraStoreIT {
   }
 
   private static void deleteWithQuorum(String nodeId, long version, String marker) throws Exception {
+    insertVoters(marker);
     await(store.upsertMarks(List.of(new NodeMark(nodeId, marker, version, 5000, T0))));
     EphemeralNodeRecord node = record(nodeId);
     assertTrue(await(store.delete(new DeleteRequest(node, List.of(marker), 1, marker), DeleteHook.none())));
+  }
+
+  /** Voting nodes, to be markers: a mark exists only while both its nodes do. */
+  private static void insertVoters(String... nodeIds) throws Exception {
+    for (String nodeId : nodeIds) {
+      await(store.insertNode(nodeId, "V", true, T0));
+    }
+  }
+
+  /** The marks, as {@code marked/marker}, sorted. */
+  private static List<String> markIds() throws Exception {
+    return await(store.readEphemeralNodesSnapshot()).marks().stream()
+        .map(m -> m.markedNodeId() + "/" + m.markerNodeId())
+        .sorted()
+        .toList();
   }
 
   private static EphemeralNodeRecord record(String nodeId) throws Exception {

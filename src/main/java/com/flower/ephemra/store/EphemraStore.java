@@ -33,27 +33,21 @@ public interface EphemraStore<TX> {
 
   /**
    * Inserts or replaces marks, keyed by {@code (markedNodeId, markerEntityId)}, each in its own statement: a mark that
-   * can't be written doesn't stop the others. Fails, once all were tried, if any couldn't be written for a reason
-   * other than a conflict.
+   * can't be written doesn't stop the others. A mark exists only while both its nodes do; one whose marked or marker
+   * node is gone is skipped. Fails, once all were tried, if any couldn't be written for another reason than that,
+   * or a conflict.
    */
   CompletableFuture<Void> upsertMarks(List<NodeMark> marks);
 
   /**
    * In one transaction: if the node is still at the requested version and has at least {@code quorum} marks at that
-   * version from {@code liveVoters}, runs {@code hook} and then deletes the node with its marks. The node is locked
-   * first, so it's deleted, and its hook committed, exactly once.
+   * version from {@code liveVoters}, runs {@code hook} and then deletes the node with its marks: marks on it, and
+   * marks by it as a voter. The node is locked first, so it's deleted, and its hook committed, exactly once.
    *
    * @return true if this call deleted the node; false if another voter did, the node heartbeated, or the quorum
    *     isn't met
    */
   CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<TX> hook);
-
-  /**
-   * Deletes marks whose node no longer exists, or is at a different version.
-   *
-   * @return the number of marks deleted
-   */
-  CompletableFuture<Integer> deleteStaleMarks();
 
   /** Runs {@code hook} in a new transaction, committed if the hook's future completes normally. */
   CompletableFuture<Void> runLossHook(LostNode node, LossHook<TX> hook);

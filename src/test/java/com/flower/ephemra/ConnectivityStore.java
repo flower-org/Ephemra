@@ -91,11 +91,6 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<Integer> deleteStaleMarks() {
-    return connected && !hang ? delegate.deleteStaleMarks() : unavailable();
-  }
-
-  @Override
   public CompletableFuture<Void> runLossHook(LostNode node, LossHook<TX> hook) {
     return connected && !hang ? delegate.runLossHook(node, hook) : unavailable();
   }

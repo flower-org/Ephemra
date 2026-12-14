@@ -160,11 +160,10 @@ public class ExpirySweepFlow {
       @In EphemeralNodesObservationState.TickPlan plan,
       @InRetOrException ReturnValueOrException<Void> written,
       @StepRef(note = "candidates to delete") Transition DELETE,
-      @StepRef(note = "no candidate; stale marks seen") Transition DELETE_STALE_MARKS,
-      @StepRef(note = "no candidate, no stale marks") Transition WAIT) {
+      @StepRef(note = "no candidate") Transition WAIT) {
     // Marks that weren't written don't stop the tick: DELETE counts the marks in the database
     written.exception().ifPresent(error -> node.warn("writing marks failed; the next tick writes them again", error));
-    return next(node, voter, plan, DELETE, DELETE_STALE_MARKS, WAIT);
+    return mayDelete(node, voter, plan) ? DELETE : WAIT;
   }
 
   /** Deletes one candidate, with the delete hook, if it's still at its version with a quorum of marks. */
@@ -189,46 +188,14 @@ public class ExpirySweepFlow {
       @In String deleting,
       @InRetOrException ReturnValueOrException<Boolean> deleted,
       @StepRef(note = "next candidate") Transition DELETE,
-      @StepRef(note = "no candidate left, or stopped voting; stale marks seen") Transition DELETE_STALE_MARKS,
-      @StepRef(note = "no candidate left, or stopped voting; no stale marks") Transition WAIT) {
+      @StepRef(note = "no candidate left, or stopped voting") Transition WAIT) {
     if (deleted.returnValue().orElse(false)) {
       observedNodes.deleted(deleting);
       NodeRuntime.LOGGER.info("Ephemra: deleted node " + deleting);
     }
     // Not deleted by this voter: another voter deleted it, it heartbeated, the quorum isn't met, or it failed
     deleted.exception().ifPresent(error -> node.warn("delete of " + deleting + " failed", error));
-    return next(node, voter, plan, DELETE, DELETE_STALE_MARKS, WAIT);
-  }
-
-  @StepFunction(transit = "AFTER_DELETE_STALE_MARKS", note = "Delete marks of deleted nodes, or at an old version")
-  static CompletableFuture<Integer> DELETE_STALE_MARKS(@In NodeRuntime node) {
-    return node.store.deleteStaleMarks();
-  }
-
-  @TransitFunction
-  static Transition AFTER_DELETE_STALE_MARKS(
-      @In NodeRuntime node,
-      @InRetOrException ReturnValueOrException<Integer> deleted,
-      @StepRef(note = "done") Transition WAIT) {
-    deleted.exception().ifPresent(error -> node.warn("deleting stale marks failed", error));
-    return WAIT;
-  }
-
-  /** The next step after marking or a delete: the next candidate, else stale marks, else the end of the tick. */
-  private static Transition next(
-      NodeRuntime node,
-      EphemeralNodeInstance voter,
-      EphemeralNodesObservationState.TickPlan plan,
-      Transition delete,
-      Transition deleteStaleMarks,
-      Transition waitForNextTick) {
-    if (mayDelete(node, voter, plan)) {
-      return delete;
-    } else if (plan.hasStaleMarks) {
-      return deleteStaleMarks;
-    } else {
-      return waitForNextTick;
-    }
+    return mayDelete(node, voter, plan) ? DELETE : WAIT;
   }
 
   /** Whether DELETE should run: candidates are left, and this node still votes as {@code voter}. */

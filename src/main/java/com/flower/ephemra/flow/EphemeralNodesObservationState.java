@@ -25,18 +25,16 @@ final class EphemeralNodesObservationState {
   /** What a tick decided, from one read of nodes and marks. */
   static final class TickPlan {
     static TickPlan empty() {
-      return new TickPlan(List.of(), new ArrayDeque<>(), false);
+      return new TickPlan(List.of(), new ArrayDeque<>());
     }
 
     final List<NodeMark> newMarks;
     /** Nodes that pass the quorum and timestamp checks in this voter's view; consumed by DELETE. */
     final Deque<DeleteRequest> toDelete;
-    final boolean hasStaleMarks;
 
-    TickPlan(List<NodeMark> newMarks, Deque<DeleteRequest> toDelete, boolean hasStaleMarks) {
+    TickPlan(List<NodeMark> newMarks, Deque<DeleteRequest> toDelete) {
       this.newMarks = newMarks;
       this.toDelete = toDelete;
-      this.hasStaleMarks = hasStaleMarks;
     }
   }
 
@@ -79,19 +77,9 @@ final class EphemeralNodesObservationState {
     reported.keySet().retainAll(recordsById.keySet());
 
     Map<String, List<NodeMark>> marksByNode = new HashMap<>();
-    boolean hasStaleMarks = false;
     for (NodeMark mark : marks) {
       marksByNode.computeIfAbsent(mark.markedNodeId(), k -> new ArrayList<>()).add(mark);
-      EphemeralNodeRecord node = recordsById.get(mark.markedNodeId());
-      if (node != null && node.heartbeatVersion() != mark.observedVersion()) {
-        hasStaleMarks = true;
-      }
     }
-    // Marks on nodes that no longer exist
-    if (!marksByNode.keySet().stream().allMatch(recordsById::containsKey)) {
-      hasStaleMarks = true;
-    }
-
     for (EphemeralNodeRecord node : nodes) {
       if (node.nodeId().equals(self)) {
         continue;
@@ -164,7 +152,7 @@ final class EphemeralNodesObservationState {
         toDelete.add(request);
       }
     }
-    return new TickPlan(newMarks, toDelete, hasStaleMarks);
+    return new TickPlan(newMarks, toDelete);
   }
 
   /** Returns the delete request if {@code node} passes the quorum and timestamp checks, else null. */

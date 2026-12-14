@@ -92,7 +92,10 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   @Override
   public synchronized CompletableFuture<Void> upsertMarks(List<NodeMark> newMarks) {
     for (NodeMark mark : newMarks) {
-      marks.put(markKey(mark.markedNodeId(), mark.markerNodeId()), mark);
+      // Like the foreign keys: a mark exists only while both its nodes do
+      if (nodes.containsKey(mark.markedNodeId()) && nodes.containsKey(mark.markerNodeId())) {
+        marks.put(markKey(mark.markedNodeId(), mark.markerNodeId()), mark);
+      }
     }
     return CompletableFuture.completedFuture(null);
   }
@@ -132,8 +135,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
           synchronized (this) {
             deleting.remove(nodeId);
             if (err == null) {
-              marks.values().removeIf(m -> m.markedNodeId().equals(nodeId));
-              nodes.remove(nodeId);
+              removeNode(nodeId);
               return true;
             } else {
               rollbackEntities(entitiesBefore);
@@ -141,19 +143,6 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
             }
           }
         });
-  }
-
-  @Override
-  public synchronized CompletableFuture<Integer> deleteStaleMarks() {
-    int before = marks.size();
-    marks
-        .values()
-        .removeIf(
-            m -> {
-              NodeRow row = nodes.get(m.markedNodeId());
-              return row == null || row.version != m.observedVersion();
-            });
-    return CompletableFuture.completedFuture(before - marks.size());
   }
 
   @Override
@@ -206,6 +195,12 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
 
   /** What a faulty or rogue voter might do: delete a node without a quorum. */
   synchronized void forceDelete(String nodeId) {
+    removeNode(nodeId);
+  }
+
+  /** Deletes the node with its marks: marks on it, and marks by it as a voter. */
+  private synchronized void removeNode(String nodeId) {
+    marks.values().removeIf(m -> m.markedNodeId().equals(nodeId) || m.markerNodeId().equals(nodeId));
     nodes.remove(nodeId);
   }
 

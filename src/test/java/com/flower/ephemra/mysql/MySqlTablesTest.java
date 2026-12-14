@@ -38,6 +38,10 @@ public class MySqlTablesTest {
     assertTrue(statements.get(2).startsWith("CREATE TABLE IF NOT EXISTS `g2_ephemeral_node_mark` ("));
     // Column names that contain the default table names are untouched
     assertTrue(statements.get(1).contains("ephemeral_node_id  VARCHAR(64) NOT NULL PRIMARY KEY"));
+    // So are foreign keys' targets
+    assertTrue(
+        statements.get(2).contains("REFERENCES `g2_ephemeral_node` (ephemeral_node_id)"), statements.get(2));
+    assertFalse(statements.get(2).contains("REFERENCES ephemeral_node "), statements.get(2));
     for (String statement : statements) {
       assertFalse(statement.contains("--"));
       assertFalse(statement.contains(";"));

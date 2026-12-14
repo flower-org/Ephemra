@@ -603,24 +603,27 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void markOnAHealthyVoterIsReportedAndLaterCollected() {
+  void markOnAHealthyVoterIsReportedOnceAndStopsCountingWhenStale() {
     SimProcess a = new SimProcess("A");
     NodeRuntime va = a.voter();
     String aVoter = va.currentNodeId();
+    // A faulty marker; a mark exists only while its marker's node does
+    String someone = new SimProcess("S").node();
 
     advanceSeconds(2.2);
     long version = store.row(aVoter).version;
-    store.upsertMarks(List.of(new NodeMark(aVoter, "someone", version, 5000, sim.realNow()))).join();
+    store.upsertMarks(List.of(new NodeMark(aVoter, someone, version, 5000, sim.realNow()))).join();
     advanceSeconds(0.5);
 
     List<Anomaly> reported = anomalies(Anomaly.Type.MARKED_WHILE_HEALTHY);
     assertEquals(1, reported.size());
     assertEquals(aVoter, reported.get(0).nodeId());
-    assertEquals("someone", reported.get(0).suspectNodeId());
+    assertEquals(someone, reported.get(0).suspectNodeId());
 
-    // The next heartbeat makes the mark stale; a tick deletes it
-    advanceSeconds(1.5);
-    assertTrue(store.marks().isEmpty());
+    // The next heartbeat makes the mark stale: it's no longer reported, and stays until either node is deleted
+    advanceSeconds(10);
+    assertEquals(1, anomalies(Anomaly.Type.MARKED_WHILE_HEALTHY).size());
+    assertEquals(1, store.marks().size());
     assertEquals("ACTIVE", store.status(aVoter));
   }
 

@@ -14,12 +14,9 @@ END([END])
 READ[["<b>READ</b><br/><i>Read nodes and all<br/>marks in one query,<br/>then Mark and Check</i><br/>in: node, voter, observedNodes<br/>out: plan"]]
 READ -->|"<b>WRITE_MARKS:</b><br/><i>tick planned</i>"| WRITE_MARKS
 READ -->|"<b>WAIT:</b> <i>read failed,</i><br/><i>or node lost</i>"| WAIT
-DELETE_STALE_MARKS[["<b>DELETE_STALE_MARKS</b><br/><i>Delete marks of<br/>deleted nodes, or<br/>at an old version</i><br/>in: node"]]
-DELETE_STALE_MARKS -->|"<b>WAIT:</b> <i>done</i>"| WAIT
 DELETE[["<b>DELETE</b><br/><i>Delete one candidate<br/>with the delete hook,<br/>if still at its version<br/>with a quorum of marks</i><br/>in: node, plan, voter, observedNodes<br/>inout: deleting"]]
 DELETE -->|"<b>DELETE:</b> <i>next candidate</i>"| DELETE
-DELETE -->|"<b>DELETE_STALE_MARKS:</b><br/><i>no candidate left,</i><br/><i>or stopped voting;</i><br/><i>stale marks seen</i>"| DELETE_STALE_MARKS
-DELETE -->|"<b>WAIT:</b> <i>no candidate</i><br/><i>left, or stopped</i><br/><i>voting; no stale marks</i>"| WAIT
+DELETE -->|"<b>WAIT:</b> <i>no candidate</i><br/><i>left, or stopped voting</i>"| WAIT
 AWAIT_INSTANCE[["<b>AWAIT_INSTANCE</b><br/><i>Wait until the node<br/>is established</i><br/>in: node, observedNodes<br/>out: voter<br/>inout: awaited"]]
 BEGIN([BEGIN]) --> AWAIT_INSTANCE
 AWAIT_INSTANCE -->|"<b>AWAIT_INSTANCE:</b><br/><i>not established</i><br/><i>yet: keep waiting</i>"| AWAIT_INSTANCE
@@ -31,6 +28,5 @@ WAIT -->|"<b>AWAIT_INSTANCE:</b><br/><i>voter's instance</i><br/><i>lost: stop v
 WAIT -->|"<b>END:</b> <i>close requested</i>"| END([END])
 WRITE_MARKS[["<b>WRITE_MARKS</b><br/><i>Upsert this voter's<br/>new marks, one by one</i><br/>in: node, plan, voter"]]
 WRITE_MARKS -->|"<b>DELETE:</b> <i>candidates</i><br/><i>to delete</i>"| DELETE
-WRITE_MARKS -->|"<b>DELETE_STALE_MARKS:</b><br/><i>no candidate;</i><br/><i>stale marks seen</i>"| DELETE_STALE_MARKS
-WRITE_MARKS -->|"<b>WAIT:</b> <i>no candidate,</i><br/><i>no stale marks</i>"| WAIT
+WRITE_MARKS -->|"<b>WAIT:</b> <i>no candidate</i>"| WAIT
 ```

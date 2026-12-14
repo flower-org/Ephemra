@@ -22,5 +22,9 @@ CREATE TABLE IF NOT EXISTS ephemeral_node_mark (
   observed_version  BIGINT      NOT NULL,
   elapsed_ms        BIGINT      NOT NULL,
   marked_at         DATETIME(3) NOT NULL,
-  PRIMARY KEY (marked_node_id, marker_node_id)
+  PRIMARY KEY (marked_node_id, marker_node_id),
+  KEY idx_marker (marker_node_id),
+  -- A mark exists only with both its nodes; deleting a node deletes its marks in the same transaction
+  FOREIGN KEY (marked_node_id) REFERENCES ephemeral_node (ephemeral_node_id),
+  FOREIGN KEY (marker_node_id) REFERENCES ephemeral_node (ephemeral_node_id)
 ) ENGINE = InnoDB;
