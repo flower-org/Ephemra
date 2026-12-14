@@ -79,7 +79,7 @@ public class HeartbeatFlow {
       @FlowFactory(note = "voting nodes") FlowFactoryPrm<ExpirySweepFlow> sweeps,
       @StepRef(note = "started") Transition ESTABLISH) {
     if (node.voting) {
-      node.trackFlow(sweeps.runChildFlow(new ExpirySweepFlow(node)).getFuture());
+      node.trackFlow("ExpirySweepFlow", sweeps.runChildFlow(new ExpirySweepFlow(node)).getFuture());
     }
     return ESTABLISH;
   }

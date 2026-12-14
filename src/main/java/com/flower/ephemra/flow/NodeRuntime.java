@@ -51,6 +51,9 @@ public final class NodeRuntime implements EphemeralNode {
   private final EphemeralNodeListener listener;
   private final Consumer<Anomaly> anomalyListener;
 
+  /** Why the node failed, if it did; see {@link #failed}. */
+  @Nullable private volatile Throwable failure;
+
   /** Completed by {@link #close()}; the node's Flows watch it on their event buses. */
   final CompletableFuture<Void> closeSignal = new CompletableFuture<>();
   /** Futures of the node's Flows; see {@link #close()}. */
@@ -188,7 +191,12 @@ public final class NodeRuntime implements EphemeralNode {
     for (CompletableFuture<?> flow : flows) {
       ended.add(flow.handle((result, error) -> null));
     }
-    return CompletableFuture.allOf(ended.toArray(new CompletableFuture<?>[0]));
+    return CompletableFuture.allOf(ended.toArray(new CompletableFuture<?>[0]))
+        .thenCompose(
+            v -> {
+              Throwable failed = failure;
+              return failed == null ? CompletableFuture.completedFuture(null) : CompletableFuture.failedFuture(failed);
+            });
   }
 
   // ---------------------------------------------------------------- diagnostics
@@ -203,9 +211,57 @@ public final class NodeRuntime implements EphemeralNode {
     return lastLiveVoters;
   }
 
-  /** Keeps a Flow's future, so {@link #close()} can wait for it. */
-  public void trackFlow(CompletableFuture<?> flow) {
+  /**
+   * Keeps a Flow's future, so {@link #close()} can wait for it, and supervises the Flow: a Flow ends only after close
+   * is requested, and never with an exception. One that ends otherwise fails the node; see {@link #failed}.
+   */
+  public void trackFlow(String flowName, CompletableFuture<?> flow) {
     flows.add(flow);
+    CompletableFuture<?> unused =
+        flow.whenComplete(
+            (result, error) -> {
+              if (error != null || !closing()) {
+                failed(flowName, error);
+              }
+            });
+  }
+
+  /**
+   * One of the node's Flows ended unexpectedly: the node fails closed. It stops, its instance is lost ({@link
+   * LossReason#FAILED}) so its id is no longer current, a voting node stops voting, {@link #established()} and
+   * {@link #close()} fail, and the listener is told.
+   */
+  private void failed(String flowName, @Nullable Throwable error) {
+    Throwable cause =
+        error == null
+            ? new IllegalStateException(flowName + " ended without close")
+            : error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+    EphemeralNodeInstance instance;
+    synchronized (this) {
+      if (failure != null) {
+        return;
+      }
+      failure = cause;
+      instance = current;
+    }
+    LOGGER.log(
+        Level.SEVERE,
+        "Ephemra node of " + ownerEntityId + ": " + flowName + " ended unexpectedly; the node is stopped",
+        cause);
+    // Stops the other Flow
+    closeSignal.complete(null);
+    votingNow(false);
+    if (instance != null) {
+      CompletableFuture<Void> unusedWrapUp = lost(instance, LossReason.FAILED);
+    }
+    synchronized (this) {
+      nextEstablished.completeExceptionally(cause);
+    }
+    try {
+      listener.onFailed(cause);
+    } catch (RuntimeException e) {
+      LOGGER.log(Level.WARNING, "Ephemra listener onFailed failed", e);
+    }
   }
 
   // ---------------------------------------------------------------- for the Flows
@@ -266,8 +322,10 @@ public final class NodeRuntime implements EphemeralNode {
   }
 
   void established(EphemeralNodeInstance instance) {
-    current = instance;
-    nextEstablished.complete(instance);
+    synchronized (this) {
+      current = instance;
+      nextEstablished.complete(instance);
+    }
     try {
       listener.onEstablished(instance.nodeId);
     } catch (RuntimeException e) {
@@ -281,10 +339,17 @@ public final class NodeRuntime implements EphemeralNode {
    * @return the wrap-up: the listener's, and the loss hook's transaction; never fails
    */
   CompletableFuture<Void> lost(EphemeralNodeInstance instance, LossReason reason) {
-    current = null;
-    // Before completing instance.ended, so whoever wakes on it gets the future for the next instance
-    nextEstablished = new CompletableFuture<>();
-    instance.ended.complete(reason);
+    synchronized (this) {
+      if (instance.ended.isDone()) {
+        // Already lost: the node failed, and its Flow is closing the instance too
+        return CompletableFuture.completedFuture(null);
+      }
+      current = null;
+      // Before completing instance.ended, so whoever wakes on it gets the future for the next instance
+      Throwable failed = failure;
+      nextEstablished = failed == null ? new CompletableFuture<>() : CompletableFuture.failedFuture(failed);
+      instance.ended.complete(reason);
+    }
     if (reason != LossReason.CLOSED) {
       LOGGER.warning("Ephemra: lost " + instance + " of " + ownerEntityId + " (" + reason + ")");
     }
@@ -344,7 +409,7 @@ public final class NodeRuntime implements EphemeralNode {
     }
   }
 
-  void stopped() {
+  synchronized void stopped() {
     current = null;
     nextEstablished.completeExceptionally(new IllegalStateException("ephemeral node closed"));
   }

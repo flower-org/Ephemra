@@ -32,4 +32,12 @@ public interface EphemeralNodeListener {
    * table, wrong permissions) show up here on every attempt.
    */
   default void onAttemptFailed(Throwable error) {}
+
+  /**
+   * The node failed and is stopped, e.g. on an exception a store threw where it should have returned a failed
+   * future. An established instance is lost first ({@link LossReason#FAILED}); {@link EphemeralNode#established()}
+   * and {@link EphemeralNode#close()} fail with {@code error}. A voting node stops voting. Start a new node to
+   * continue. Called once.
+   */
+  default void onFailed(Throwable error) {}
 }

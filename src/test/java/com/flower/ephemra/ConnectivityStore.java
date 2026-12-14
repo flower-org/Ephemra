@@ -17,6 +17,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   volatile boolean connected = true;
   /** Queries never complete, like a hung connection. */
   volatile boolean hang;
+  /** A bug: heartbeats, or snapshot reads, throw instead of returning a failed future. */
+  volatile boolean heartbeatsThrow;
+  volatile boolean readsThrow;
   /** How many of the next snapshot reads never complete, like a connection that got stuck. */
   final AtomicInteger readsToHang = new AtomicInteger();
   /** How many of the next mark writes fail. */
@@ -55,6 +58,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
 
   @Override
   public CompletableFuture<Boolean> heartbeat(String nodeId, Instant now) {
+    if (heartbeatsThrow) {
+      throw new IllegalStateException("store bug");
+    }
     if (heartbeatsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
       return new CompletableFuture<>();
     }
@@ -98,6 +104,9 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
 
   @Override
   public CompletableFuture<EphemeralNodesSnapshot> readEphemeralNodesSnapshot() {
+    if (readsThrow) {
+      throw new IllegalStateException("store bug");
+    }
     if (readsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
       return new CompletableFuture<>();
     }

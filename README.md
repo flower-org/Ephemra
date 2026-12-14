@@ -51,6 +51,7 @@ EphemeralNode leadership = nodes.listener(new EphemeralNodeListener() {
   @Override public void onEstablished(String nodeId) { campaign(nodeId); }
   @Override public CompletableFuture<Void> onLost(String nodeId, LossReason reason) { return stepDown(); }
   @Override public void onAttemptFailed(Throwable error) { log.warn("not established yet", error); }
+  @Override public void onFailed(Throwable error) { log.error("node stopped", error); restartLater(); }
 }).start();                       // returns right away; leadership.established() completes once it is
 // ...
 leadership.close();

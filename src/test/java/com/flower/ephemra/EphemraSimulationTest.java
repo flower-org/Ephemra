@@ -87,6 +87,13 @@ public class EphemraSimulationTest {
       failures.add(error);
     }
 
+    final List<Throwable> nodeFailures = new ArrayList<>();
+
+    @Override
+    public void onFailed(Throwable error) {
+      nodeFailures.add(error);
+    }
+
     String last() {
       return established.get(established.size() - 1);
     }
@@ -1024,6 +1031,54 @@ public class EphemraSimulationTest {
     assertEquals(1, recorder.established.size());
     advanceSeconds(0.4);
     assertEquals(2, recorder.established.size());
+  }
+
+  @Test
+  void aHeartbeatFlowEndingUnexpectedlyFailsTheNodeClosed() {
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(1.5);
+    // A store bug: the next heartbeat throws instead of returning a failed future
+    a.connection.heartbeatsThrow = true;
+    advanceSeconds(1);
+
+    assertEquals(List.of("established " + first, "lost " + first + " FAILED"), recorder.events);
+    assertEquals(1, recorder.nodeFailures.size());
+    assertNull(node.currentNodeId());
+    assertTrue(node.established().isCompletedExceptionally());
+    CompletableFuture<Void> closed = node.close();
+    sim.runReady();
+    assertTrue(closed.isCompletedExceptionally(), "close reports the failure");
+    // It's stopped: no new instance
+    a.connection.heartbeatsThrow = false;
+    advanceSeconds(10);
+    assertEquals(1, recorder.established.size());
+  }
+
+  @Test
+  void aSweepEndingUnexpectedlyFailsTheVotingNodeClosed() {
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    Recorder recorder = new Recorder();
+    NodeRuntime vb = b.voter(recorder);
+    String bVoter = vb.currentNodeId();
+
+    advanceSeconds(1.2);
+    // A store bug: B's next tick read throws instead of returning a failed future
+    b.connection.readsThrow = true;
+    advanceSeconds(1);
+
+    // B stops voting, and its instance is lost: B's heartbeats stop, so A deletes it
+    assertEquals(List.of("established " + bVoter, "lost " + bVoter + " FAILED"), recorder.events);
+    assertEquals(1, recorder.nodeFailures.size());
+    assertFalse(vb.isVotingNow());
+    assertNull(vb.currentNodeId());
+    assertEquals(0, b.scheduler.pendingTasks(), "B's heartbeat Flow ended too");
+    advanceSeconds(10);
+    assertEquals("DELETED", store.status(bVoter));
   }
 
   @Test

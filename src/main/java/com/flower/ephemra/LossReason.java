@@ -10,5 +10,10 @@ public enum LossReason {
   /** A heartbeat matched no row with this instance's id. */
   RECORD_NOT_FOUND,
   /** {@link EphemeralNode#close()} was called. */
-  CLOSED
+  CLOSED,
+  /**
+   * The node failed: one of its Flows ended unexpectedly, e.g. on an exception a store threw. The node is stopped;
+   * see {@link EphemeralNodeListener#onFailed}.
+   */
+  FAILED
 }

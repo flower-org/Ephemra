@@ -140,7 +140,8 @@ public final class Ephemra {
               nanoTime,
               listener,
               anomalyListener);
-      node.trackFlow(flower.getFlowExec(HeartbeatFlow.class).runFlow(new HeartbeatFlow(node)).getFuture());
+      node.trackFlow(
+          "HeartbeatFlow", flower.getFlowExec(HeartbeatFlow.class).runFlow(new HeartbeatFlow(node)).getFuture());
       return node;
     }
   }
