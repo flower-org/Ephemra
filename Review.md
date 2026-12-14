@@ -239,7 +239,7 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-07 | 🔴 High · partial | Flow failure can race with establishment, bypass wrap-up, or escape `close()` |
+| EPH-07 | 🟠 Medium-high · partial | Failure during an existing wrap-up can notify a restart too early |
 | EPH-08 | 🟠 Medium-high | Abandoned database operations can accumulate |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
 | EPH-10 | 🟠 Medium | Delete hook invocation is not exactly once |
@@ -248,47 +248,31 @@ These are the findings I would prioritize.
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
 
-## EPH-07. Terminal Flow failure can race with establishment and shutdown
+## EPH-07. Failure during an existing wrap-up can notify a restart too early
 
-**Status: Partially resolved in `024fe2d`.** `NodeRuntime` now supervises both Flows, records the
-first failure, signals the other Flow to stop and calls `onFailed`. The new simulations cover
-synchronous exceptions from heartbeat and snapshot operations. Three lifecycle issues remain.
+**Partially resolved in `9155ead`.** `established(instance)` now rejects publication after failure,
+`trackFlow()` stores the supervised stage, and repeated calls to `lost()` share one wrap-up.
+The new tests cover failure **before** loss. The reverse order still matters.
 
-### 1. High — Establishment can publish an instance after failure
+### Failure after loss has started
 
-`NodeRuntime.failed()` records the cause and snapshots `current` under synchronization, then
-releases the lock. `established(instance)` takes the same lock but never checks `failure`.
-If failure wins while an insert result is pending, the supervisor can see no current instance
-and report `onFailed`, yet the heartbeat transit can subsequently publish the ID and call
-`onEstablished`. Even if publication wins, the listener callback runs outside the lock and can
-be overtaken by `onLost` and `onFailed`.
+`NodeRuntime.lost()` stores `instance.wrapUp` and clears `current` before cleanup completes.
+If another Flow fails now, `failed()` sees `current == null` and substitutes a completed future.
+Even with `KEEP_WAITING`, `onFailed` can restart the node while the old `onLost` future is
+pending. The heartbeat Flow may still hold `close()` open, but that does not delay `onFailed`.
 
-**Fix:** Reject publication after terminal failure under the same lock that records the cause.
-Serialize listener notifications in lifecycle order without running application code under the
-lock. If establishment wins, deliver `onEstablished` before loss; if failure wins, never expose
-the pending ID.
+**Fix:** Retain the pending wrap-up independently of `current` and reuse its existing timeout
+decision. Test by calling `lost()` with an incomplete listener future, then failing a tracked
+Flow. Require exactly one `onLost` and defer `onFailed` until cleanup completes or `CONTINUE`
+permits proceeding.
 
-### 2. Medium-high — Terminal failure discards the wrap-up future
+### Failure can be reported as a normal close
 
-`failed()` discards the future returned by `lost(instance, FAILED)` and immediately calls
-`onFailed`. A second `lost()` call sees `instance.ended` completed and returns a completed
-future, not the original cleanup. With `KEEP_WAITING`, `close()` can therefore finish and an
-application restarting from `onFailed` can start a replacement while the old listener or loss
-hook is still running.
-
-**Fix:** Invalidate the ID immediately, but retain one shared wrap-up future per instance.
-Make terminal shutdown and the restart notification respect `KEEP_WAITING` or the explicit
-`CONTINUE` timeout. Preserve the original failure cause and invoke each callback only once.
-
-### 3. Medium — `close()` can finish before supervision records the cause
-
-`trackFlow()` stores the original Flow future and discards the stage returned by `whenComplete`.
-`close()` attaches a separate `handle` to that same original future and suppresses its exception.
-Those callbacks have no guaranteed order. If the last Flow fails during shutdown, `close()` can
-read a null `failure` and report success before the supervisor runs.
-
-**Fix:** Track the stage that completes **after** supervision and wait for it before checking the
-terminal cause. This is separate from EPH-13: it can happen even when all Flows are registered.
+`failed()` completes `closeSignal` before calling `lost(instance, FAILED)`. On another Flower
+thread, the heartbeat Flow can handle that signal and call `lost(instance, CLOSED)` first.
+The shared wrap-up then preserves `CLOSED` for both the listener and loss hook, even though
+failure was already recorded. Reserve the loss reason under the lifecycle lock before waking
+the sibling, or have `lost()` use `FAILED` when failure already won the transition.
 
 ---
 
@@ -1360,9 +1344,8 @@ That's a strong foundation.
 | P1 | `oneEarlySchedulerTickPreservesOwnerLossOrderingWithDefaultMargin` |
 | P0 | `pausedVoterCannotDeleteBeforeProcessingItsOwnLoss` |
 | P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
-| P0 | `terminalFailurePreventsPendingEstablishmentAndOrdersCallbacks` |
-| P0 | `terminalFailureWaitsForWrapUpUnlessContinueTimesOut` |
-| P0 | `closeRacingWithFlowFailureReportsOriginalCause` |
+| P0 | `failureDuringPendingLossWaitsForExistingWrapUp` |
+| P0 | `failureRecordedBeforeSiblingCloseReportsFailedOnce` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
 | P1 | `immediateCloseAfterStartWaitsForAllFlows` |
 | P1 | `lateEnsureEntityDoesNotStartObsoleteInsert` |
@@ -1553,7 +1536,7 @@ I would do these before adding new features.
 2. Document the `fence_count` migration and the distinction between a matched fence and a committed claim.
 3. Check voter eligibility at sweep write submission.
 4. Verify transaction rollback and pool recovery after timeouts.
-5. Coordinate terminal failure with instance publication, listener wrap-up and `close()` (EPH-07).
+5. Preserve pending wrap-up and the winning loss reason during terminal failure (EPH-07).
 6. Correct exactly-once guarantees.
 7. Add regression simulations for those behaviors.
 
