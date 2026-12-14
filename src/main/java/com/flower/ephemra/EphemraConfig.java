@@ -24,7 +24,7 @@ import java.time.Duration;
  *   <li>{@code maxAbandonedOperations}: how many database operations each of a node's Flows (its heartbeats, its
  *     expiry sweep) may have abandoned and still running; past that, it issues no new one until one of them
  *     completes. Abandoning a wait doesn't cancel the query, so this bounds the load a node adds to a degraded
- *     database. It relies on the connection idle timeout to fail operations stuck on a dead connection; see
+ *     database. At least 1. It relies on the connection idle timeout to fail operations stuck on a dead connection; see
  *     {@link AbandonedOperations}
  * </ul>
  *
@@ -66,8 +66,9 @@ public record EphemraConfig(
     if (minQuorum < 1) {
       throw new IllegalArgumentException("minQuorum must be at least 1");
     }
-    if (maxAbandonedOperations < 0) {
-      throw new IllegalArgumentException("maxAbandonedOperations must not be negative");
+    if (maxAbandonedOperations < 1) {
+      // At 0 a Flow would withhold every operation, even the first, and never reach the database
+      throw new IllegalArgumentException("maxAbandonedOperations must be at least 1");
     }
   }
 

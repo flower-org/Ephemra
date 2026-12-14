@@ -44,7 +44,10 @@ public class EphemraConfigTest {
     assertThrows(
         IllegalArgumentException.class, () -> EphemraConfig.builder().minQuorum(0).build());
     assertThrows(
+        IllegalArgumentException.class, () -> EphemraConfig.builder().maxAbandonedOperations(0).build());
+    assertThrows(
         IllegalArgumentException.class, () -> EphemraConfig.builder().maxAbandonedOperations(-1).build());
+    assertEquals(1, EphemraConfig.builder().maxAbandonedOperations(1).build().maxAbandonedOperations());
     assertThrows(
         IllegalArgumentException.class,
         () -> EphemraConfig.builder().tickInterval(Duration.ZERO).build());

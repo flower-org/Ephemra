@@ -666,7 +666,7 @@ against a real database when `EPHEMRA_MYSQL_HOST` is set; see the README.
 | | `wrapUpTimeout` | How long `onLost`'s wrap-up may take before `wrapUpTimeoutPolicy` applies; bounds the loss hook | 10 s |
 | | `wrapUpTimeoutPolicy` | Past `wrapUpTimeout`: keep waiting (`KEEP_WAITING`), or establish a new instance anyway (`CONTINUE`) | `KEEP_WAITING` |
 | | `sweepTimeout` | How long one sweep operation (the read, one mark, one delete with its hook) may take before the sweep abandons it | 5 s |
-| | `maxAbandonedOperations` | Abandoned database operations, still running, each of a node's Flows may have before it withholds new ones (see [Connections and timeouts](#connections-and-timeouts)) | 2 |
+| | `maxAbandonedOperations` | Abandoned database operations, still running, each of a node's Flows may have before it withholds new ones (see [Connections and timeouts](#connections-and-timeouts)); at least 1 | 2 |
 
 Failed attempts to establish an instance are retried after `H`, doubling up to `N`
 (`EphemraConfig.retryDelay`).
