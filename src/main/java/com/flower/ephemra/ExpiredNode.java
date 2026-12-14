@@ -3,7 +3,8 @@ package com.flower.ephemra;
 import java.time.Instant;
 
 /**
- * A node that has just been transitioned to {@code EXPIRED}; passed to {@link ExpiryHook}s.
+ * An {@code EXPIRED} node: passed to {@link ExpiryHook}s when it has just been expired, and to {@link DeleteHook}s
+ * when it's being deleted.
  *
  * <ul>
  *   <li>{@code voting}: whether the node was a voting node

@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -48,6 +49,14 @@ public class EphemraSimulationTest {
         tx.setEntityStatus(node.ownerEntityId(), "OFFLINE");
         return CompletableFuture.completedFuture(null);
       };
+  private final List<ExpiredNode> deleted = new ArrayList<>();
+  private DeleteHook<InMemoryEphemraStore.Tx> deleteHook =
+      (tx, node) -> {
+        deleted.add(node);
+        return CompletableFuture.completedFuture(null);
+      };
+  /** Set by the tests of the loss hook only. */
+  @Nullable private LossHook<InMemoryEphemraStore.Tx> lossHook;
 
   @AfterEach
   void tearDown() {
@@ -109,12 +118,19 @@ public class EphemraSimulationTest {
     }
 
     Ephemra.NodeBuilder<InMemoryEphemraStore.Tx> nodes() {
-      return Ephemra.node(flower, connection, entityId)
-          .config(config)
-          .clock(sim.clock(clockSkew))
-          .nanoTime(sim::nanoTime)
-          .expiryHook((tx, node) -> hook.onExpired(tx, node))
-          .onAnomaly(anomalies::add);
+      Ephemra.NodeBuilder<InMemoryEphemraStore.Tx> builder =
+          Ephemra.node(flower, connection, entityId)
+              .config(config)
+              .clock(sim.clock(clockSkew))
+              .nanoTime(sim::nanoTime)
+              .expiryHook((tx, node) -> hook.onExpired(tx, node))
+              .deleteHook((tx, node) -> deleteHook.onDelete(tx, node))
+              .onAnomaly(anomalies::add);
+      LossHook<InMemoryEphemraStore.Tx> loss = lossHook;
+      if (loss != null) {
+        builder.lossHook(loss);
+      }
+      return builder;
     }
 
     NodeRuntime start(boolean voting, Recorder recorder) {
@@ -224,10 +240,13 @@ public class EphemraSimulationTest {
     // Tombstones are kept for tombstoneGrace, then deleted together with their marks
     advanceSeconds(5);
     assertEquals("EXPIRED", store.status(cNode));
+    assertTrue(deleted.isEmpty());
     advanceSeconds(7);
     assertEquals("DELETED", store.status(cNode));
     assertEquals("DELETED", store.status(cVoter));
     assertTrue(store.marks().isEmpty());
+    assertEquals(2, deleted.size(), "the delete hook runs exactly once per node");
+    assertEquals(Set.of(cNode, cVoter), Set.of(deleted.get(0).nodeId(), deleted.get(1).nodeId()));
     assertTrue(anomalies.isEmpty(), anomalies.toString());
   }
 
@@ -695,6 +714,108 @@ public class EphemraSimulationTest {
     assertEquals("OFFLINE", store.entityStatus("B"));
     assertEquals(1, expired.size());
     assertEquals(ids(va), va.lastLiveVoters());
+  }
+
+  @Test
+  void failedDeleteHookKeepsTheNodeAndIsRetried() {
+    AtomicInteger calls = new AtomicInteger();
+    deleteHook =
+        (tx, node) -> {
+          tx.setEntityStatus(node.ownerEntityId(), "GONE");
+          if (calls.incrementAndGet() == 1) {
+            return CompletableFuture.failedFuture(new RuntimeException("hook failed"));
+          }
+          deleted.add(node);
+          return CompletableFuture.completedFuture(null);
+        };
+    new SimProcess("A").voter();
+    SimProcess b = new SimProcess("B");
+    String bVoter = b.voter().currentNodeId();
+
+    advanceSeconds(2);
+    b.crash();
+    // First attempt as soon as B's voter has been expired for tombstoneGrace
+    while (calls.get() == 0) {
+      advanceSeconds(0.1);
+    }
+    assertEquals("EXPIRED", store.status(bVoter));
+    assertEquals("OFFLINE", store.entityStatus("B"), "the failed hook's write is rolled back");
+
+    advanceSeconds(1);
+    assertEquals(2, calls.get());
+    assertEquals("DELETED", store.status(bVoter));
+    assertEquals("GONE", store.entityStatus("B"));
+    assertEquals(List.of(bVoter), deleted.stream().map(ExpiredNode::nodeId).toList());
+  }
+
+  @Test
+  void lossHookRunsInATransactionOnEveryLoss() {
+    List<LostNode> lost = new ArrayList<>();
+    lossHook =
+        (tx, node) -> {
+          lost.add(node);
+          tx.setEntityStatus(node.ownerEntityId(), "LOST " + node.reason());
+          return CompletableFuture.completedFuture(null);
+        };
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    store.forceExpire(first, sim.realNow());
+    advanceSeconds(1);
+    assertEquals(List.of(new LostNode(first, "A", false, LossReason.RECORD_NOT_FOUND)), lost);
+    assertEquals("LOST RECORD_NOT_FOUND", store.entityStatus("A"));
+    String second = recorder.last();
+    assertNotEquals(first, second);
+
+    CompletableFuture<Void> closed = node.close();
+    sim.runReady();
+    assertTrue(closed.isDone());
+    assertEquals(
+        List.of(
+            new LostNode(first, "A", false, LossReason.RECORD_NOT_FOUND),
+            new LostNode(second, "A", false, LossReason.CLOSED)),
+        lost);
+    assertEquals("LOST CLOSED", store.entityStatus("A"));
+  }
+
+  @Test
+  void failedLossHookDoesntStopTheNode() {
+    lossHook =
+        (tx, node) -> {
+          tx.setEntityStatus(node.ownerEntityId(), "ROLLED BACK");
+          return CompletableFuture.failedFuture(new RuntimeException("hook failed"));
+        };
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    store.forceExpire(first, sim.realNow());
+    advanceSeconds(1);
+    assertEquals(2, recorder.established.size());
+    assertEquals("ACTIVE", store.status(recorder.last()));
+    assertNull(store.entityStatus("A"));
+  }
+
+  @Test
+  void hungLossHookIsBoundedByWrapUpTimeout() {
+    lossHook = (tx, node) -> new CompletableFuture<>();
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+
+    advanceSeconds(2.2);
+    store.forceExpire(first, sim.realNow());
+    // The heartbeat at 3s finds it expired; wrapUpTimeout is 3s
+    advanceSeconds(3.6);
+    assertEquals(1, recorder.established.size());
+    advanceSeconds(0.4);
+    assertEquals(2, recorder.established.size());
   }
 
   @Test

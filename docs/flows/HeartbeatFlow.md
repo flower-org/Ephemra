@@ -25,7 +25,7 @@ START[["<b>START</b><br/><i>Voting nodes: start<br/>the expiry sweep</i><br/>in:
 BEGIN([BEGIN]) --> START
 START -->|"<b>ESTABLISH:</b> <i>started</i>"| ESTABLISH
 START .->|"<i>voting nodes</i>"| Factory:ExpirySweepFlow>Factory:ExpirySweepFlow]
-EPHEMERAL_NODE_LOST[["<b>EPHEMERAL_NODE_LOST</b><br/><i>Instance lost: tell<br/>the listener, and<br/>wait for its wrap-up,<br/>at most wrapUpTimeout</i><br/>in: node, instance, lossReason<br/>inout: wrapUp"]]
+EPHEMERAL_NODE_LOST[["<b>EPHEMERAL_NODE_LOST</b><br/><i>Instance lost: tell the<br/>listener, run the loss<br/>hook; wait for both, at<br/>most wrapUpTimeout</i><br/>in: node, instance, lossReason<br/>inout: wrapUp"]]
 EPHEMERAL_NODE_LOST -->|"<b>ESTABLISH:</b> <i>wrapped</i><br/><i>up, or timed out:</i><br/><i>start anew, or end</i><br/><i>if close requested</i>"| ESTABLISH
 HEARTBEAT[["<b>HEARTBEAT</b><br/><i>Heartbeat; wait for it,<br/>the deadline or close,<br/>whichever comes first</i><br/>in: node, instance<br/>out: lossReason<br/>inout: inFlight"]]
 HEARTBEAT -->|"<b>PAUSE:</b> <i>heartbeat</i><br/><i>updated the node, or</i><br/><i>failed: keep going</i>"| PAUSE

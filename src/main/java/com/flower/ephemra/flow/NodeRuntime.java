@@ -1,21 +1,26 @@
 package com.flower.ephemra.flow;
 
 import com.flower.ephemra.Anomaly;
+import com.flower.ephemra.DeleteHook;
 import com.flower.ephemra.EphemeralNode;
 import com.flower.ephemra.EphemeralNodeListener;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.ExpiryHook;
+import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LossReason;
+import com.flower.ephemra.LostNode;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.ExpireRequest;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -40,6 +45,9 @@ public final class NodeRuntime implements EphemeralNode {
   final Clock clock;
   private final LongSupplier nanoTime;
   private final Function<ExpireRequest, CompletableFuture<Boolean>> expirer;
+  private final BiFunction<Instant, Integer, CompletableFuture<Integer>> deleter;
+  /** Runs the loss hook in a transaction; null without a loss hook. */
+  @Nullable private final Function<LostNode, CompletableFuture<Void>> lossHookRunner;
   private final EphemeralNodeListener listener;
   private final Consumer<Anomaly> anomalyListener;
 
@@ -61,6 +69,8 @@ public final class NodeRuntime implements EphemeralNode {
       EphemraConfig config,
       EphemraStore<?> store,
       Function<ExpireRequest, CompletableFuture<Boolean>> expirer,
+      BiFunction<Instant, Integer, CompletableFuture<Integer>> deleter,
+      @Nullable Function<LostNode, CompletableFuture<Void>> lossHookRunner,
       Clock clock,
       LongSupplier nanoTime,
       EphemeralNodeListener listener,
@@ -70,6 +80,8 @@ public final class NodeRuntime implements EphemeralNode {
     this.config = config;
     this.store = store;
     this.expirer = expirer;
+    this.deleter = deleter;
+    this.lossHookRunner = lossHookRunner;
     this.clock = clock;
     this.nanoTime = nanoTime;
     this.listener = listener;
@@ -81,7 +93,9 @@ public final class NodeRuntime implements EphemeralNode {
       boolean voting,
       EphemraConfig config,
       EphemraStore<TX> store,
-      ExpiryHook<TX> hook,
+      ExpiryHook<TX> expiryHook,
+      DeleteHook<TX> deleteHook,
+      @Nullable LossHook<TX> lossHook,
       Clock clock,
       LongSupplier nanoTime,
       EphemeralNodeListener listener,
@@ -91,7 +105,9 @@ public final class NodeRuntime implements EphemeralNode {
         voting,
         config,
         store,
-        request -> store.expire(request, hook),
+        request -> store.expire(request, expiryHook),
+        (expiredBefore, limit) -> store.deleteExpired(expiredBefore, limit, deleteHook),
+        lossHook == null ? null : lostNode -> store.runLossHook(lostNode, lossHook),
         clock,
         nanoTime,
         listener,
@@ -163,6 +179,10 @@ public final class NodeRuntime implements EphemeralNode {
     return expirer.apply(request);
   }
 
+  CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit) {
+    return deleter.apply(expiredBefore, limit);
+  }
+
   long expiryNanos() {
     return config.expiryThreshold().toNanos();
   }
@@ -208,9 +228,9 @@ public final class NodeRuntime implements EphemeralNode {
   }
 
   /**
-   * Marks {@code instance} lost and tells the listener.
+   * Marks {@code instance} lost, tells the listener, and runs the loss hook.
    *
-   * @return the listener's wrap-up; never fails
+   * @return the wrap-up: the listener's, and the loss hook's transaction; never fails
    */
   CompletableFuture<Void> lost(EphemeralNodeInstance instance, LossReason reason) {
     current = null;
@@ -220,6 +240,17 @@ public final class NodeRuntime implements EphemeralNode {
     if (reason != LossReason.CLOSED) {
       LOGGER.warning("Ephemra: lost " + instance + " of " + ownerEntityId + " (" + reason + ")");
     }
+    CompletableFuture<Void> listenerWrapUp = tellListenerLost(instance, reason);
+    if (lossHookRunner != null) {
+      CompletableFuture<Void> lossHook =
+          runLossHook(lossHookRunner, new LostNode(instance.nodeId, ownerEntityId, voting, reason));
+      return CompletableFuture.allOf(listenerWrapUp, lossHook);
+    } else {
+      return listenerWrapUp;
+    }
+  }
+
+  private CompletableFuture<Void> tellListenerLost(EphemeralNodeInstance instance, LossReason reason) {
     try {
       CompletableFuture<Void> wrapUp = listener.onLost(instance.nodeId, reason);
       return wrapUp == null ? CompletableFuture.completedFuture(null) : wrapUp.handle((v, e) -> null);
@@ -227,6 +258,23 @@ public final class NodeRuntime implements EphemeralNode {
       LOGGER.log(Level.WARNING, "Ephemra listener onLost failed", e);
       return CompletableFuture.completedFuture(null);
     }
+  }
+
+  private CompletableFuture<Void> runLossHook(
+      Function<LostNode, CompletableFuture<Void>> runner, LostNode lostNode) {
+    CompletableFuture<Void> transaction;
+    try {
+      transaction = runner.apply(lostNode);
+    } catch (RuntimeException e) {
+      transaction = CompletableFuture.failedFuture(e);
+    }
+    return transaction.handle(
+        (v, error) -> {
+          if (error != null) {
+            warn("loss hook of " + lostNode.nodeId() + " failed; not retried", error);
+          }
+          return null;
+        });
   }
 
   void attemptFailed(Throwable error) {

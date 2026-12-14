@@ -1,7 +1,10 @@
 package com.flower.ephemra.mysql;
 
+import com.flower.ephemra.DeleteHook;
 import com.flower.ephemra.ExpiredNode;
 import com.flower.ephemra.ExpiryHook;
+import com.flower.ephemra.LossHook;
+import com.flower.ephemra.LostNode;
 import com.flower.ephemra.store.ActiveNode;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.ExpireRequest;
@@ -22,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -31,7 +35,7 @@ import java.util.logging.Logger;
  * {@link MySqlTables}, e.g. to keep independent groups of ephemeral nodes in one database.
  *
  * <p>This is Ephemra's only use of Vert.x: Vert.x futures are converted to {@link CompletableFuture}s at this
- * class's boundary. Expiry hooks run on the Vert.x context of the expire transaction.
+ * class's boundary. Hooks run on the Vert.x context of their transaction.
  *
  * <p>On Galera, enable causal reads on every pooled connection so ticks see heartbeats committed on other
  * nodes, e.g. {@code MySQLBuilder.pool().withConnectHandler(MySqlEphemraStore::enableCausalReads)}.
@@ -73,8 +77,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
           + "AND m.marker_node_id IN (";
   private static final String EXPIRE_SUFFIX = ")) >= ?";
   private static final String SELECT_EXPIRED_SQL =
-      "SELECT ephemeral_node_id FROM {node} "
-          + "WHERE status = 'EXPIRED' AND expired_at < ? ORDER BY expired_at LIMIT ?";
+      "SELECT ephemeral_node_id, owner_entity_id, voting, heartbeat_version, expired_at, expired_by "
+          + "FROM {node} WHERE status = 'EXPIRED' AND expired_at < ? ORDER BY expired_at LIMIT ? FOR UPDATE";
   private static final String DELETE_STALE_MARKS_SQL =
       "DELETE m FROM {mark} m "
           + "LEFT JOIN {node} n ON n.ephemeral_node_id = m.marked_node_id "
@@ -270,48 +274,74 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                     .compose(
                         rows ->
                             rows.rowCount() == 1
-                                ? runHook(hook, connection, request.expiredNode()).map(true)
+                                ? runHook(() -> hook.onExpired(connection, request.expiredNode())).map(true)
                                 : Future.succeededFuture(false)))
         .recover(err -> isConflict(err) ? Future.succeededFuture(false) : Future.failedFuture(err));
   }
 
   @Override
-  public CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit) {
-    return toCompletable(deleteExpiredVertx(expiredBefore, limit));
+  public CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit, DeleteHook<SqlConnection> hook) {
+    return toCompletable(deleteExpiredVertx(expiredBefore, limit, hook));
   }
 
-  private Future<Integer> deleteExpiredVertx(Instant expiredBefore, int limit) {
-    return pool.preparedQuery(selectExpiredSql)
-        .execute(Tuple.of(toDb(expiredBefore), limit))
-        .compose(
-            rows -> {
-              List<String> ids = new ArrayList<>(rows.size());
-              for (Row row : rows) {
-                ids.add(row.getString("ephemeral_node_id"));
-              }
-              if (ids.isEmpty()) {
-                return Future.succeededFuture(0);
-              }
-              String in = String.join(", ", Collections.nCopies(ids.size(), "?"));
-              Tuple idParams = Tuple.tuple(new ArrayList<Object>(ids));
-              return pool.<Integer>withTransaction(
-                  connection ->
-                      connection
-                          .preparedQuery(
-                              "DELETE FROM " + tables.render("{mark}") + " WHERE marked_node_id IN (" + in + ")")
-                          .execute(idParams)
-                          .compose(
-                              v ->
-                                  connection
-                                      .preparedQuery(
-                                          "DELETE FROM " + tables.render("{node}") + " WHERE status = 'EXPIRED' "
-                                              + "AND ephemeral_node_id IN ("
-                                              + in
-                                              + ")")
-                                      .execute(idParams))
-                          .map(deleted -> deleted.rowCount()));
-            })
+  private Future<Integer> deleteExpiredVertx(Instant expiredBefore, int limit, DeleteHook<SqlConnection> hook) {
+    // The nodes are locked in the transaction that deletes them, so each one's hook commits exactly once
+    return pool.<Integer>withTransaction(
+            connection ->
+                connection
+                    .preparedQuery(selectExpiredSql)
+                    .execute(Tuple.of(toDb(expiredBefore), limit))
+                    .compose(
+                        rows -> {
+                          List<ExpiredNode> expired = new ArrayList<>(rows.size());
+                          for (Row row : rows) {
+                            expired.add(
+                                new ExpiredNode(
+                                    row.getString("ephemeral_node_id"),
+                                    row.getString("owner_entity_id"),
+                                    row.getInteger("voting") != 0,
+                                    row.getLong("heartbeat_version"),
+                                    fromDb(row.getLocalDateTime("expired_at")),
+                                    row.getString("expired_by")));
+                          }
+                          if (!expired.isEmpty()) {
+                            return deleteNodes(connection, expired, hook);
+                          } else {
+                            return Future.succeededFuture(0);
+                          }
+                        }))
         .recover(err -> isConflict(err) ? Future.succeededFuture(0) : Future.failedFuture(err));
+  }
+
+  /** Runs the delete hook for each node, then deletes the nodes' marks and the nodes. */
+  private Future<Integer> deleteNodes(
+      SqlConnection connection, List<ExpiredNode> expired, DeleteHook<SqlConnection> hook) {
+    Future<Void> hooks = Future.succeededFuture();
+    List<Object> ids = new ArrayList<>(expired.size());
+    for (ExpiredNode node : expired) {
+      hooks = hooks.compose(v -> runHook(() -> hook.onDelete(connection, node)));
+      ids.add(node.nodeId());
+    }
+    String in = String.join(", ", Collections.nCopies(ids.size(), "?"));
+    Tuple idParams = Tuple.tuple(ids);
+    return hooks
+        .compose(
+            v ->
+                connection
+                    .preparedQuery(
+                        "DELETE FROM " + tables.render("{mark}") + " WHERE marked_node_id IN (" + in + ")")
+                    .execute(idParams))
+        .compose(
+            v ->
+                connection
+                    .preparedQuery(
+                        "DELETE FROM "
+                            + tables.render("{node}")
+                            + " WHERE status = 'EXPIRED' AND ephemeral_node_id IN ("
+                            + in
+                            + ")")
+                    .execute(idParams))
+        .map(deleted -> deleted.rowCount());
   }
 
   @Override
@@ -326,15 +356,20 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
         .recover(err -> isConflict(err) ? Future.succeededFuture(0) : Future.failedFuture(err));
   }
 
+  @Override
+  public CompletableFuture<Void> runLossHook(LostNode node, LossHook<SqlConnection> hook) {
+    return toCompletable(pool.<Void>withTransaction(connection -> runHook(() -> hook.onLost(connection, node))));
+  }
+
   private static <T> CompletableFuture<T> toCompletable(Future<T> future) {
     return future.toCompletionStage().toCompletableFuture();
   }
 
-  private static Future<Void> runHook(
-      ExpiryHook<SqlConnection> hook, SqlConnection connection, ExpiredNode node) {
+  /** Runs a hook, on the transaction's Vert.x context; a hook that throws fails the transaction. */
+  private static Future<Void> runHook(Supplier<CompletableFuture<Void>> hook) {
     CompletableFuture<Void> result;
     try {
-      result = hook.onExpired(connection, node);
+      result = hook.get();
     } catch (RuntimeException e) {
       return Future.failedFuture(e);
     }

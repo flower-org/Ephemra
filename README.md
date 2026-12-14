@@ -1,8 +1,8 @@
 # Ephemra
 
 ZooKeeper-style ephemeral nodes on MySQL, MariaDB or Galera. A node lives while it heartbeats; when the
-heartbeats stop, a quorum of **voting nodes** expires it, runs your expiry hook once, and deletes it. Fully
-non-blocking: each node runs as Flows on a [Flower](https://github.com/flower-org/flower) engine, and uses the
+heartbeats stop, a quorum of **voting nodes** expires it and later deletes it, running your expiry and delete
+hooks once each. Fully non-blocking: each node runs as Flows on a [Flower](https://github.com/flower-org/flower) engine, and uses the
 Vert.x reactive MySQL client for the database.
 
 See [docs/design.md](docs/design.md) for the protocol, and [docs/flows](docs/flows) for diagrams of its Flows.
@@ -38,6 +38,12 @@ Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemra
         .execute(Tuple.of(expired.ownerEntityId(), expired.ownerEntityId()))
         .<Void>mapEmpty()
         .toCompletionStage().toCompletableFuture())
+    // Your rows referencing the node, deleted together with it
+    .deleteHook((tx, deleted) -> tx
+        .preparedQuery("DELETE FROM job_claim WHERE node_id = ?")
+        .execute(Tuple.of(deleted.nodeId()))
+        .<Void>mapEmpty()
+        .toCompletionStage().toCompletableFuture())
     .onAnomaly(anomaly -> alert(anomaly));
 
 EphemeralNode leadership = nodes.listener(new EphemeralNodeListener() {
@@ -62,8 +68,14 @@ leadership.close();
   doesn't shut down the engine or close the pool.
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT
   EXISTS` statements, if you'd rather run them from code than from the SQL file.
-- Expiry hooks run inside the expire transaction, on its Vert.x context, and must write through the `tx`
-  connection they're given. Listeners run on Flower threads. None of them may block.
+- Hooks run in a transaction, on its Vert.x context, and must write through the `tx` connection they're given:
+  - `expiryHook`: on the voting node that expires a node, in the expire transaction;
+  - `deleteHook`: on the voting node that deletes an expired node, in the delete transaction, before the row
+    is deleted, e.g. to delete your rows referencing it;
+  - `lossHook`: on the node that lost an instance, in a transaction of its own; best effort, since the
+    database is often unreachable then.
+
+  Listeners run on Flower threads. None of them may block.
 
 ## Several groups in one database
 

@@ -206,13 +206,12 @@ public class ExpirySweepFlow {
     return mayExpire(node, voter, plan) ? EXPIRE : DELETE;
   }
 
-  /** Delete: tombstones past {@code tombstoneGrace} with their marks, then stale marks. */
-  @StepFunction(transit = "AFTER_DELETE", note = "Delete old tombstones, and stale marks")
+  /** Delete: tombstones past {@code tombstoneGrace} with their marks and the delete hook, then stale marks. */
+  @StepFunction(transit = "AFTER_DELETE", note = "Delete old tombstones with the delete hook, and stale marks")
   static CompletableFuture<Void> DELETE(
       @In NodeRuntime node, @In ObservedEphemeralNodes.TickPlan plan, @Exec Executor exec) {
     CompletableFuture<Integer> deleted =
-        node.store.deleteExpired(
-            plan.wallNow.minus(node.config.tombstoneGrace()), node.config.deleteBatchSize());
+        node.deleteExpired(plan.wallNow.minus(node.config.tombstoneGrace()), node.config.deleteBatchSize());
     if (plan.hasStaleMarks) {
       return deleted.thenComposeAsync(count -> node.store.deleteStaleMarks(), exec).thenApply(count -> null);
     } else {

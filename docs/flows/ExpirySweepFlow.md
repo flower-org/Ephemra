@@ -14,7 +14,7 @@ END([END])
 READ[["<b>READ</b><br/><i>Read ACTIVE nodes<br/>and marks, then<br/>Mark and Check</i><br/>in: node, voter, observedNodes<br/>out: plan"]]
 READ -->|"<b>WRITE_MARKS:</b><br/><i>tick planned</i>"| WRITE_MARKS
 READ -->|"<b>WAIT:</b> <i>read failed,</i><br/><i>or node lost</i>"| WAIT
-DELETE[["<b>DELETE</b><br/><i>Delete old tombstones,<br/>and stale marks</i><br/>in: node, plan"]]
+DELETE[["<b>DELETE</b><br/><i>Delete old tombstones<br/>with the delete hook,<br/>and stale marks</i><br/>in: node, plan"]]
 DELETE -->|"<b>WAIT:</b> <i>done</i>"| WAIT
 EXPIRE[["<b>EXPIRE</b><br/><i>Conditional ACTIVE -><br/>EXPIRED with the expiry<br/>hook, for one candidate</i><br/>in: node, plan, voter, observedNodes<br/>inout: expiring"]]
 EXPIRE -->|"<b>EXPIRE:</b> <i>next candidate</i>"| EXPIRE

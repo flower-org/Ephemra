@@ -8,10 +8,13 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /**
  * In-memory {@link EphemraStore} with the same conditional and transactional semantics as
@@ -45,7 +48,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     }
   }
 
-  /** What expiry hooks write through. */
+  /** What hooks write through. */
   final class Tx {
     void setEntityStatus(String entityId, String status) {
       synchronized (InMemoryEphemraStore.this) {
@@ -57,6 +60,8 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   private final Map<String, NodeRow> nodes = new LinkedHashMap<>();
   private final Map<String, NodeMark> marks = new LinkedHashMap<>();
   private final Map<String, String> entityStatus = new HashMap<>();
+  /** Nodes whose delete transaction is running, like rows locked by {@code SELECT ... FOR UPDATE}. */
+  private final Set<String> deleting = new HashSet<>();
 
   // ---------------------------------------------------------------- EphemraStore
 
@@ -159,18 +164,45 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   @Override
-  public synchronized CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit) {
-    List<NodeRow> expired =
-        nodes.values().stream()
-            .filter(r -> r.status.equals("EXPIRED") && r.expiredAt.isBefore(expiredBefore))
-            .sorted(Comparator.comparing(r -> r.expiredAt))
-            .limit(limit)
-            .toList();
-    for (NodeRow row : expired) {
-      marks.values().removeIf(m -> m.markedNodeId().equals(row.nodeId));
-      nodes.remove(row.nodeId);
+  public CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit, DeleteHook<Tx> hook) {
+    List<NodeRow> expired;
+    Map<String, String> entitiesBefore;
+    synchronized (this) {
+      expired =
+          nodes.values().stream()
+              .filter(
+                  r ->
+                      r.status.equals("EXPIRED")
+                          && r.expiredAt.isBefore(expiredBefore)
+                          && !deleting.contains(r.nodeId))
+              .sorted(Comparator.comparing(r -> r.expiredAt))
+              .limit(limit)
+              .toList();
+      expired.forEach(row -> deleting.add(row.nodeId));
+      entitiesBefore = new HashMap<>(entityStatus);
     }
-    return CompletableFuture.completedFuture(expired.size());
+    CompletableFuture<Void> hooks = CompletableFuture.completedFuture(null);
+    for (NodeRow row : expired) {
+      ExpiredNode node =
+          new ExpiredNode(row.nodeId, row.ownerEntityId, row.voting, row.version, row.expiredAt, row.expiredBy);
+      hooks = hooks.thenCompose(v -> hook.onDelete(new Tx(), node));
+    }
+    return hooks.handle(
+        (v, err) -> {
+          synchronized (this) {
+            expired.forEach(row -> deleting.remove(row.nodeId));
+            if (err == null) {
+              for (NodeRow row : expired) {
+                marks.values().removeIf(m -> m.markedNodeId().equals(row.nodeId));
+                nodes.remove(row.nodeId);
+              }
+              return expired.size();
+            } else {
+              rollbackEntities(entitiesBefore);
+              throw err instanceof CompletionException ? (CompletionException) err : new CompletionException(err);
+            }
+          }
+        });
   }
 
   @Override
@@ -184,6 +216,29 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
               return row == null || (row.status.equals("ACTIVE") && row.version != m.observedVersion());
             });
     return CompletableFuture.completedFuture(before - marks.size());
+  }
+
+  @Override
+  public CompletableFuture<Void> runLossHook(LostNode node, LossHook<Tx> hook) {
+    Map<String, String> entitiesBefore;
+    synchronized (this) {
+      entitiesBefore = new HashMap<>(entityStatus);
+    }
+    CompletableFuture<Void> result;
+    try {
+      result = hook.onLost(new Tx(), node);
+    } catch (RuntimeException e) {
+      result = CompletableFuture.failedFuture(e);
+    }
+    return result.handle(
+        (v, err) -> {
+          if (err == null) {
+            return null;
+          } else {
+            rollbackEntities(entitiesBefore);
+            throw err instanceof CompletionException ? (CompletionException) err : new CompletionException(err);
+          }
+        });
   }
 
   // ---------------------------------------------------------------- test helpers
@@ -222,6 +277,10 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
 
   private synchronized void rollback(NodeRow before, Map<String, String> entitiesBefore) {
     nodes.put(before.nodeId, before);
+    rollbackEntities(entitiesBefore);
+  }
+
+  private synchronized void rollbackEntities(Map<String, String> entitiesBefore) {
     entityStatus.clear();
     entityStatus.putAll(entitiesBefore);
   }

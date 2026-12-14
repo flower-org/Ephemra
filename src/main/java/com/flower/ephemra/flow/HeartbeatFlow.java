@@ -267,12 +267,12 @@ public class HeartbeatFlow {
   // ---------------------------------------------------------------- EPHEMERAL_NODE_LOST
 
   /**
-   * The current instance is lost: tells the listener, and waits for its wrap-up, at most {@code wrapUpTimeout}.
-   * Close doesn't interrupt a wrap-up; ESTABLISH ends the Flow afterwards.
+   * The current instance is lost: tells the listener and runs the loss hook, and waits for both to wrap up, at most
+   * {@code wrapUpTimeout}. Close doesn't interrupt a wrap-up; ESTABLISH ends the Flow afterwards.
    */
   @StepFunction(
       transit = "AFTER_EPHEMERAL_NODE_LOST",
-      note = "Instance lost: tell the listener, and wait for its wrap-up, at most wrapUpTimeout")
+      note = "Instance lost: tell the listener, run the loss hook; wait for both, at most wrapUpTimeout")
   static CompletableFuture<Optional<CompletableFuture<?>>> EPHEMERAL_NODE_LOST(
       @In NodeRuntime node,
       @In EphemeralNodeInstance instance,
@@ -301,7 +301,9 @@ public class HeartbeatFlow {
     if (fired.isEmpty()) {
       bus.unregister(wrapUp);
       node.warn(
-          "listener didn't wrap up " + instance + " within " + node.config.wrapUpTimeout() + "; continuing",
+          "wrap-up of " + instance + " (listener, loss hook) didn't complete within "
+              + node.config.wrapUpTimeout()
+              + "; continuing",
           new TimeoutException());
       return ESTABLISH;
     }

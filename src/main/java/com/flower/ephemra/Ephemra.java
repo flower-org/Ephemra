@@ -8,6 +8,7 @@ import com.flower.ephemra.store.EphemraStore;
 import java.time.Clock;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import javax.annotation.Nullable;
 
 /**
  * Ephemeral nodes on MySQL or Galera, kept alive by heartbeats and expired by a quorum of voting nodes. See
@@ -59,6 +60,8 @@ public final class Ephemra {
     private EphemraConfig config = EphemraConfig.DEFAULTS;
     private EphemeralNodeListener listener = new EphemeralNodeListener() {};
     private ExpiryHook<TX> expiryHook = ExpiryHook.none();
+    private DeleteHook<TX> deleteHook = DeleteHook.none();
+    @Nullable private LossHook<TX> lossHook;
     private Consumer<Anomaly> anomalyListener = anomaly -> {};
     private Clock clock = Clock.systemUTC();
     private LongSupplier nanoTime = System::nanoTime;
@@ -97,6 +100,21 @@ public final class Ephemra {
       return this;
     }
 
+    /**
+     * Runs in the transaction that deletes an expired node, when this node is the voter that deletes it, before the
+     * node's row is deleted; see {@link DeleteHook}. Voting nodes of one store should use the same hook.
+     */
+    public NodeBuilder<TX> deleteHook(DeleteHook<TX> value) {
+      deleteHook = value;
+      return this;
+    }
+
+    /** Runs in a transaction of its own whenever this node's instance is lost; see {@link LossHook}. */
+    public NodeBuilder<TX> lossHook(LossHook<TX> value) {
+      lossHook = value;
+      return this;
+    }
+
     /** Called for every {@link Anomaly} this node reports. Runs on a Flower thread; must not block. */
     public NodeBuilder<TX> onAnomaly(Consumer<Anomaly> value) {
       anomalyListener = value;
@@ -122,7 +140,17 @@ public final class Ephemra {
     public EphemeralNode start() {
       NodeRuntime node =
           NodeRuntime.create(
-              ownerEntityId, voting, config, store, expiryHook, clock, nanoTime, listener, anomalyListener);
+              ownerEntityId,
+              voting,
+              config,
+              store,
+              expiryHook,
+              deleteHook,
+              lossHook,
+              clock,
+              nanoTime,
+              listener,
+              anomalyListener);
       node.trackFlow(flower.getFlowExec(HeartbeatFlow.class).runFlow(new HeartbeatFlow(node)).getFuture());
       return node;
     }

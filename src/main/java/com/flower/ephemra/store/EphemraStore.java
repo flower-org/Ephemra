@@ -1,6 +1,9 @@
 package com.flower.ephemra.store;
 
+import com.flower.ephemra.DeleteHook;
 import com.flower.ephemra.ExpiryHook;
+import com.flower.ephemra.LossHook;
+import com.flower.ephemra.LostNode;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -10,7 +13,7 @@ import java.util.concurrent.CompletableFuture;
  * Every method returns immediately. Futures may complete on any thread, e.g. a database client's; Ephemra's
  * Flows continue on Flower's scheduler.
  *
- * @param <TX> the transaction type handed to {@link ExpiryHook}s
+ * @param <TX> the transaction type handed to {@link ExpiryHook}s, {@link DeleteHook}s and {@link LossHook}s
  */
 public interface EphemraStore<TX> {
   /** Creates the {@code ephemeral_entity} row if it doesn't exist. */
@@ -45,11 +48,12 @@ public interface EphemraStore<TX> {
 
   /**
    * Deletes up to {@code limit} {@code EXPIRED} nodes whose {@code expired_at} is before
-   * {@code expiredBefore}, together with their marks.
+   * {@code expiredBefore}, together with their marks, in one transaction. Runs {@code hook} for each node in that
+   * transaction, before the node is deleted; a node is deleted, and its hook committed, exactly once.
    *
    * @return the number of nodes deleted
    */
-  CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit);
+  CompletableFuture<Integer> deleteExpired(Instant expiredBefore, int limit, DeleteHook<TX> hook);
 
   /**
    * Deletes marks whose node no longer exists, or is {@code ACTIVE} at a different version.
@@ -57,4 +61,7 @@ public interface EphemraStore<TX> {
    * @return the number of marks deleted
    */
   CompletableFuture<Integer> deleteStaleMarks();
+
+  /** Runs {@code hook} in a new transaction, committed if the hook's future completes normally. */
+  CompletableFuture<Void> runLossHook(LostNode node, LossHook<TX> hook);
 }
