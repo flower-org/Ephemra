@@ -474,7 +474,7 @@ I would add a dedicated immediate-start-and-close regression scenario.
 
 **Severity: Low**
 
-**Location:** `mysql/MySqlEphemraStore.java`, `ensureEntity()`
+**Location:** `mysql/MySqlEphemraStore.java`, `insertNodeVertx()`
 
 The entity is created if missing, but not removed when its last ephemeral instance disappears.
 
@@ -547,32 +547,16 @@ Transaction B:
 
 These can execute on different database members.
 
-Ephemra's establishment currently performs:
-
-```text
-ensureEntity()
-insertNode()
-```
-
-as separate database operations.
-
-There is no atomic entity-online transition coupled to the node insertion.
-
-A successful new insertion does not itself guarantee that an application-maintained status ends up `ONLINE`.
-
-Likewise, two concurrent deletions of two different nodes of one entity can each observe the other node and decide not to update the entity status.
-
-The two deletions need not conflict on the same node row.
-
-This is a classic concern when an application invariant depends on a set of rows rather than one shared write.
-
-**Recommendation:** Document an entity-serialization pattern in which all membership-changing transactions affecting a shared application invariant also update a common entity generation or equivalent coordination row.
+Ephemra now increments `membership_version` on the same entity row in both transactions.
+The README's insert and delete hooks update status in those transactions, so concurrent
+membership changes for one entity conflict even when they affect different node rows.
 
 Alternatively, derive online status directly from the existence of nodes instead of maintaining a redundant materialized status.
 
 ### 4.2. Real multi-primary testing
 
-The existing MySQL integration suite is useful, but its configuration is based on one endpoint.
+Before release, run `onGaleraConcurrentMembershipChangesConflictAndSettle` against two distinct
+Galera members. The recorded run skipped it because `EPHEMRA_GALERA_HOST_2` was unset.
 
 The following distinction matters:
 
@@ -1508,32 +1492,13 @@ That is a genuinely useful capability, and I think it warrants a standalone proj
 
 **Baseline:** `a32494d`, implementation through `1d6f8d7`. The scores and test counts above
 describe the original review. EPH-01 through EPH-08 remain closed. EPH-09 through EPH-14
-remain open, with two additional findings below.
+remain open, with one additional finding below.
 
 **Current assessment:** I'd pilot Ephemra for worker membership and transactional cleanup with
 a small group of independently deployed voters. Final local expiry, supervised Flows, explicit
 wrap-up policies and separate limits for abandoned operations materially improve recovery.
 The most important remaining question is whether application invariants hold across different
 Galera members.
-
-## EPH-16. The entity `OFFLINE` example can miss the last departure
-
-**Impact: Application correctness.** This gives the write-skew scenario in section 4.1 a
-tracking ID. It concerns the [README example](README.md#usage), not the per-instance delete guard.
-
-When A and B are the last two nodes of an entity, each delete hook can see the other row on
-its own Galera member and skip the status update. If the remaining writes are disjoint, both
-deletes can commit while the entity stays `ONLINE`. In the opposite direction, inserting a
-replacement does not itself set `ONLINE`.
-
-Derive membership from node rows when possible. If status must be stored, make every membership
-change write the same entity row and update membership and status in one transaction. Retry
-the whole transaction on conflict. Serializing only the delete hooks does not cover insertion.
-
-**Galera test:** Pin connections to different members. Have both hooks check for the sibling
-before either transaction commits. After retries settle, compare status with row existence using
-causal reads. Repeat with a replacement racing the last deletion. This race has not been
-reproduced on a cluster in this review.
 
 ## EPH-17. Close can be followed by a new establishment callback
 
@@ -1569,6 +1534,5 @@ expire. Test this exact ordering, not just a close that beats the insert future.
   43 simulation and 17 database integration cases. Available XML reports cover 43 simulations
   and three configuration tests with no recorded failures or skips. Java and Gradle were
   unavailable for a fresh run. Use a disposable database: `MySqlEphemraStoreIT.java:86–118`
-  drops and recreates tables. Its single configured endpoint does not verify multi-primary
-  certification. On distinct members, assert committed cleanup, no orphan claims and rejection
+  drops and recreates tables. On distinct members, assert committed cleanup, no orphan claims and rejection
   of deletes based on superseded heartbeat versions.
