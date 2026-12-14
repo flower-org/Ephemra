@@ -1,6 +1,7 @@
 # Ephemra — project review
 
-The ratings and test counts below are the original baseline, not a fresh run.
+The ratings in the first table and the 52-test report are the original baseline. Sections 1,
+3 and 9 include the current assessment through `cd9ce33`.
 
 **My overall impression is very positive, especially for something written in a single day.** This is a genuinely interesting distributed systems project, not just a heartbeat table with a cleanup job attached.
 
@@ -30,6 +31,23 @@ I reviewed the implementation, protocol documentation, SQL schema, Flower integr
 | Production readiness | 6.5/10 | Promising early implementation, not yet something I'd trust with exclusive ownership |
 
 These are engineering judgments, not benchmark results.
+
+**Current verdict:** I'd pilot Ephemra for worker membership and transactional cleanup with
+independent voters. The strongest improvement is that the owner, the sweep and the application
+can now distinguish loss of local validity, loss of voting capacity and committed changes in
+the database. I would fix the lifecycle lock issue below before deploying applications that
+coordinate multiple node handles, and verify certification on separate Galera members before
+depending on exclusive ownership.
+
+| Updated area | Rating | What changed |
+|---|---:|---|
+| Correctness | 8/10 | Expiry is final, close wins before publication, and membership changes write a common entity row. Cross-node callbacks still need attention. |
+| Public API | 9/10 | Validity checks, `onFailed`, transactional insert hooks and `SweepHealth` make the lifecycle easier to use. |
+| Operational practicality | 8.5/10 | Independent pools, bounded abandoned work and sweep metrics make outages easier to manage. Group compatibility remains manual. |
+| Production readiness | 7.5/10 | Suitable for a controlled membership pilot. Multi-primary behavior and recovery under load are not yet demonstrated by the available reports. |
+
+The Galera and scalability ratings stay unchanged. The design now addresses membership write
+skew, but the cross-member test was skipped, and every voter still reads the full group.
 
 ---
 
@@ -245,6 +263,9 @@ These are the findings I would prioritize.
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
+| EPH-18 | 🟠 Medium-high | Inline `established()` continuations can deadlock two node handles |
+| EPH-19 | 🟡 Medium | The Galera membership test can mistake unrelated failures for certification conflicts |
+| EPH-20 | 🟡 Low | Concurrent sweep health sampling can report negative ages |
 
 ## EPH-09. Voter loss can race with the next sweep step
 
@@ -346,7 +367,7 @@ That's appropriate for the single-server locking scenario, but not a portable as
 
 **Severity: Medium**
 
-**Location:** `mysql/MySqlEphemraStore.java:120-133`
+**Location:** `mysql/MySqlEphemraStore.java`, `enableCausalReads()`
 
 ```java
 if (ar.failed()) {
@@ -441,14 +462,12 @@ This also matters during rolling upgrades.
 
 **Severity: Low-medium**
 
-**Location:** `flow/NodeRuntime.java:135-142`, `flow/HeartbeatFlow.java:78-86`
+**Location:** `flow/NodeRuntime.java:232-239`, `flow/HeartbeatFlow.java:81`
 
 The node's `close()` takes a snapshot of the currently registered Flow futures.
 
 ```java
-for (CompletableFuture<?> flow : flows) {
-  ended.add(flow.handle((result, error) -> null));
-}
+CompletableFuture.allOf(flows.toArray(new CompletableFuture<?>[0]))
 ```
 
 The sweep Flow is registered asynchronously from the heartbeat Flow's `START` step.
@@ -491,6 +510,75 @@ worker-3
 However, if an application uses process-generated entity IDs, the entity table will grow indefinitely.
 
 This doesn't require an immediate algorithmic change. I would explicitly document that entity lifecycle is owned by the application.
+
+With `membership_version`, an entity row is also the serialization point for membership changes.
+Do not prune it while nodes still reference it. `deleteVertx()` currently ignores the affected
+row count of `bumpEntitySql`. If that row is missing, the delete can proceed without the shared
+write. Check for one updated row or explicitly enforce the parent-row invariant before pruning.
+
+---
+
+## EPH-18. Inline establishment continuations can deadlock two nodes
+
+**Severity: Medium-high.** `flow/NodeRuntime.java:219–239,314–323,428–435,569–571`.
+This is a source-level concurrency finding, not a reproduced outage.
+
+The listener queue runs outside the lifecycle lock, but the public future is a second path
+to application code. `established()` returns a `thenApply` stage of `nextEstablished`.
+Completing that future under `synchronized (this)` can execute dependent, non-async callbacks
+inline. Consider two pending establishments on separate Flower threads:
+
+```java
+a.established().thenRun(() -> b.close());
+b.established().thenRun(() -> a.close());
+```
+
+If both reach their continuations together, A's thread holds A's monitor and requests B's in
+`close()`. B's thread holds B's monitor and requests A's. Neither application callback calls
+`join()` or waits for I/O, yet both heartbeat Flows can stop progressing. Exceptional completion
+under the same lock can also invoke `whenComplete` callbacks.
+
+**Recommendation:** Decide publication, failure and close under the lock, then deliver the
+captured future completions outside it in lifecycle order. Preserve the decision that close
+wins over an unpublished instance. Avoid simply rereading `nextEstablished` after unlocking:
+loss may already have replaced it.
+
+**Regression:** Attach non-async continuations before publication and record
+`Thread.holdsLock(node)` inside each callback. Require `false` for success, failure and close.
+Exercise simultaneous publication and cross-close with a bounded two-thread test; a single
+virtual scheduler cannot cover this interleaving.
+
+---
+
+## EPH-19. The Galera membership test can pass for the wrong reason
+
+**Severity: Medium (test confidence).** `mysql/MySqlEphemraStoreIT.java:796–892`.
+
+`onGaleraConcurrentMembershipChangesConflictAndSettle` checks that the two attempts did not
+**both** commit, then retries missing changes. This allows zero initial winners. In the replacement
+race, `succeeded()` also treats every `ExecutionException` as a losing insert. A transient client
+failure followed by a successful retry can satisfy the final assertions without demonstrating
+that the shared entity write caused a certification conflict.
+
+**Recommendation:** Separate convergence from conflict verification. Keep the final assertions
+on both members. In the controlled two-writer case, verify that both reached the barrier, record
+the actual database outcomes before retrying, and require the expected winner and conflict.
+Do not classify a timeout or an unrelated SQL error as certification. Since `delete()` maps
+several outcomes to `false`, capture the cause at the store boundary in the test.
+
+---
+
+## EPH-20. Sweep health can report a negative age
+
+**Severity: Low (diagnostics).** `flow/NodeRuntime.java:265`, `flow/SweepTicks.java:87,110–115`.
+
+`sweepHealth()` samples the clock before entering the synchronized `snapshot()` method. A
+concurrent sweep can publish a newer snapshot or tick timestamp in between. Subtracting that
+timestamp from the earlier sample returns a negative `Duration`. This affects monitoring,
+not the expiry decision.
+
+Sample the clock while holding the same lock as the timestamps, or clamp both ages to zero.
+Test a health read paused after sampling while the sweep records a later completion.
 
 ---
 
@@ -557,6 +645,8 @@ Alternatively, derive online status directly from the existence of nodes instead
 
 Before release, run `onGaleraConcurrentMembershipChangesConflictAndSettle` against two distinct
 Galera members. The recorded run skipped it because `EPHEMRA_GALERA_HOST_2` was unset.
+Verify the endpoints resolve to distinct members and distinguish conflicts from other failures
+as described in EPH-19. A matched `fence()` update is not proof of a committed acquisition.
 
 The following distinction matters:
 
@@ -884,6 +974,9 @@ currentNodeId()
 isCurrent(nodeId)
 remainingValidity()
 established()
+abandonedHeartbeatOperations()
+abandonedSweepOperations()
+sweepHealth()
 close()
 ```
 
@@ -917,7 +1010,9 @@ These distinctions matter when integrating health checks.
 
 ### 7.2. Provide a public diagnostics snapshot
 
-Currently:
+`sweepHealth()` now provides an immutable snapshot of sweep progress, failure streaks and
+operation outcomes. Its `votingNow()` flag describes lifecycle state, not voting capacity.
+Use the ages and counters together. The following accessors remain internal:
 
 ```java
 isVotingNow()
@@ -926,7 +1021,8 @@ lastLiveVoters()
 
 are available on the internal `NodeRuntime`, not on the public interface.
 
-I would expose an immutable diagnostics record, for example:
+For group-level troubleshooting, I would complement `SweepHealth` with lifecycle and quorum
+information, for example:
 
 ```java
 public record NodeDiagnostics(
@@ -1191,7 +1287,20 @@ The original review recorded these test results:
 | `MySqlTablesTest` | 4 | 0 |
 | **Total** | **52** | **0** |
 
-These are the existing report artifacts, not a fresh execution. I couldn't independently rerun the suite because Java and Gradle weren't available in this environment.
+**Latest available XML reports:** 88 tests across nine suites, **87 passed, one skipped,
+zero failures or errors**. These are recorded results, not a fresh execution. Java and Gradle
+weren't available in this environment.
+
+| Coverage | Passed | Skipped |
+|---|---:|---:|
+| Distributed simulations | 46 | 0 |
+| MySQL store integration | 20 | 1 |
+| Instance, observation and runtime lifecycle | 11 | 0 |
+| Configuration, Flower, diagrams and table names | 10 | 0 |
+
+The skipped case is the two-member Galera membership race in section 4.2. The simulations
+cover late results, terminal failure, close before publication and degraded voting. They
+complement rather than replace concurrent JVM and multi-primary database tests.
 
 ## The simulation framework is particularly good
 
@@ -1237,6 +1346,9 @@ That's a strong foundation.
 
 | Priority | Suggested test |
 |---|---|
+| P0 | `establishmentContinuationsRunOutsideLifecycleMonitor` |
+| P0 | `galeraMembershipRaceRejectsNonConflictFailures` |
+| P1 | `concurrentSweepHealthAgesAreNonNegative` |
 | P0 | `galeraConcurrentFenceAndDeleteLeaveNoOrphanClaim` |
 | P1 | `oneEarlySchedulerTickPreservesOwnerLossOrderingWithDefaultMargin` |
 | P0 | `pausedVoterCannotDeleteBeforeProcessingItsOwnLoss` |
@@ -1244,7 +1356,6 @@ That's a strong foundation.
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
 | P1 | `immediateCloseAfterStartWaitsForAllFlows` |
 | P1 | `differentExpiryConfigurationsAreRejected` |
-| P1 | `voterWithHungSweepDoesNotCountAsHealthyIndefinitely` |
 | P1 | `manySimultaneousFailuresEventuallyConverge` |
 
 I would also add randomized simulation with reproducible seeds.
@@ -1436,6 +1547,9 @@ A small amount of bounded jitter can improve database load distribution without 
 
 ## Phase 1 — Correctness hardening
 
+Prioritize EPH-18 before adding new lifecycle callbacks. The public future and the listener
+queue need the same guarantee that application code runs outside the lifecycle monitor.
+
 I would do these before adding new features.
 
 1. Surface the `tickInterval ≤ safetyMargin` recommendation in configuration guidance and simulate an early scheduler tick.
@@ -1456,11 +1570,11 @@ I would do these before adding new features.
 
 ## Phase 3 — Operational maturity
 
-1. Public diagnostics and health state.
+1. Extend public sweep diagnostics with lifecycle state and effective quorum.
 2. Metrics integration points.
 3. Group-level configuration.
 4. Configuration compatibility checks.
-5. Bounded resource consumption.
+5. Measure shared-pool pressure with per-Flow limits and slow insert hooks.
 6. Measured mass-expiration performance.
 7. Deployment and configuration guidance.
 

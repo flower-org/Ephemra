@@ -75,8 +75,11 @@ public final class NodeRuntime implements EphemeralNode {
    */
   private CompletableFuture<Void> lastWrapUpProceed = CompletableFuture.completedFuture(null);
   /**
-   * Listener callbacks, queued under this object's lock in the order of the state changes they report, and run one
-   * at a time outside it, so application code never runs under the lock; see {@link #notifyListener}.
+   * Listener callbacks, and completions of the lifecycle futures ({@code nextEstablished}, an instance's
+   * {@code ended}), queued under this object's lock in the order of the state changes they report, and run one at a
+   * time outside it. So neither application code, nor a future's dependents run inline, run under the lock: e.g. two
+   * nodes whose establishment continuations close each other can't deadlock. See {@link #notifyListener} and
+   * {@link #completeLater}.
    */
   private final Queue<Runnable> notifications = new ConcurrentLinkedQueue<>();
   private final AtomicBoolean notifying = new AtomicBoolean();
@@ -320,8 +323,9 @@ public final class NodeRuntime implements EphemeralNode {
       instance = current;
       // An instance lost before the failure may still be wrapping up
       earlierWrapUp = lastWrapUpProceed;
-      nextEstablished.completeExceptionally(cause);
+      failLater(nextEstablished, cause);
     }
+    drainNotifications();
     LOGGER.log(
         Level.SEVERE,
         "Ephemra node of " + ownerEntityId + ": " + flowName + " ended unexpectedly; the node is stopped",
@@ -430,7 +434,7 @@ public final class NodeRuntime implements EphemeralNode {
         return false;
       }
       current = instance;
-      nextEstablished.complete(instance);
+      completeLater(nextEstablished, instance);
       enqueueNotification("onEstablished", () -> listener.onEstablished(instance.nodeId));
     }
     drainNotifications();
@@ -466,7 +470,7 @@ public final class NodeRuntime implements EphemeralNode {
       // Before completing instance.ended, so whoever wakes on it gets the future for the next instance
       Throwable failed = failure;
       nextEstablished = failed == null ? new CompletableFuture<>() : CompletableFuture.failedFuture(failed);
-      instance.ended.complete(lossReason);
+      completeLater(instance.ended, lossReason);
       enqueueNotification("onLost", () -> tellListenerLost(instance, lossReason, listenerWrapUp));
     }
     if (lossReason != LossReason.CLOSED) {
@@ -540,6 +544,20 @@ public final class NodeRuntime implements EphemeralNode {
     drainNotifications();
   }
 
+  /**
+   * Completes {@code future}, this very one, once the queue gets to it, outside this object's lock: its dependents,
+   * e.g. an application's non-async continuation of {@link #established()}, or a Flow's transit, may run inline, and
+   * mustn't run under the lock. Called under the lock.
+   */
+  private <T> void completeLater(CompletableFuture<T> future, T value) {
+    notifications.add(() -> future.complete(value));
+  }
+
+  /** Like {@link #completeLater}, failing {@code future}. */
+  private void failLater(CompletableFuture<?> future, Throwable error) {
+    notifications.add(() -> future.completeExceptionally(error));
+  }
+
   /** Called under this object's lock, so callbacks are queued in the order of the state changes they report. */
   private void enqueueNotification(String callback, Runnable call) {
     notifications.add(
@@ -566,9 +584,12 @@ public final class NodeRuntime implements EphemeralNode {
     }
   }
 
-  synchronized void stopped() {
-    current = null;
-    nextEstablished.completeExceptionally(new IllegalStateException("ephemeral node closed"));
+  void stopped() {
+    synchronized (this) {
+      current = null;
+      failLater(nextEstablished, new IllegalStateException("ephemeral node closed"));
+    }
+    drainNotifications();
   }
 
   void report(Anomaly anomaly) {

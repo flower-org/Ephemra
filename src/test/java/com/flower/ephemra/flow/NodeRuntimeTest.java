@@ -23,6 +23,9 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 /** The node's lifecycle when one of its Flows fails: what's published, and what the listener is told. */
@@ -30,35 +33,130 @@ public class NodeRuntimeTest {
   private final List<String> events = new CopyOnWriteArrayList<>();
   /** The listener's wrap-up of a lost instance. */
   private CompletableFuture<Void> wrapUp = CompletableFuture.completedFuture(null);
-  private final NodeRuntime node =
-      NodeRuntime.create(
-          "A",
-          false,
-          EphemraConfig.DEFAULTS,
-          new UnusedStore(),
-          InsertHook.none(),
-          DeleteHook.none(),
-          null,
-          Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
-          System::nanoTime,
-          new EphemeralNodeListener() {
-            @Override
-            public void onEstablished(String nodeId) {
-              events.add("established " + nodeId);
-            }
+  private final NodeRuntime node = newNode("A");
 
-            @Override
-            public CompletableFuture<Void> onLost(String nodeId, LossReason reason) {
-              events.add("lost " + nodeId + " " + reason);
-              return wrapUp;
-            }
+  private NodeRuntime newNode(String ownerEntityId) {
+    return NodeRuntime.create(
+        ownerEntityId,
+        false,
+        EphemraConfig.DEFAULTS,
+        new UnusedStore(),
+        InsertHook.none(),
+        DeleteHook.none(),
+        null,
+        Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
+        System::nanoTime,
+        new EphemeralNodeListener() {
+          @Override
+          public void onEstablished(String nodeId) {
+            events.add("established " + nodeId);
+          }
 
-            @Override
-            public void onFailed(Throwable error) {
-              events.add("failed");
-            }
-          },
-          anomaly -> {});
+          @Override
+          public CompletableFuture<Void> onLost(String nodeId, LossReason reason) {
+            events.add("lost " + nodeId + " " + reason);
+            return wrapUp;
+          }
+
+          @Override
+          public void onFailed(Throwable error) {
+            events.add("failed");
+          }
+        },
+        anomaly -> {});
+  }
+
+  private static EphemeralNodeInstance started(String nodeId) {
+    EphemeralNodeInstance instance = new EphemeralNodeInstance(nodeId);
+    instance.start(System.nanoTime());
+    return instance;
+  }
+
+  @Test
+  void lifecycleFuturesCompleteOutsideTheNodesLock() {
+    List<String> held = new CopyOnWriteArrayList<>();
+    EphemeralNodeInstance instance = started("a");
+
+    // Success: non-async continuations attached before publication
+    CompletableFuture<?> unused1 = node.established().thenRun(() -> held.add("established " + Thread.holdsLock(node)));
+    assertTrue(node.established(instance));
+    // Loss
+    CompletableFuture<?> unused2 = instance.ended.thenRun(() -> held.add("ended " + Thread.holdsLock(node)));
+    CompletableFuture<Void> unusedLost = node.lost(instance, LossReason.ABANDON);
+    // Failure fails the pending next establishment
+    CompletableFuture<?> unused3 =
+        node.established().whenComplete((id, e) -> held.add("failed " + Thread.holdsLock(node)));
+    CompletableFuture<Void> flow = new CompletableFuture<>();
+    node.trackFlow("SomeFlow", flow);
+    flow.completeExceptionally(new IllegalStateException("boom"));
+
+    assertEquals(List.of("established false", "ended false", "failed false"), held);
+  }
+
+  @Test
+  void closeCompletesTheEstablishedFutureOutsideTheNodesLock() {
+    List<String> held = new CopyOnWriteArrayList<>();
+    CompletableFuture<?> unused =
+        node.established().whenComplete((id, e) -> held.add("closed " + Thread.holdsLock(node)));
+    CompletableFuture<Void> unusedClosed = node.close();
+    // Close wins: the Flow doesn't publish, and stops the node
+    assertFalse(node.established(started("a")));
+    node.stopped();
+    assertEquals(List.of("closed false"), held);
+  }
+
+  /**
+   * Two nodes whose establishment continuations close each other, both running at once on two threads: each
+   * continuation waits for the other to start before closing. Under a node's lock, each thread would hold its node's
+   * monitor and wait for the other's.
+   */
+  @Test
+  void crossClosingContinuationsDontDeadlock() throws Exception {
+    NodeRuntime a = newNode("A");
+    NodeRuntime b = newNode("B");
+    CountDownLatch bothInContinuations = new CountDownLatch(2);
+    List<String> held = new CopyOnWriteArrayList<>();
+    CompletableFuture<?> unusedA = a.established().thenRun(() -> closeOther(a, b, bothInContinuations, held));
+    CompletableFuture<?> unusedB = b.established().thenRun(() -> closeOther(b, a, bothInContinuations, held));
+    CyclicBarrier start = new CyclicBarrier(2);
+    Thread ta = publisher(a, start);
+    Thread tb = publisher(b, start);
+    ta.start();
+    tb.start();
+    ta.join(10_000);
+    tb.join(10_000);
+
+    assertFalse(ta.isAlive() || tb.isAlive(), "deadlocked: " + held);
+    assertEquals(List.of("false", "false"), held);
+  }
+
+  private static void closeOther(
+      NodeRuntime self, NodeRuntime other, CountDownLatch bothInContinuations, List<String> held) {
+    held.add(String.valueOf(Thread.holdsLock(self)));
+    bothInContinuations.countDown();
+    try {
+      bothInContinuations.await(5, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    CompletableFuture<Void> unused = other.close();
+  }
+
+  private static Thread publisher(NodeRuntime node, CyclicBarrier start) {
+    Thread thread =
+        new Thread(
+            () -> {
+              try {
+                start.await(5, TimeUnit.SECONDS);
+              } catch (Exception e) {
+                throw new IllegalStateException(e);
+              }
+              node.established(started("i-" + node.ownerEntityId()));
+            });
+    // A deadlocked thread can't be stopped: don't keep the JVM alive for it
+    thread.setDaemon(true);
+    return thread;
+  }
 
   @Test
   void anInstanceIsntPublishedAfterTheNodeFailed() {

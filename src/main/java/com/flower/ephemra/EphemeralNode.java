@@ -48,7 +48,8 @@ public interface EphemeralNode {
   /**
    * Completes with the id of the currently established instance, if it's within its local loss deadline, or else of
    * the next one to be established. Fails if the node is closed first. It's an event: the instance can expire
-   * right after; check {@link #isCurrent} before acting as it.
+   * right after; check {@link #isCurrent} before acting as it. It's completed outside Ephemra's locks, so a non-async
+   * continuation may call into any node, e.g. close it.
    */
   CompletableFuture<String> established();
 
