@@ -39,14 +39,24 @@ final class EphemeralNodesObservationState {
     }
   }
 
-  /** A node's version, and when this voter first saw it. */
+  /** A node's version, when this voter first saw it, and how many of its reads have seen it since. */
   private static final class ObservedEphemeralNodeState {
     final long version;
     final long sinceNanos;
+    int reads = 1;
 
     ObservedEphemeralNodeState(long version, long sinceNanos) {
       this.version = version;
       this.sinceNanos = sinceNanos;
+    }
+
+    /**
+     * Stalled: the version stayed the same for {@code N} on this voter's monotonic clock, and through at least
+     * {@code N / T} further reads. Reads are a tick apart in real time, so a jump of the clock can't fake a stall.
+     */
+    boolean stalled(long now, NodeRuntime env) {
+      long minReads = env.expiryNanos() / env.config.tickInterval().toNanos();
+      return now - sinceNanos >= env.expiryNanos() && reads - 1 >= minReads;
     }
   }
 
@@ -88,6 +98,8 @@ final class EphemeralNodesObservationState {
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());
       if (seen == null || seen.version != node.heartbeatVersion()) {
         observed.put(node.nodeId(), new ObservedEphemeralNodeState(node.heartbeatVersion(), now));
+      } else {
+        seen.reads++;
       }
       if (isFuture(env, node.lastHeartbeatAt(), wallNow)) {
         report(
@@ -114,7 +126,7 @@ final class EphemeralNodesObservationState {
     }
     checkSelf(env, voter, recordsById, marksByNode);
 
-    Set<String> liveVoters = liveVoters(self, nodes, now, env.expiryNanos());
+    Set<String> liveVoters = liveVoters(env, self, nodes, now);
     env.liveVoters(liveVoters);
 
     // 1. Mark
@@ -122,13 +134,10 @@ final class EphemeralNodesObservationState {
     List<EphemeralNodeRecord> stalled = new ArrayList<>();
     for (EphemeralNodeRecord node : nodes) {
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());
-      if (seen == null) {
+      if (seen == null || !seen.stalled(now, env)) {
         continue;
       }
       long stallNanos = now - seen.sinceNanos;
-      if (stallNanos < env.expiryNanos()) {
-        continue;
-      }
       stalled.add(node);
       List<NodeMark> nodeMarks = marksByNode.computeIfAbsent(node.nodeId(), k -> new ArrayList<>());
       boolean alreadyMarked =
@@ -232,8 +241,8 @@ final class EphemeralNodesObservationState {
     }
   }
 
-  /** This voter plus every other voting node that changed within the last {@code N}. */
-  private Set<String> liveVoters(String self, List<EphemeralNodeRecord> nodes, long now, long expiryNanos) {
+  /** This voter plus every other voting node that isn't stalled in this voter's view. */
+  private Set<String> liveVoters(NodeRuntime env, String self, List<EphemeralNodeRecord> nodes, long now) {
     Set<String> live = new TreeSet<>();
     live.add(self);
     for (EphemeralNodeRecord node : nodes) {
@@ -241,7 +250,7 @@ final class EphemeralNodesObservationState {
         continue;
       }
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());
-      if (seen != null && now - seen.sinceNanos < expiryNanos) {
+      if (seen != null && !seen.stalled(now, env)) {
         live.add(node.nodeId());
       }
     }

@@ -11,7 +11,9 @@ import java.time.Duration;
  *     counting another voting node as live
  *   <li>{@code tickInterval}: {@code T}: pause between the end of one expiry sweep tick and the start of the next
  *   <li>{@code safetyMargin}: an owner gives up a node after {@code N - safetyMargin} without a successful heartbeat
- *   <li>{@code minQuorum}: lower bound on the quorum, however few voting nodes are live
+ *   <li>{@code minQuorum}: lower bound on the quorum, however few voting nodes are live. The quorum is a majority of
+ *     the voters the deleting voter sees as live, so with 1, a single erroneous voter can delete nodes alone; 2 or
+ *     more, with voting nodes in independent processes, is recommended in production. See docs/design.md#2-check
  *   <li>{@code timestampTolerance}: how far timestamps may disagree with the reference time before it's an anomaly
  *   <li>{@code wrapUpTimeout}: how long a lost node's {@link EphemeralNodeListener#onLost} wrap-up may take before
  *     a new node is established anyway; also bounds the {@link LossHook}

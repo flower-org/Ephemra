@@ -57,8 +57,11 @@ leadership.close();
 ```
 
 - A node is **voting** or not. A voting node also runs an expiry sweep: it marks nodes that stopped
-  heartbeating, and deletes them once a majority of the live voting nodes agrees. Each voting node has one
-  vote, and an entity can run any number of them. Without any voting node, nothing gets deleted.
+  heartbeating, and deletes them once a majority of the voting nodes *it* sees as live agrees. Each voting node
+  has one vote, and an entity can run any number of them. Without any voting node, nothing gets deleted.
+- **In production, set `minQuorum(2)` or more**, with voting nodes in independent processes. The default of 1
+  lets a lone surviving voter clean up, but also lets a single erroneous voter delete nodes alone; see
+  [the quorum](docs/design.md#2-check).
 - `start()` can be called again on the same builder; each call starts a new, independent node.
 - The owner entity id names who owns the node, e.g. the process; it can stay the same across restarts.
 - A node lives until it's closed. Whenever its current instance is lost (it couldn't heartbeat in time, or
