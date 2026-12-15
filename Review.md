@@ -258,7 +258,6 @@ These are the findings I would prioritize.
 |---|---|---|
 | EPH-21 | 🔴 High | Node establishment creates or recreates durable entities without application consent |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
-| EPH-10 | 🟠 Medium | Delete hook invocation is not exactly once |
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
@@ -327,70 +326,6 @@ The foreign keys help prevent a deleted voter from persisting marks, but a local
 For stronger guarantees, the delete transaction should also ensure that its initiating voter is still an eligible database participant.
 
 There will always be some possibility of an already submitted database operation completing after local loss. The documentation should distinguish that from starting new operations after loss.
-
----
-
-## EPH-10. Delete hooks are not invoked exactly once
-
-**Severity: Medium — mostly a contract issue**
-
-**Locations:**
-- `DeleteHook.java`
-- `mysql/MySqlEphemraStore.java`
-- `docs/design.md`, Delete hooks section
-
-The implementation provides an excellent guarantee, but the wording is too strong.
-
-On Galera:
-
-```text
-Voter A → Galera member 1
-Voter B → Galera member 2
-
-Both lock their local version of the row.
-Both execute the hook.
-Both attempt to commit.
-
-One commits.
-The other is rolled back by certification.
-```
-
-Even on single-server MySQL, a hook can execute, fail later in the transaction, and be retried on the next tick.
-
-Therefore:
-
-| Guarantee | Supported |
-|---|---|
-| Node successfully deleted once | Yes, under the database assumptions |
-| Transactional cleanup committed once with deletion | Yes |
-| Java hook invoked exactly once | No |
-| External side effects performed exactly once | No |
-
-The Galera section of the design document actually explains this correctly, but other sections and the JavaDoc contradict it.
-
-I would use the following wording consistently:
-
-> The hook may be invoked multiple times. Its transactional database changes commit atomically with the node deletion, at most once per node instance.
-
-For external notifications, use a transactional outbox.
-
-```text
-Delete transaction:
-    Release claims
-    Insert outbox event
-    Delete ephemeral node
-    Commit
-```
-
-Then deliver the outbox event independently with appropriate deduplication.
-
-The existing integration test `concurrentDeletesHaveExactlyOneWinner()` explicitly asserts:
-
-```java
-assertEquals(1, hookRuns.get());
-```
-
-That's appropriate for the single-server locking scenario, but not a portable assertion across multiple Galera writers.
 
 ---
 
