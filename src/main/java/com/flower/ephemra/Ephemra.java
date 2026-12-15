@@ -105,8 +105,9 @@ public final class Ephemra {
     }
 
     /**
-     * Runs in the transaction that deletes a node judged dead, when this node is the voter that deletes it, before
-     * the node's row is deleted; see {@link DeleteHook}. Voting nodes of one store should use the same hook.
+     * Runs in the transaction that deletes a node judged dead, when this node is a voter deleting it, before the
+     * node's row is deleted; it may be invoked more than once per node, see {@link DeleteHook}. Voting nodes of one
+     * store should use the same hook.
      */
     public NodeBuilder<TX> deleteHook(DeleteHook<TX> value) {
       deleteHook = value;

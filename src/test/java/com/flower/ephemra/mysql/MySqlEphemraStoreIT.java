@@ -401,10 +401,17 @@ public class MySqlEphemraStoreIT {
     assertEquals(List.of("r: null, 1"), claims());
   }
 
+  /**
+   * Concurrent deletes of one node, all through one server or Galera member. Exactly one commits, and so do its hook's
+   * changes. That the hook runs once holds only here, where the row lock serializes the deletes: across Galera
+   * members, each can run its hook before certification rolls all but one back, as hooks in
+   * {@link #onGaleraConcurrentMembershipChangesConflictAndSettle} run in transactions that certification aborts.
+   */
   @Test
   void concurrentDeletesHaveExactlyOneWinner() throws Exception {
     insertVoters("B", "C");
     await(store.insertNode(new InsertedNode("n1", "A", false), T0, InsertHook.none()));
+    sql("INSERT INTO " + CLAIMS + " (resource_id, owner_node_id, generation) VALUES ('deletes', NULL, 0)");
     await(
         upsertMarks(
             store,
@@ -417,7 +424,15 @@ public class MySqlEphemraStoreIT {
           hookRuns.incrementAndGet();
           Promise<Void> done = Promise.promise();
           vertx.setTimer(300, id -> done.complete());
-          return done.future().toCompletionStage().toCompletableFuture();
+          return done.future()
+              .compose(
+                  v ->
+                      tx.preparedQuery(
+                              "UPDATE " + CLAIMS + " SET generation = generation + 1 WHERE resource_id = 'deletes'")
+                          .execute())
+              .<Void>mapEmpty()
+              .toCompletionStage()
+              .toCompletableFuture();
         };
 
     List<CompletableFuture<Boolean>> results = new CopyOnWriteArrayList<>();
@@ -431,7 +446,8 @@ public class MySqlEphemraStoreIT {
       }
     }
     assertEquals(1, winners);
-    assertEquals(1, hookRuns.get());
+    assertEquals(List.of("deletes: null, 1"), claims(), "the hook's changes committed once");
+    assertEquals(1, hookRuns.get(), "on one server, the others wait for the row lock and match no row");
     assertEquals("DELETED", nodeStatus("n1"));
   }
 

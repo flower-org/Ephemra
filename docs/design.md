@@ -20,8 +20,8 @@ and talks to the database through the Vert.x reactive MySQL client; see
 - Ephemeral nodes that disappear when their owner stops heartbeating.
 - No single voter decides expiry: a **quorum** of live voting nodes must agree.
 - Deleting a dead node is a single, race-free transaction; heartbeats can't revive a deleted node.
-- Deleting a node can trigger custom logic exactly once (e.g. an entity status change, or deleting your rows
-  that reference it).
+- Deleting a node can commit custom database changes atomically with it, once (e.g. an entity status change, or
+  deleting your rows that reference it).
 - The same protocol works on a single MySQL server and on a Galera cluster.
 - No clock synchronization: liveness and deletes depend only on local monotonic clocks, never on wall clocks
   agreeing across processes or database nodes.
@@ -287,9 +287,9 @@ DELETE FROM ephemeral_node_mark WHERE marked_node_id = :id OR marker_node_id = :
 DELETE FROM ephemeral_node WHERE ephemeral_node_id = :id;
 ```
 
-- Exactly one voter locks and deletes the node. The **delete hook runs in the same transaction**, so its logic
-  (e.g. setting your owner entity's `status`, deleting your rows that reference the node) commits atomically with
-  the delete and runs exactly once.
+- Exactly one voter's delete commits. The **delete hook runs in the same transaction**, so its changes (e.g.
+  setting your owner entity's `status`, deleting your rows that reference the node) commit atomically with the
+  delete, at most once per node instance. The hook itself may run more than once; see [Delete hooks](#delete-hooks).
 - Everyone else matches no row (the node is gone, or it heartbeated) or gets a Galera certification conflict
   (see below), and moves on.
 - A heartbeat either commits first, changing the version so the delete matches nothing, or waits for the
@@ -355,8 +355,8 @@ When voting nodes delete a node they judged dead, Ephemra can run your logic. Ty
 change, such as marking an entity `OFFLINE` when its last node is deleted, and deleting the rows of your tables
 that reference the node, which differ per application. Delete hooks:
 
-- are set on voting nodes, and run in the transaction that deletes the node, on the voter that deletes it,
-  before the node's row is deleted, so references can be deleted first, also under foreign keys without
+- are set on voting nodes, and run in the transaction that deletes the node, on a voter deleting it, before
+  the node's row is deleted, so references can be deleted first, also under foreign keys without
   `ON DELETE CASCADE`; voting nodes of one store should use the same hook;
 - receive the transaction's `SqlConnection` and the node being deleted (`DeletedNode`), with its owner entity;
 - may read and write other tables in the same database, asynchronously, through that connection;
@@ -366,10 +366,29 @@ that reference the node, which differ per application. Delete hooks:
 CompletableFuture<Void> onDelete(SqlConnection tx, DeletedNode node);
 ```
 
-Because the delete and the hook commit together, in a transaction of that node only, a hook never runs for a
-node that wasn't deleted, and never runs twice. If the hook's future fails, that node's transaction rolls back:
-the node stays and the next tick tries again, while other nodes are still deleted. References can also be
-removed with `ON DELETE CASCADE` foreign keys, without a hook.
+The hook may be invoked multiple times for one node. Its transactional database changes commit atomically with
+the node's deletion, at most once per node instance: a hook's changes never commit for a node that wasn't deleted,
+nor twice. But the hook can run in transactions that don't commit:
+
+- on Galera, voters on different members can each lock their copy of the node's row and run the hook; certification
+  commits one and rolls the others back (see [Galera cluster](#galera-cluster));
+- anywhere, the transaction can fail after the hook ran: the hook's own future, the node's delete (e.g. a foreign key
+  from a row the hook didn't delete), a conflict, or the commit. It rolls back, the node stays, and a later tick runs
+  the hook again; other nodes are still deleted.
+
+So anything a hook does outside its transaction, e.g. calling another service, may happen more than once, or for a
+delete that never committed. Use a transactional outbox for such side effects:
+
+```
+delete transaction:
+  release the node's claims
+  insert an outbox event, e.g. (node id, NODE_DELETED)
+  -- Ephemra deletes the node's marks and row
+commit
+then: deliver outbox events independently, deduplicated by node id
+```
+
+References can also be removed with `ON DELETE CASCADE` foreign keys, without a hook.
 
 A deleted node doesn't mean its entity is gone. A node gives an instance up locally before voters delete it and
 starts anew, and the entity may own other nodes, so it may already have another node. A hook that changes an
@@ -454,8 +473,9 @@ delete the instance's row.
 What Ephemra guarantees:
 
 - A node's row is deleted only with a quorum of marks at its current version, from the voters the deleting
-  voter sees as live (see [Quorum](#2-check): an adaptive majority, at least `minQuorum`), at most once, and its
-  delete hook commits exactly once, atomically with the delete.
+  voter sees as live (see [Quorum](#2-check): an adaptive majority, at least `minQuorum`), at most once. Its delete
+  hook's changes commit atomically with the delete, so at most once per node instance; the hook itself may be
+  invoked more than once (see [Delete hooks](#delete-hooks)).
 - A node gives an instance up locally, at its loss deadline, at least `safetyMargin` before any voting node can
   delete it, as long as the node's process keeps running.
 - A heartbeat can't revive a deleted instance, and Ephemra never reports an instance established past its
@@ -546,7 +566,7 @@ The protocol is the same on both. What differs is how the database behaves under
   have already given their instances up through their local loss deadline.
 - **No cluster-wide row locks.** The delete's `SELECT … FOR UPDATE` locks only on the local node. Two voters
   deleting the same node through different database nodes can both lock it and run their hooks; certification
-  then fails one of them at commit, rolling its hook back too. So a hook still commits exactly once.
+  then fails one of them at commit, rolling its hook back too. So the hook ran twice, but its changes commit once.
 - **Clocks per node.** `NOW()` is evaluated on whichever Galera node runs the statement. Ephemra doesn't use
   database time for liveness decisions; timestamps are for diagnostics and anomaly checks only.
 - **Small transactions.** Galera handles large write-sets poorly; each node is deleted in a transaction of its
@@ -827,7 +847,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | A node heartbeats while being deleted | Either the heartbeat commits first (version changes, the delete matches no row) or the delete commits first (the heartbeat matches no row). Never both. |
 | A process's wall clock is skewed | Its timestamps are reported (`FUTURE_TIMESTAMP`, `MARK_TIME_MISMATCH`); its nodes' liveness and deletes are unaffected. |
 | One voter has a fast clock or a bug | If it still sees the other voters as live, it can't reach `Q` alone. A jump of its monotonic clock can't make them look stalled (marks need `ceil(N / T)` reads too, and `T ≤ safetyMargin` covers a tick that fires early). But a voter that does see the others as stalled can delete alone when `minQuorum` is 1: use `minQuorum(2)` or more to guard against it. Timestamp disagreements are reported. |
-| Two voters delete the same node | One commits; the other matches no row or gets a Galera certification conflict. Hooks commit once. |
+| Two voters delete the same node | One commits; the other matches no row or gets a Galera certification conflict, after its hook may have run. The hook's changes commit once. |
 | A voter's instance is lost | Its sweep stops marking and deleting, clears its stall map, and votes as the new instance once established. |
 | One of a node's Flows ends unexpectedly | The node fails closed: its instance is lost (`FAILED`), it stops, a voter stops voting; `established()` and `close()` fail, and `onFailed` is called. |
 | A node is closed | Its listener is told it's lost (`CLOSED`); the row is left for voters to delete. |

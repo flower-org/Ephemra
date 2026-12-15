@@ -256,7 +256,7 @@ public class EphemraSimulationTest {
     advanceSeconds(4);
     assertEquals("DELETED", store.status(cNode));
     assertEquals("DELETED", store.status(cVoter));
-    assertEquals(2, deleted.size(), "the delete hook runs exactly once per node");
+    assertEquals(2, deleted.size(), "each node is deleted once, with its hook");
     assertEquals(Set.of(cNode, cVoter), Set.of(deleted.get(0).nodeId(), deleted.get(1).nodeId()));
     assertEquals("OFFLINE", workerStatus.get("C"));
     assertTrue(ids(va, vb).contains(deleted.get(0).deletedBy()));

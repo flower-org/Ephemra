@@ -6,10 +6,17 @@ import java.util.concurrent.CompletableFuture;
  * Logic run when voting nodes delete a node they judged dead, e.g. an entity status change, or deleting the rows of
  * your tables that reference the node. Ephemra itself never writes the owner entity.
  *
- * <p>Runs inside the transaction that deletes the node, on the one voting node that deletes it, before the node's row
- * is deleted, so rows referencing it can be deleted first. It commits atomically with the delete and runs exactly
- * once per node. All writes must go through {@code tx}. Each node is deleted in a transaction of its own: if the
+ * <p>Runs inside the transaction that deletes the node, before the node's row is deleted, so rows referencing it can
+ * be deleted first. All writes must go through {@code tx}. Each node is deleted in a transaction of its own: if the
  * returned future fails, only that node's transaction rolls back, and the node stays until a later tick.
+ *
+ * <p>The hook may be invoked multiple times for one node. Its transactional database changes commit atomically with
+ * the node's deletion, at most once per node instance. On Galera, voters on different members can each lock the node
+ * and run the hook, and certification commits only one of them; anywhere, a transaction that fails after the hook
+ * ran, e.g. on a conflict or a foreign key, rolls it back, and a later tick runs it again. So side effects outside
+ * {@code tx}, e.g. a notification, may happen more than once, or for a delete that never committed. For those, use a
+ * transactional outbox: insert an event row through {@code tx}, and deliver it after the commit, independently and
+ * deduplicated by the node id.
  *
  * <p>A deleted node doesn't mean its entity is gone. The owner may already run a new instance of the node (it gives
  * a node up locally before others delete it, and starts anew), or own other nodes. A hook that changes an entity's

@@ -44,8 +44,9 @@ public interface EphemraStore<TX> {
   /**
    * In one transaction: if the node is still at the requested version and has at least {@code quorum} marks at that
    * version from {@code liveVoters}, runs {@code hook}, and then deletes the node with its marks: marks on it, and
-   * marks by it as a voter. The node is locked first, so it's deleted, and its hook committed, exactly once. Never
-   * reads or writes the owner entity; see {@link DeleteHook}.
+   * marks by it as a voter. The node is locked first, so it's deleted, and its hook's changes committed with it, at
+   * most once; the hook itself may run in transactions that don't commit. Never reads or writes the owner entity; see
+   * {@link DeleteHook}.
    *
    * @return true if this call deleted the node; false if another voter did, the node heartbeated, the quorum isn't
    *     met, or a concurrent transaction won a conflict, also one reported by the hook's statements

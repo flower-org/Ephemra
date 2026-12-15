@@ -1,7 +1,7 @@
 # Ephemra
 
 ZooKeeper-style ephemeral nodes on MySQL, MariaDB or Galera. A node lives while it heartbeats; when the
-heartbeats stop, a quorum of **voting nodes** deletes it, running your delete hook once. Fully non-blocking: each node runs as Flows on a [Flower](https://github.com/flower-org/flower) engine, and uses the
+heartbeats stop, a quorum of **voting nodes** deletes it, committing your delete hook's changes with it. Fully non-blocking: each node runs as Flows on a [Flower](https://github.com/flower-org/flower) engine, and uses the
 Vert.x reactive MySQL client for the database.
 
 See [docs/design.md](docs/design.md) for the protocol, and [docs/flows](docs/flows) for diagrams of its Flows.
@@ -103,7 +103,10 @@ leadership.close();
 - Hooks run in a transaction, on its Vert.x context, and must write through the `tx` connection they're given:
   - `insertHook`: in the transaction that inserts each new instance, e.g. to set its owner entity `ONLINE`;
   - `deleteHook`: on the voting node that deletes a dead node, in the delete transaction, before the row is
-    deleted, e.g. to delete your rows referencing it, or to mark its entity offline;
+    deleted, e.g. to delete your rows referencing it, or to mark its entity offline. It may be invoked multiple
+    times for one node; its changes through `tx` commit atomically with the node's deletion, at most once per node
+    instance. Send notifications through a transactional outbox, not from the hook; see
+    [Delete hooks](docs/design.md#delete-hooks);
   - `lossHook`: on the node that lost an instance, in a transaction of its own; best effort, since the
     database is often unreachable then.
 
