@@ -256,43 +256,10 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-19 | 🟡 Medium | The Galera membership test can mistake unrelated failures for certification conflicts |
 | EPH-20 | 🟡 Low | Concurrent sweep health sampling can report negative ages |
-
-## EPH-09. Voter loss can race with the next sweep step
-
-**Severity: Medium**
-
-**Location:** `flow/ExpirySweepFlow.java`, `votesAs`, `WRITE_MARK` and `DELETE`
-
-`votesAs` now checks the loss signal, closing state and monotonic deadline.
-
-However, this check occurs when choosing the next transition.
-
-There is a gap between choosing a transition and executing its step.
-
-```text
-Sweep checks stillVoting → true
-              ↓
-Heartbeat Flow loses its instance
-              ↓
-Previously selected WRITE_MARK or DELETE executes
-```
-
-Neither operation checks the voter again immediately before submitting the database operation.
-
-The foreign keys help prevent a deleted voter from persisting marks, but a locally lost instance can remain physically present for several more seconds.
-
-**Recommended improvement:** Recheck the voter identity, closing state and remaining deadline inside the actual write/delete steps.
-
-For stronger guarantees, the delete transaction should also ensure that its initiating voter is still an eligible database participant.
-
-There will always be some possibility of an already submitted database operation completing after local loss. The documentation should distinguish that from starting new operations after loss.
-
----
 
 ## EPH-12. Configuration consistency is assumed rather than enforced
 
@@ -715,7 +682,7 @@ Separating the heartbeat Flow from the expiry sweep is the right decision.
 
 A slow sweep must never directly delay that voter's heartbeat.
 
-Heartbeat and sweep Flows now have separate limits on abandoned operations. The gap between sweep transition selection and write submission remains (EPH-09).
+Heartbeat and sweep Flows now have separate limits on abandoned operations.
 
 ## NodeRuntime
 
@@ -1369,10 +1336,9 @@ I would do these before adding new features.
 
 1. Surface the `tickInterval ≤ safetyMargin` recommendation in configuration guidance and simulate an early scheduler tick.
 2. Document the `fence_count` migration and the distinction between a matched fence and a committed claim.
-3. Check voter eligibility at sweep write submission.
-4. Verify transaction rollback and pool recovery after timeouts.
-5. Correct exactly-once guarantees.
-6. Add regression simulations for those behaviors.
+3. Verify transaction rollback and pool recovery after timeouts.
+4. Correct exactly-once guarantees.
+5. Add regression simulations for those behaviors.
 
 ## Phase 2 — Galera verification
 
