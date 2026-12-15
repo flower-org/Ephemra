@@ -174,27 +174,6 @@ hooks, which run in the transactions that change the worker's nodes, and have bo
   insert hook runs when the row is inserted, not when the instance is established. Nodes of one store should use
   matching hooks. See [Entity membership](docs/design.md#entity-membership).
 
-### Upgrading from an earlier schema
-
-Earlier versions upserted an `ephemeral_entity` row on every insert, and kept `status` and `membership_version` on
-it. This version doesn't write the table, and works with either schema, but earlier versions don't work with the
-new one. So upgrade every node first, then move the columns to your table, keeping their data:
-
-```sql
-CREATE TABLE worker (...);  -- as above
-INSERT INTO worker (ephemeral_entity_id, status, membership_version)
-  SELECT ephemeral_entity_id, status, membership_version FROM ephemeral_entity;
-ALTER TABLE ephemeral_entity DROP COLUMN status, DROP COLUMN membership_version;
-```
-
-- Switch your hooks to `worker` in the same release as the upgrade: this version no longer writes
-  `membership_version` for them. Until every node runs it, hooks of old and new nodes write different tables and
-  don't serialize with each other; stop the nodes for the switch if that matters, or afterwards recompute the
-  status from the node rows, e.g. `UPDATE worker w SET status = IF(EXISTS (SELECT 1 FROM ephemeral_node n WHERE
-  n.owner_entity_id = w.ephemeral_entity_id), 'ONLINE', 'OFFLINE')`.
-- Without a status, just drop the two columns.
-- Rows that earlier versions created, e.g. for owners you had retired, remain; delete them if you don't want them.
-
 ## Several groups in one database
 
 Voting nodes only see, vote on and delete nodes in their own tables. To run independent groups of ephemeral
