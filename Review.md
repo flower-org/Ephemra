@@ -256,46 +256,11 @@ These are the findings I would prioritize.
 
 | ID | Severity | Finding |
 |---|---|---|
-| EPH-21 | 🔴 High | Node establishment creates or recreates durable entities without application consent |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
-| EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
 | EPH-19 | 🟡 Medium | The Galera membership test can mistake unrelated failures for certification conflicts |
 | EPH-20 | 🟡 Low | Concurrent sweep health sampling can report negative ages |
-
-## EPH-21. Ephemra creates and modifies entities it does not own
-
-**Severity: High**
-
-**Location:** `mysql/MySqlEphemraStore.java:77–81,191–193,299–301`, `mysql/ephemra-schema.sql:6–11`
-
-Ephemra owns ephemeral nodes and marks. `owner_entity_id` is an opaque application
-identifier, not permission to create or modify a durable owner record.
-
-Even with no hooks configured, establishment upserts `ephemeral_entity`. If an application
-retires an owner and deletes its row, a worker still configured with that ID can recreate
-the row on its next successful establishment. The new row has no previous status. Deletion
-also writes `membership_version`, so even applications that never materialize owner status
-depend on an entity table and incur same-owner write conflicts. Heartbeats do not touch it.
-
-**Recommendation:** Keep `ephemeral_entity` as the base table that application entities
-inherit from. Its only core column should be `ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY`.
-Remove `status` and `membership_version` from the base schema and both entity writes from
-the core store. The application owns entity creation and retirement. Preserve existing
-application data during migration and keep the owner ID and index on `ephemeral_node`.
-
-If an application stores `ONLINE`/`OFFLINE` status, put that state and any serialization
-counter on its extension table, not the base. Show in the README how `InsertHook` and
-`DeleteHook` write the same application row in their node transactions to prevent Galera write skew
-(section 4.1). The application decides how to handle a missing owner.
-
-**Regression:** Establish, heartbeat and expire a node with an ID-only base table and no
-application hooks. Verify that re-establishment neither
-recreates a retired owner nor changes an existing one. Retain the two-member membership race
-test using the opt-in hooks.
-
----
 
 ## EPH-09. Voter loss can race with the next sweep step
 
@@ -410,35 +375,6 @@ The close future may therefore fail to include the sweep in its wait set, unless
 The close signal should still eventually stop the child, but the advertised completion semantics deserve a stronger lifecycle barrier.
 
 I would add a dedicated immediate-start-and-close regression scenario.
-
----
-
-## EPH-14. Entity rows are permanent
-
-**Severity: Low**
-
-**Location:** `mysql/MySqlEphemraStore.java`, `insertNodeVertx()`
-
-The entity is created if missing, but not removed when its last ephemeral instance disappears.
-
-This is reasonable if entities represent permanent logical identities.
-
-For example:
-
-```text
-worker-1
-worker-2
-worker-3
-```
-
-However, if an application uses process-generated entity IDs, the entity table will grow indefinitely.
-
-This accumulation is a consequence of EPH-21. Existing rows need an application-owned retention policy.
-
-With `membership_version`, an entity row is also the serialization point for membership changes.
-Do not prune it while nodes still reference it. `deleteVertx()` currently ignores the affected
-row count of `bumpEntitySql`. If that row is missing, the delete can proceed without the shared
-write. Check for one updated row or explicitly enforce the parent-row invariant before pruning.
 
 ---
 
@@ -1136,9 +1072,8 @@ Either define a case-insensitive identity policy intentionally or specify a comp
 
 The node table has an owner index but no foreign key to `ephemeral_entity`.
 
-The store currently upserts the entity before inserting the node. Keep `ephemeral_entity`
-as the identity base for application entities (EPH-21). Retaining the table does not mean
-that starting a node should create its owner or update application state.
+`ephemeral_entity` is the identity base for application entities. The application owns
+entity creation and retirement; the core store writes only nodes and marks.
 
 ## Configurable tables
 
@@ -1429,9 +1364,6 @@ A small amount of bounded jitter can improve database load distribution without 
 # 13. Suggested development roadmap
 
 ## Phase 1 — Correctness hardening
-
-Address EPH-21 first: move durable entity management out of the core without losing
-serialization in the optional status hooks.
 
 I would do these before adding new features.
 
