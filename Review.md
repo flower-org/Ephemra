@@ -259,7 +259,6 @@ These are the findings I would prioritize.
 | EPH-21 | 🔴 High | Node establishment creates or recreates durable entities without application consent |
 | EPH-09 | 🟠 Medium | Sweep operations can be initiated after voter loss |
 | EPH-10 | 🟠 Medium | Delete hook invocation is not exactly once |
-| EPH-11 | 🟠 Medium | Failed causal-read configuration is silently tolerated operationally |
 | EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
 | EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
 | EPH-14 | 🟡 Low | Entity rows accumulate indefinitely |
@@ -392,48 +391,6 @@ assertEquals(1, hookRuns.get());
 ```
 
 That's appropriate for the single-server locking scenario, but not a portable assertion across multiple Galera writers.
-
----
-
-## EPH-11. Galera causal-read initialization fails open
-
-**Severity: Medium**
-
-**Location:** `mysql/MySqlEphemraStore.java`, `enableCausalReads()`
-
-```java
-if (ar.failed()) {
-  LOGGER.log(
-      Level.WARNING,
-      "Ephemra: enabling wsrep_sync_wait failed",
-      ar.cause());
-}
-connection.close();
-```
-
-The connection is returned to the pool even when the required session setting fails.
-
-The application therefore believes it configured causal reads but may operate without them.
-
-The version check remains an important protection, so this is not automatically a false-deletion bug.
-
-However, it can undermine:
-
-- Freshness of snapshots.
-- Live voter estimation.
-- Anomaly detection.
-- Consistency of application reads performed by hooks.
-- The documented operating assumptions.
-
-I would support explicit modes:
-
-```text
-DISABLED
-BEST_EFFORT
-REQUIRED
-```
-
-In required mode, initialization failure should prevent that connection from being used for Ephemra operations, rather than merely emit a warning.
 
 ---
 
