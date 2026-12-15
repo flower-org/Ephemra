@@ -17,12 +17,12 @@ READ -->|"<b>DELETE:</b> <i>no new mark;</i><br/><i>candidates to delete</i>"| D
 READ -->|"<b>WAIT:</b> <i>nothing to do;</i><br/><i>read failed, withheld</i><br/><i>or timed out; or past</i><br/><i>the loss deadline</i>"| WAIT
 READ -->|"<b>AWAIT_INSTANCE:</b><br/><i>voter's instance</i><br/><i>lost: stop voting</i>"| AWAIT_INSTANCE
 READ -->|"<b>END:</b> <i>close requested</i>"| END([END])
-DELETE[["<b>DELETE</b><br/><i>Delete one candidate<br/>with the delete hook,<br/>if still at its version<br/>with a quorum of marks;<br/>at most sweepTimeout</i><br/>in: node, plan, voter, observedNodes<br/>inout: deleting, nodeDelete"]]
+DELETE[["<b>DELETE</b><br/><i>Delete one candidate<br/>with the delete hook,<br/>if still voting, and<br/>the candidate still<br/>at its version with a<br/>quorum of marks; at<br/>most sweepTimeout</i><br/>in: node, voter, plan, observedNodes<br/>inout: deleting, nodeDelete"]]
 DELETE -->|"<b>DELETE:</b> <i>next candidate</i>"| DELETE
 DELETE -->|"<b>WAIT:</b> <i>no candidate</i><br/><i>left, withheld, or</i><br/><i>past the loss deadline</i>"| WAIT
 DELETE -->|"<b>AWAIT_INSTANCE:</b><br/><i>voter's instance</i><br/><i>lost: stop voting</i>"| AWAIT_INSTANCE
 DELETE -->|"<b>END:</b> <i>close requested</i>"| END([END])
-WRITE_MARK[["<b>WRITE_MARK</b><br/><i>Upsert one of this<br/>voter's new marks,<br/>at most sweepTimeout</i><br/>in: node, plan, voter, observedNodes<br/>inout: marking, markWrite"]]
+WRITE_MARK[["<b>WRITE_MARK</b><br/><i>Upsert one of this<br/>voter's new marks,<br/>if it still votes;<br/>at most sweepTimeout</i><br/>in: node, voter, plan, observedNodes<br/>inout: marking, markWrite"]]
 WRITE_MARK -->|"<b>WRITE_MARK:</b> <i>next mark</i>"| WRITE_MARK
 WRITE_MARK -->|"<b>DELETE:</b> <i>no mark left;</i><br/><i>candidates to delete</i>"| DELETE
 WRITE_MARK -->|"<b>WAIT:</b> <i>nothing left,</i><br/><i>withheld, or past</i><br/><i>the loss deadline</i>"| WAIT

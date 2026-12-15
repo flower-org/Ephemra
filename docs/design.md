@@ -179,9 +179,20 @@ established, voting as that instance:
   version changed within the last `N` seconds, or within the last `ceil(N / T)` reads. A voter seen for the first time
   counts as live until it stalls. A voter always counts itself as live, within its own loss deadline.
 - **Dead voters are voted out** like any node: marked and deleted by the live voters.
-- **Instance loss**: when a voting node's instance is lost, or its loss deadline passes, its sweep stops
-  marking and deleting immediately, because the others already count it as dead. It clears its stall map, and resumes as the new
-  instance once one is established.
+- **Instance loss**: when a voting node's instance is lost, or its loss deadline passes, or the node is closing,
+  its sweep stops marking and deleting, because the others soon count it as dead. It clears its stall map, and
+  resumes as the new instance once one is established. Each tick checks this when choosing its next step, and the
+  mark and delete steps check again right before sending their query: a step can run well after it was chosen,
+  e.g. after a freeze. That narrows the window to the moment between the last check and the query's submission,
+  but doesn't close it: the loss can still happen in between, since submission isn't atomic with it.
+- **Sent isn't recalled**: a mark or delete sent just before the loss, or in that window, can still complete after
+  it; Ephemra can't stop a query in flight. That's safe. Every vote a delete counts is a mark in the database, at
+  the node's current version, by a voter that saw the node stall for `N` and that the initiating voter sees as
+  live, and a mark exists only while its voter's row does. The initiating voter's vote counts only through its own
+  mark, like any other; and its marks already count in the other voters' checks for as long as they still see it as
+  live, which they do for a while after its loss, until it has stalled for `N` in their view. And whoever sends a
+  delete, it commits only if the node hasn't heartbeated since. So the delete doesn't check its initiating voter in the database; to
+  be certified on Galera, such a check would have to write the voter's row, conflicting with its own heartbeats.
 - **No voting nodes, no deletes**: non-voting nodes only keep themselves alive. If no voting node runs, stalled
   nodes stay until one does.
 - **Live isn't voting**: a voter is live by its heartbeats, but votes only if its sweep works. One whose sweep
@@ -848,7 +859,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | A process's wall clock is skewed | Its timestamps are reported (`FUTURE_TIMESTAMP`, `MARK_TIME_MISMATCH`); its nodes' liveness and deletes are unaffected. |
 | One voter has a fast clock or a bug | If it still sees the other voters as live, it can't reach `Q` alone. A jump of its monotonic clock can't make them look stalled (marks need `ceil(N / T)` reads too, and `T ≤ safetyMargin` covers a tick that fires early). But a voter that does see the others as stalled can delete alone when `minQuorum` is 1: use `minQuorum(2)` or more to guard against it. Timestamp disagreements are reported. |
 | Two voters delete the same node | One commits; the other matches no row or gets a Galera certification conflict, after its hook may have run. The hook's changes commit once. |
-| A voter's instance is lost | Its sweep stops marking and deleting, clears its stall map, and votes as the new instance once established. |
+| A voter's instance is lost | Its sweep stops marking and deleting, also in a step chosen before the loss, which rechecks right before sending; one sent just before, or between that check and submission, may still complete, safely (see [Voting nodes](#voting-nodes)). It clears its stall map, and votes as the new instance once established. |
 | One of a node's Flows ends unexpectedly | The node fails closed: its instance is lost (`FAILED`), it stops, a voter stops voting; `established()` and `close()` fail, and `onFailed` is called. |
 | A node is closed | Its listener is told it's lost (`CLOSED`); the row is left for voters to delete. |
 | Galera partition | Minority side can't write; majority side deletes the minority's nodes after `N`. |
