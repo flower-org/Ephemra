@@ -1,7 +1,7 @@
 package com.flower.ephemra;
 
 /**
- * A new instance of a node, being inserted; passed to {@link InsertHook}s.
+ * A new instance of a node, being inserted; passed to {@link StoreInsertHook}s.
  *
  * <ul>
  *   <li>{@code nodeId}: the new instance's id

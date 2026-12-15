@@ -450,8 +450,8 @@ What a missing owner means is the application's to decide: the README's insert h
 node is never established, and its delete hook updates nothing, so a dead node is still deleted.
 
 ```java
-.insertHook((tx, inserted) -> setOnlineOrFail(tx, inserted.ownerEntityId()))  // the insert's UPDATE above
-.deleteHook((tx, deleted) -> bumpThenSetOfflineIfNoOtherNode(tx, deleted))    // the delete's UPDATEs above
+.storeInsertHook((tx, inserted) -> setOnlineOrFail(tx, inserted.ownerEntityId()))  // the insert's UPDATE above
+.storeDeleteHook((tx, deleted) -> bumpThenSetOfflineIfNoOtherNode(tx, deleted))    // the delete's UPDATEs above
 ```
 
 Don't set the status anywhere else, e.g. in `onEstablished`, which isn't in the insert's transaction. The insert
@@ -793,8 +793,10 @@ A late completion of an abandoned operation is harmless to the protocol:
 
 ### Callbacks
 
-- Hooks run inside a transaction and return a future: insert hooks in the insert transaction, delete hooks in the
-  delete transaction, and loss hooks in one of their own (see [Entity membership](#entity-membership),
+- **Store hooks** (`StoreInsertHook`, `StoreDeleteHook`, `StoreLossHook`) change persisted data; the
+  `EphemeralNodeListener` starts and wraps up local work, outside any transaction. Store hooks run inside a
+  transaction and return a future: insert hooks in the insert transaction, delete hooks in the delete transaction,
+  and loss hooks in one of their own (see [Entity membership](#entity-membership),
   [Delete hooks](#delete-hooks) and [Loss hooks](#loss-hooks)). With `MySqlEphemraStore` they run on the
   transaction's Vert.x context. Blocking or long-running work must not run inside a hook; start it after the
   commit or queue it.
@@ -804,7 +806,7 @@ A late completion of an abandoned operation is harmless to the protocol:
 
 | Package | Contents |
 |---------|----------|
-| `com.flower.ephemra` | The API: `Ephemra` (`registerFlows`, and the `node(...)` builder), `EphemeralNode`, `EphemeralNodeListener`, `LossReason`, `EphemraConfig`, `WrapUpTimeoutPolicy`, `AbandonedOperations`, `SweepHealth`, `InsertHook`, `InsertedNode`, `DeleteHook`, `DeletedNode`, `LossHook`, `LostNode`, `Anomaly`. |
+| `com.flower.ephemra` | The API: `Ephemra` (`registerFlows`, and the `node(...)` builder), `EphemeralNode`, `EphemeralNodeListener`, `LossReason`, `EphemraConfig`, `WrapUpTimeoutPolicy`, `AbandonedOperations`, `SweepHealth`, `StoreInsertHook`, `InsertedNode`, `StoreDeleteHook`, `DeletedNode`, `StoreLossHook`, `LostNode`, `Anomaly`. |
 | `com.flower.ephemra.store` | The storage SPI: `EphemraStore`, and the rows and requests it exchanges (`EphemeralNodeRecord`, `EphemeralNodesSnapshot`, `NodeMark`, `DeleteRequest`). |
 | `com.flower.ephemra.mysql` | `MySqlEphemraStore`, the SQL from this doc, `MySqlTables` (configurable, validated table names, and the schema's `CREATE TABLE` statements for them), and `ephemra-schema.sql`. The only package that uses Vert.x. Ephemra doesn't create tables itself. |
 | `com.flower.ephemra.flow` | Internals: `HeartbeatFlow`, `ExpirySweepFlow`, `EphemeralNodesObservationState` (stall map, Mark/Check logic without I/O), `NodeRuntime` (one node: the `EphemeralNode` implementation and the state its Flows share), `EphemeralNodeInstance`, `AbandonedWork` (a Flow's bound on abandoned operations) and `SweepTicks` (tick outcomes, for `SweepHealth`). Some are public so that `Ephemra` can run them; they aren't API. |

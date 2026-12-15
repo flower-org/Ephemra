@@ -16,11 +16,11 @@ import java.time.Duration;
  *     more, with voting nodes in independent processes, is recommended in production. See docs/design.md#2-check
  *   <li>{@code timestampTolerance}: how far timestamps may disagree with the reference time before it's an anomaly
  *   <li>{@code wrapUpTimeout}: how long a lost instance's {@link EphemeralNodeListener#onLost} wrap-up may take
- *     before {@code wrapUpTimeoutPolicy} applies; also bounds the {@link LossHook}
+ *     before {@code wrapUpTimeoutPolicy} applies; also bounds the {@link StoreLossHook}
  *   <li>{@code wrapUpTimeoutPolicy}: whether to keep waiting for a wrap-up past {@code wrapUpTimeout}, or establish
  *     a new instance anyway; see {@link WrapUpTimeoutPolicy}
  *   <li>{@code sweepTimeout}: how long one expiry sweep operation (the read, one mark, one delete with its
- *     {@link DeleteHook}) may take before the sweep abandons it and goes on
+ *     {@link StoreDeleteHook}) may take before the sweep abandons it and goes on
  *   <li>{@code maxAbandonedOperations}: how many database operations each of a node's Flows (its heartbeats, its
  *     expiry sweep) may have abandoned and still running; past that, it issues no new one until one of them
  *     completes. Abandoning a wait doesn't cancel the query, so this bounds the load a node adds to a degraded

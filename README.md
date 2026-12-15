@@ -36,7 +36,7 @@ Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemra
     .voting(true)
     // In the transaction that deletes a dead node, before the node's row is deleted:
     // your rows referencing the node, deleted together with it
-    .deleteHook((tx, deleted) -> tx
+    .storeDeleteHook((tx, deleted) -> tx
         .preparedQuery("DELETE FROM job_claim WHERE node_id = ?")
         .execute(Tuple.of(deleted.nodeId()))
         .<Void>mapEmpty()
@@ -100,14 +100,16 @@ leadership.close();
   `new MySqlEphemraStore(heartbeatPool, sweepPool, tables)`. `abandonedHeartbeatOperations()` and
   `abandonedSweepOperations()` report the counts, for metrics. See
   [Connections and timeouts](docs/design.md#connections-and-timeouts).
-- Hooks run in a transaction, on its Vert.x context, and must write through the `tx` connection they're given:
-  - `insertHook`: in the transaction that inserts each new instance, e.g. to set its owner entity `ONLINE`;
-  - `deleteHook`: on the voting node that deletes a dead node, in the delete transaction, before the row is
+- Use the **listener** to start local work in `onEstablished` and wrap it up in `onLost`.
+  Use **store hooks** to change persisted data. They run in a transaction on its Vert.x context and must
+  write through the `tx` connection they're given:
+  - `storeInsertHook`: in the transaction that inserts each new instance, e.g. to set its owner entity `ONLINE`;
+  - `storeDeleteHook`: on the voting node that deletes a dead node, in the delete transaction, before the row is
     deleted, e.g. to delete your rows referencing it, or to mark its entity offline. It may be invoked multiple
     times for one node; its changes through `tx` commit atomically with the node's deletion, at most once per node
     instance. Send notifications through a transactional outbox, not from the hook; see
     [Delete hooks](docs/design.md#delete-hooks);
-  - `lossHook`: on the node that lost an instance, in a transaction of its own; best effort, since the
+  - `storeLossHook`: on the node that lost an instance, in a transaction of its own; best effort, since the
     database is often unreachable then.
 
   An insert hook taking longer than `N - safetyMargin`, a delete hook taking longer than `sweepTimeout`, or a loss
@@ -137,7 +139,7 @@ owner_entity_id = ?)`: that can't go stale. To store a status instead, change it
 hooks, which run in the transactions that change the worker's nodes, and have both write the same `worker` row:
 
 ```java
-.insertHook((tx, inserted) -> tx
+.storeInsertHook((tx, inserted) -> tx
     .preparedQuery("UPDATE worker SET status = 'ONLINE', membership_version = membership_version + 1 "
         + "WHERE ephemeral_entity_id = ?")
     .execute(Tuple.of(inserted.ownerEntityId()))
@@ -146,7 +148,7 @@ hooks, which run in the transactions that change the worker's nodes, and have bo
         ? Future.succeededFuture()
         : Future.failedFuture(new IllegalStateException("no worker " + inserted.ownerEntityId())))
     .toCompletionStage().toCompletableFuture())
-.deleteHook((tx, deleted) -> tx
+.storeDeleteHook((tx, deleted) -> tx
     // First, the worker's row: serializes with the worker's other inserts and deletes
     .preparedQuery("UPDATE worker SET membership_version = membership_version + 1 WHERE ephemeral_entity_id = ?")
     .execute(Tuple.of(deleted.ownerEntityId()))

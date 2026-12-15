@@ -2,7 +2,7 @@ package com.flower.ephemra;
 
 /**
  * What a node does when a lost instance's wrap-up (the listener's {@link EphemeralNodeListener#onLost} future, and
- * the {@link LossHook}) hasn't completed within {@link EphemraConfig#wrapUpTimeout()}.
+ * the {@link StoreLossHook}) hasn't completed within {@link EphemraConfig#wrapUpTimeout()}.
  */
 public enum WrapUpTimeoutPolicy {
   /**

@@ -78,7 +78,7 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<TX> hook) {
+  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, StoreInsertHook<TX> hook) {
     insertsSent.incrementAndGet();
     if (holdInserts) {
       return held(() -> delegate.insertNode(node, now, hook));
@@ -171,13 +171,13 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   }
 
   @Override
-  public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<TX> hook) {
+  public CompletableFuture<Boolean> delete(DeleteRequest request, StoreDeleteHook<TX> hook) {
     deletesSent.incrementAndGet();
     return connected && !hang ? delegate.delete(request, hook) : unavailable();
   }
 
   @Override
-  public CompletableFuture<Void> runLossHook(LostNode node, LossHook<TX> hook) {
+  public CompletableFuture<Void> runLossHook(LostNode node, StoreLossHook<TX> hook) {
     return connected && !hang ? delegate.runLossHook(node, hook) : unavailable();
   }
 }

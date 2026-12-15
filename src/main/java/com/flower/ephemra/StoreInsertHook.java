@@ -10,8 +10,8 @@ import java.util.concurrent.CompletableFuture;
  * and the entity, if you keep one, is yours to create and retire. The hook decides what a missing owner means, e.g.
  * failing, so that a retired owner's node isn't established.
  *
- * <p>To keep a status in step with the node rows, the insert hook and the {@link DeleteHook} must both write one row
- * of yours per entity, e.g. bump a version on your extension of {@code ephemeral_entity}, so that concurrent
+ * <p>To keep a status in step with the node rows, the insert hook and the {@link StoreDeleteHook} must both write one
+ * row of yours per entity, e.g. bump a version on your extension of {@code ephemeral_entity}, so that concurrent
  * membership changes of an entity conflict: by the row lock on one server, and by certification on Galera, where the
  * loser fails and is retried as a whole. Otherwise two last nodes deleted on different Galera members can each see
  * the other and leave the entity {@code ONLINE}: write skew. See "Entity membership" in docs/design.md.
@@ -29,10 +29,10 @@ import java.util.concurrent.CompletableFuture;
  * @param <TX> the store's transaction type; {@code io.vertx.sqlclient.SqlConnection} for MySQL
  */
 @FunctionalInterface
-public interface InsertHook<TX> {
+public interface StoreInsertHook<TX> {
   CompletableFuture<Void> onInsert(TX tx, InsertedNode node);
 
-  static <TX> InsertHook<TX> none() {
+  static <TX> StoreInsertHook<TX> none() {
     return (tx, node) -> CompletableFuture.completedFuture(null);
   }
 }

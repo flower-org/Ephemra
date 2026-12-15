@@ -62,7 +62,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   // ---------------------------------------------------------------- EphemraStore
 
   @Override
-  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<Tx> hook) {
+  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, StoreInsertHook<Tx> hook) {
     synchronized (this) {
       if (nodes.containsKey(node.nodeId())) {
         return CompletableFuture.failedFuture(new IllegalStateException("duplicate node " + node.nodeId()));
@@ -91,7 +91,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
 
   /** Inserts a node without a hook. */
   CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
-    return insertNode(new InsertedNode(nodeId, ownerEntityId, voting), now, InsertHook.none());
+    return insertNode(new InsertedNode(nodeId, ownerEntityId, voting), now, StoreInsertHook.none());
   }
 
   @Override
@@ -126,7 +126,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   @Override
-  public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<Tx> hook) {
+  public CompletableFuture<Boolean> delete(DeleteRequest request, StoreDeleteHook<Tx> hook) {
     String nodeId = request.node().nodeId();
     synchronized (this) {
       NodeRow row = nodes.get(nodeId);
@@ -170,7 +170,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   @Override
-  public CompletableFuture<Void> runLossHook(LostNode node, LossHook<Tx> hook) {
+  public CompletableFuture<Void> runLossHook(LostNode node, StoreLossHook<Tx> hook) {
     Tx tx = new Tx();
     CompletableFuture<Void> result;
     try {

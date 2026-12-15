@@ -21,7 +21,7 @@ import java.util.concurrent.CompletableFuture;
  * <p>A deleted node doesn't mean its entity is gone. The owner may already run a new instance of the node (it gives
  * a node up locally before others delete it, and starts anew), or own other nodes. A hook that changes an entity's
  * status should check, within {@code tx}, that the entity has no other node. That's sound only if the hook first
- * writes a row of yours for the entity, as the {@link InsertHook} does on every insert, so concurrent membership
+ * writes a row of yours for the entity, as the {@link StoreInsertHook} does on every insert, so concurrent membership
  * changes are serialized, and then checks with a locking read, e.g. in the {@code UPDATE} itself: the transaction's
  * snapshot was taken before the hook, when the node was locked. With MariaDB's {@code innodb_snapshot_isolation}, the
  * first write fails with {@code ER_CHECKREAD} instead if a concurrent change committed meanwhile; the delete is then
@@ -33,10 +33,10 @@ import java.util.concurrent.CompletableFuture;
  * @param <TX> the store's transaction type; {@code io.vertx.sqlclient.SqlConnection} for MySQL
  */
 @FunctionalInterface
-public interface DeleteHook<TX> {
+public interface StoreDeleteHook<TX> {
   CompletableFuture<Void> onDelete(TX tx, DeletedNode node);
 
-  static <TX> DeleteHook<TX> none() {
+  static <TX> StoreDeleteHook<TX> none() {
     return (tx, node) -> CompletableFuture.completedFuture(null);
   }
 }

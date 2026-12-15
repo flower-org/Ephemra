@@ -1,7 +1,7 @@
 package com.flower.ephemra;
 
 /**
- * A node that voting nodes judged dead and are deleting; passed to {@link DeleteHook}s.
+ * A node that voting nodes judged dead and are deleting; passed to {@link StoreDeleteHook}s.
  *
  * <ul>
  *   <li>{@code voting}: whether the node was a voting node

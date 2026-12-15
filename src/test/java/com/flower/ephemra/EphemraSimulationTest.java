@@ -58,15 +58,15 @@ public class EphemraSimulationTest {
   private final List<Anomaly> anomalies = new ArrayList<>();
   private final List<Flower> engines = new ArrayList<>();
   private final List<DeletedNode> deleted = new ArrayList<>();
-  private DeleteHook<InMemoryEphemraStore.Tx> deleteHook =
+  private StoreDeleteHook<InMemoryEphemraStore.Tx> storeDeleteHook =
       (tx, node) -> {
         deleted.add(node);
         setStatus(tx, node.ownerEntityId(), "OFFLINE");
         return CompletableFuture.completedFuture(null);
       };
   /** Set by the tests of the loss hook only. */
-  @Nullable private LossHook<InMemoryEphemraStore.Tx> lossHook;
-  private InsertHook<InMemoryEphemraStore.Tx> insertHook = InsertHook.none();
+  @Nullable private StoreLossHook<InMemoryEphemraStore.Tx> storeLossHook;
+  private StoreInsertHook<InMemoryEphemraStore.Tx> storeInsertHook = StoreInsertHook.none();
 
   private void setStatus(InMemoryEphemraStore.Tx tx, String entityId, String status) {
     tx.write(() -> workerStatus.put(entityId, status));
@@ -144,12 +144,12 @@ public class EphemraSimulationTest {
               .config(config)
               .clock(sim.clock(clockSkew))
               .nanoTime(sim::nanoTime)
-              .insertHook((tx, node) -> insertHook.onInsert(tx, node))
-              .deleteHook((tx, node) -> deleteHook.onDelete(tx, node))
+              .storeInsertHook((tx, node) -> storeInsertHook.onInsert(tx, node))
+              .storeDeleteHook((tx, node) -> storeDeleteHook.onDelete(tx, node))
               .onAnomaly(anomalies::add);
-      LossHook<InMemoryEphemraStore.Tx> loss = lossHook;
+      StoreLossHook<InMemoryEphemraStore.Tx> loss = storeLossHook;
       if (loss != null) {
-        builder.lossHook(loss);
+        builder.storeLossHook(loss);
       }
       return builder;
     }
@@ -1158,8 +1158,8 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void insertAndDeleteHooksChangeTheEntityWithItsMembership() {
-    insertHook =
+  void storeInsertAndDeleteHooksChangeTheEntityWithItsMembership() {
+    storeInsertHook =
         (tx, node) -> {
           setStatus(tx, node.ownerEntityId(), "ONLINE");
           return CompletableFuture.completedFuture(null);
@@ -1176,9 +1176,9 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void aFailingInsertHookRollsTheInsertBackAndTheAttemptIsRetried() {
+  void aFailingStoreInsertHookRollsTheInsertBackAndTheAttemptIsRetried() {
     AtomicInteger calls = new AtomicInteger();
-    insertHook =
+    storeInsertHook =
         (tx, node) -> {
           setStatus(tx, node.ownerEntityId(), "ONLINE");
           return calls.incrementAndGet() == 1
@@ -1201,13 +1201,13 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void aHungDeleteHookDoesntStopTheSweep() {
+  void aHungStoreDeleteHookDoesntStopTheSweep() {
     SimProcess a = new SimProcess("A");
     a.voter();
     SimProcess c = new SimProcess("C");
     String hung = c.node();
     String other = c.node();
-    deleteHook =
+    storeDeleteHook =
         (tx, node) -> {
           if (node.nodeId().equals(hung)) {
             return new CompletableFuture<>();
@@ -1245,9 +1245,9 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void failedDeleteHookRollsBackAndIsRetried() {
+  void failedStoreDeleteHookRollsBackAndIsRetried() {
     AtomicInteger calls = new AtomicInteger();
-    deleteHook =
+    storeDeleteHook =
         (tx, node) -> {
           setStatus(tx, node.ownerEntityId(), "OFFLINE");
           if (calls.incrementAndGet() == 1) {
@@ -1278,9 +1278,9 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void lossHookRunsInATransactionOnEveryLoss() {
+  void storeLossHookRunsInATransactionOnEveryLoss() {
     List<LostNode> lost = new ArrayList<>();
-    lossHook =
+    storeLossHook =
         (tx, node) -> {
           lost.add(node);
           setStatus(tx, node.ownerEntityId(), "LOST " + node.reason());
@@ -1311,8 +1311,8 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void failedLossHookDoesntStopTheNode() {
-    lossHook =
+  void failedStoreLossHookDoesntStopTheNode() {
+    storeLossHook =
         (tx, node) -> {
           setStatus(tx, node.ownerEntityId(), "ROLLED BACK");
           return CompletableFuture.failedFuture(new RuntimeException("hook failed"));
@@ -1331,8 +1331,8 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void withContinueAHungLossHookIsBoundedByWrapUpTimeout() {
-    lossHook = (tx, node) -> new CompletableFuture<>();
+  void withContinueAHungStoreLossHookIsBoundedByWrapUpTimeout() {
+    storeLossHook = (tx, node) -> new CompletableFuture<>();
     SimProcess a = new SimProcess("A", Duration.ZERO, CONTINUE_AFTER_WRAP_UP_TIMEOUT);
     Recorder recorder = new Recorder();
     NodeRuntime node = a.node(recorder);

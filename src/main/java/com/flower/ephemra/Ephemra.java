@@ -23,8 +23,8 @@ import javax.annotation.Nullable;
  *
  * Ephemra.NodeBuilder<SqlConnection> nodes = Ephemra.node(flower, new MySqlEphemraStore(pool), "worker-1")
  *     .voting(true)
- *     .insertHook((tx, inserted) -> setOnline(tx, inserted.ownerEntityId()))
- *     .deleteHook((tx, deleted) -> setOfflineIfNoOtherNode(tx, deleted));
+ *     .storeInsertHook((tx, inserted) -> setOnline(tx, inserted.ownerEntityId()))
+ *     .storeDeleteHook((tx, deleted) -> setOfflineIfNoOtherNode(tx, deleted));
  * EphemeralNode leader = nodes.listener(new EphemeralNodeListener() {
  *   public void onEstablished(String nodeId) { campaign(nodeId); }
  *   public CompletableFuture<Void> onLost(String nodeId, LossReason reason) { return stepDown(); }
@@ -49,7 +49,7 @@ public final class Ephemra {
    * (see {@link #registerFlows}) and be initialized.
    *
    * <p>{@code ownerEntityId} is an opaque id of your application's, stored on each node. Ephemra doesn't create,
-   * check or write an entity for it; hooks can, see {@link InsertHook}.
+   * check or write an entity for it; hooks can, see {@link StoreInsertHook}.
    */
   public static <TX> NodeBuilder<TX> node(FlowerEngine flower, EphemraStore<TX> store, String ownerEntityId) {
     return new NodeBuilder<>(flower, store, ownerEntityId);
@@ -63,9 +63,9 @@ public final class Ephemra {
     private boolean voting;
     private EphemraConfig config = EphemraConfig.DEFAULTS;
     private EphemeralNodeListener listener = new EphemeralNodeListener() {};
-    private InsertHook<TX> insertHook = InsertHook.none();
-    private DeleteHook<TX> deleteHook = DeleteHook.none();
-    @Nullable private LossHook<TX> lossHook;
+    private StoreInsertHook<TX> storeInsertHook = StoreInsertHook.none();
+    private StoreDeleteHook<TX> storeDeleteHook = StoreDeleteHook.none();
+    @Nullable private StoreLossHook<TX> storeLossHook;
     private Consumer<Anomaly> anomalyListener = anomaly -> {};
     private Clock clock = Clock.systemUTC();
     private LongSupplier nanoTime = System::nanoTime;
@@ -90,6 +90,10 @@ public final class Ephemra {
       return this;
     }
 
+    /**
+     * Starts and wraps up local work as instances are established and lost. For transactional changes,
+     * use {@link #storeInsertHook}, {@link #storeDeleteHook} or {@link #storeLossHook}.
+     */
     public NodeBuilder<TX> listener(EphemeralNodeListener value) {
       listener = value;
       return this;
@@ -97,26 +101,26 @@ public final class Ephemra {
 
     /**
      * Runs in the transaction that inserts each new instance of this node, e.g. to set its entity {@code ONLINE};
-     * see {@link InsertHook}. Nodes of one store should use matching insert and delete hooks.
+     * see {@link StoreInsertHook}. Nodes of one store should use matching insert and delete hooks.
      */
-    public NodeBuilder<TX> insertHook(InsertHook<TX> value) {
-      insertHook = value;
+    public NodeBuilder<TX> storeInsertHook(StoreInsertHook<TX> value) {
+      storeInsertHook = value;
       return this;
     }
 
     /**
      * Runs in the transaction that deletes a node judged dead, when this node is a voter deleting it, before the
-     * node's row is deleted; it may be invoked more than once per node, see {@link DeleteHook}. Voting nodes of one
-     * store should use the same hook.
+     * node's row is deleted; it may be invoked more than once per node, see {@link StoreDeleteHook}. Voting nodes of
+     * one store should use the same hook.
      */
-    public NodeBuilder<TX> deleteHook(DeleteHook<TX> value) {
-      deleteHook = value;
+    public NodeBuilder<TX> storeDeleteHook(StoreDeleteHook<TX> value) {
+      storeDeleteHook = value;
       return this;
     }
 
-    /** Runs in a transaction of its own whenever this node's instance is lost; see {@link LossHook}. */
-    public NodeBuilder<TX> lossHook(LossHook<TX> value) {
-      lossHook = value;
+    /** Runs in a transaction of its own whenever this node's instance is lost; see {@link StoreLossHook}. */
+    public NodeBuilder<TX> storeLossHook(StoreLossHook<TX> value) {
+      storeLossHook = value;
       return this;
     }
 
@@ -149,9 +153,9 @@ public final class Ephemra {
               voting,
               config,
               store,
-              insertHook,
-              deleteHook,
-              lossHook,
+              storeInsertHook,
+              storeDeleteHook,
+              storeLossHook,
               clock,
               nanoTime,
               listener,

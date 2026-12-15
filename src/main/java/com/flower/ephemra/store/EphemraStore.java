@@ -1,10 +1,10 @@
 package com.flower.ephemra.store;
 
-import com.flower.ephemra.DeleteHook;
-import com.flower.ephemra.InsertHook;
 import com.flower.ephemra.InsertedNode;
-import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LostNode;
+import com.flower.ephemra.StoreDeleteHook;
+import com.flower.ephemra.StoreInsertHook;
+import com.flower.ephemra.StoreLossHook;
 import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
 
@@ -13,15 +13,15 @@ import java.util.concurrent.CompletableFuture;
  * Every method returns immediately. Futures may complete on any thread, e.g. a database client's; Ephemra's
  * Flows continue on Flower's scheduler.
  *
- * @param <TX> the transaction type handed to {@link DeleteHook}s and {@link LossHook}s
+ * @param <TX> the transaction type handed to {@link StoreDeleteHook}s and {@link StoreLossHook}s
  */
 public interface EphemraStore<TX> {
   /**
    * In one transaction: inserts the node at {@code heartbeat_version = 0}, and runs {@code hook}. Rolls back if
    * either fails. Never reads or writes the owner entity: {@code ownerEntityId} is an opaque application id; see
-   * {@link InsertHook}.
+   * {@link StoreInsertHook}.
    */
-  CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<TX> hook);
+  CompletableFuture<Void> insertNode(InsertedNode node, Instant now, StoreInsertHook<TX> hook);
 
   /**
    * Bumps the node's {@code heartbeat_version}.
@@ -46,13 +46,13 @@ public interface EphemraStore<TX> {
    * version from {@code liveVoters}, runs {@code hook}, and then deletes the node with its marks: marks on it, and
    * marks by it as a voter. The node is locked first, so it's deleted, and its hook's changes committed with it, at
    * most once; the hook itself may run in transactions that don't commit. Never reads or writes the owner entity; see
-   * {@link DeleteHook}.
+   * {@link StoreDeleteHook}.
    *
    * @return true if this call deleted the node; false if another voter did, the node heartbeated, the quorum isn't
    *     met, or a concurrent transaction won a conflict, also one reported by the hook's statements
    */
-  CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<TX> hook);
+  CompletableFuture<Boolean> delete(DeleteRequest request, StoreDeleteHook<TX> hook);
 
   /** Runs {@code hook} in a new transaction, committed if the hook's future completes normally. */
-  CompletableFuture<Void> runLossHook(LostNode node, LossHook<TX> hook);
+  CompletableFuture<Void> runLossHook(LostNode node, StoreLossHook<TX> hook);
 }

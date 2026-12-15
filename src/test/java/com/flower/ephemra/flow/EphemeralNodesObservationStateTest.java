@@ -3,13 +3,13 @@ package com.flower.ephemra.flow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.flower.ephemra.DeleteHook;
-import com.flower.ephemra.InsertHook;
-import com.flower.ephemra.InsertedNode;
 import com.flower.ephemra.EphemeralNodeListener;
 import com.flower.ephemra.EphemraConfig;
-import com.flower.ephemra.LossHook;
+import com.flower.ephemra.InsertedNode;
 import com.flower.ephemra.LostNode;
+import com.flower.ephemra.StoreDeleteHook;
+import com.flower.ephemra.StoreInsertHook;
+import com.flower.ephemra.StoreLossHook;
 import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
@@ -109,8 +109,8 @@ public class EphemeralNodesObservationStateTest {
         true,
         config,
         new UnusedStore(),
-        InsertHook.none(),
-        DeleteHook.none(),
+        StoreInsertHook.none(),
+        StoreDeleteHook.none(),
         null,
         Clock.fixed(T0, ZoneOffset.UTC),
         nanos::get,
@@ -129,7 +129,7 @@ public class EphemeralNodesObservationStateTest {
   /** Mark and Check don't touch the store. */
   private static final class UnusedStore implements EphemraStore<Object> {
     @Override
-    public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<Object> hook) {
+    public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, StoreInsertHook<Object> hook) {
       throw new UnsupportedOperationException();
     }
 
@@ -149,12 +149,12 @@ public class EphemeralNodesObservationStateTest {
     }
 
     @Override
-    public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<Object> hook) {
+    public CompletableFuture<Boolean> delete(DeleteRequest request, StoreDeleteHook<Object> hook) {
       throw new UnsupportedOperationException();
     }
 
     @Override
-    public CompletableFuture<Void> runLossHook(LostNode node, LossHook<Object> hook) {
+    public CompletableFuture<Void> runLossHook(LostNode node, StoreLossHook<Object> hook) {
       throw new UnsupportedOperationException();
     }
   }

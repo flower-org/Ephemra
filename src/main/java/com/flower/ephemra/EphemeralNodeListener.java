@@ -12,6 +12,10 @@ import java.util.concurrent.CompletableFuture;
  * <p>Callbacks are made one at a time, in the order of the node's state changes, e.g. never {@code onLost} before
  * the {@code onEstablished} it ends, though not always on the same thread. Methods must not block; they may return
  * before the work is done.
+ *
+ * <p>The listener is for local work, and runs outside any transaction. To change persisted data, use the store
+ * hooks: {@link StoreInsertHook} and {@link StoreDeleteHook} run in the transactions that insert and delete the
+ * node's rows, so their changes commit with them; {@link StoreLossHook} runs in a transaction of its own.
  */
 public interface EphemeralNodeListener {
   /** A new node {@code nodeId} is established and being heartbeated. Never called once the node is closed. */

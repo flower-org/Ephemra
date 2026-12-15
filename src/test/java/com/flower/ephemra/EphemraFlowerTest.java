@@ -49,7 +49,7 @@ public class EphemraFlowerTest {
           Ephemra.node(flower, store, entityId)
               .voting(true)
               .config(FAST)
-              .deleteHook(
+              .storeDeleteHook(
                   (tx, node) -> {
                     deleted.add(node);
                     return CompletableFuture.completedFuture(null);

@@ -1,10 +1,10 @@
 package com.flower.ephemra.mysql;
 
-import com.flower.ephemra.DeleteHook;
-import com.flower.ephemra.InsertHook;
 import com.flower.ephemra.InsertedNode;
-import com.flower.ephemra.LossHook;
 import com.flower.ephemra.LostNode;
+import com.flower.ephemra.StoreDeleteHook;
+import com.flower.ephemra.StoreInsertHook;
+import com.flower.ephemra.StoreLossHook;
 import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
@@ -155,12 +155,12 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   @Override
-  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, InsertHook<SqlConnection> hook) {
+  public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, StoreInsertHook<SqlConnection> hook) {
     return toCompletable(insertNodeVertx(node, now, hook));
   }
 
-  private Future<Void> insertNodeVertx(InsertedNode node, Instant now, InsertHook<SqlConnection> hook) {
-    // Only the node row: the owner entity is the application's, written by its hooks if at all (see InsertHook)
+  private Future<Void> insertNodeVertx(InsertedNode node, Instant now, StoreInsertHook<SqlConnection> hook) {
+    // Only the node row: the owner entity is the application's, written by its hooks if at all (see StoreInsertHook)
     return heartbeatPool.withTransaction(
         connection ->
             connection
@@ -240,11 +240,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   @Override
-  public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<SqlConnection> hook) {
+  public CompletableFuture<Boolean> delete(DeleteRequest request, StoreDeleteHook<SqlConnection> hook) {
     return toCompletable(deleteVertx(request, hook));
   }
 
-  private Future<Boolean> deleteVertx(DeleteRequest request, DeleteHook<SqlConnection> hook) {
+  private Future<Boolean> deleteVertx(DeleteRequest request, StoreDeleteHook<SqlConnection> hook) {
     List<String> liveVoters = request.liveVoters();
     if (liveVoters.isEmpty()) {
       return Future.succeededFuture(false);
@@ -261,7 +261,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     params.addInteger(request.quorum());
     Tuple id = Tuple.of(node.nodeId());
 
-    // Doesn't touch the owner entity: a hook that keeps its state writes it (see DeleteHook)
+    // Doesn't touch the owner entity: a hook that keeps its state writes it (see StoreDeleteHook)
     return sweepPool.<Boolean>withTransaction(
             connection ->
                 connection
@@ -317,7 +317,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   @Override
-  public CompletableFuture<Void> runLossHook(LostNode node, LossHook<SqlConnection> hook) {
+  public CompletableFuture<Void> runLossHook(LostNode node, StoreLossHook<SqlConnection> hook) {
     return toCompletable(sweepPool.<Void>withTransaction(connection -> runHook(() -> hook.onLost(connection, node))));
   }
 

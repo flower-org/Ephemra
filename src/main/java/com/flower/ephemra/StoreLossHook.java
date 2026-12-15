@@ -13,7 +13,7 @@ import java.util.concurrent.CompletableFuture;
  * fails, and its transaction rolls back.
  *
  * <p>Best effort: an instance is often lost because the database is unreachable ({@link LossReason#ABANDON}), and
- * then the hook fails or times out. Cleanup that must happen belongs in a {@link DeleteHook}, which voting nodes
+ * then the hook fails or times out. Cleanup that must happen belongs in a {@link StoreDeleteHook}, which voting nodes
  * run when they delete the instance's row.
  *
  * <p>Must never block: with {@link com.flower.ephemra.mysql.MySqlEphemraStore} it runs on the Vert.x context of the
@@ -22,6 +22,6 @@ import java.util.concurrent.CompletableFuture;
  * @param <TX> the store's transaction type; {@code io.vertx.sqlclient.SqlConnection} for MySQL
  */
 @FunctionalInterface
-public interface LossHook<TX> {
+public interface StoreLossHook<TX> {
   CompletableFuture<Void> onLost(TX tx, LostNode node);
 }
