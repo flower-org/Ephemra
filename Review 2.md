@@ -1,8 +1,6 @@
-The store now inserts only the node and runs the application hook in the same transaction. I’ll check whether the migration and hook examples preserve owner status under concurrent changes.
-
 ## Verdict
 
-**EPH-21 is correctly implemented in the core store.** The separation of responsibilities is substantially better, and I would retain the design. However, I found one significant migration problem, a backward-compatibility concern, and some weaknesses in the regression tests.
+**EPH-21 is correctly implemented in the core store.** The remaining concerns are the application hooks' responsibilities and gaps in regression coverage. No deployments use the earlier schema, so migration is out of scope.
 
 I reviewed Ephemra commit `e5d7c55` against its predecessor, including all 14 changed files and the original EPH-21 requirements.
 
@@ -10,51 +8,16 @@ I reviewed Ephemra commit `e5d7c55` against its predecessor, including all 14 ch
 |---|---|
 | Correctness | 🟢 Core requirements satisfied |
 | Design | 🟢 Clean separation of responsibilities |
-| Usability | 🟡 Good API, migration guidance needs improvement |
+| Usability | 🟡 Good API, hook responsibilities could be clearer |
 | Concurrency | 🟢 Sound approach, subject to documented database semantics |
 | Backward compatibility | 🟡 Intentional behavioral break requiring care |
 | Regression coverage | 🟡 Substantial, with some gaps |
 
 ## 1. Findings
 
-### 🟠 High — The documented migration order is incorrect
-
-**Location:** [README.md:171–190](Ephemra/README.md#L171-L190)
-
-The instructions say:
-
-> So upgrade every node first, then move the columns to your table, keeping their data.
-
-But subsequently say:
-
-> Switch your hooks to `worker` in the same release as the upgrade.
-
-These instructions contradict each other.
-
-Following them literally produces two possible failure modes:
-
-- **Deploy new hooks first:** The `worker` table doesn't exist yet. Establishment and deletion transactions fail.
-- **Deploy the new library with old hooks first:** Membership serialization disappears, allowing concurrent membership changes to produce incorrect status.
-
-There is also a data-preservation problem during a rolling migration: old nodes can continue modifying `ephemeral_entity` after its contents have been copied, and those updates can be lost when the columns are dropped.
-
-**Recommendation:** Document a safe, coordinated migration as the default:
-
-1. Stop all participating nodes and allow outstanding transactions to finish.
-2. Create the application extension table.
-3. Copy existing data.
-4. Deploy the new library and matching hooks.
-5. Restart the nodes.
-6. Verify membership consistency.
-7. Drop the obsolete columns after verification.
-
-Document a zero-downtime migration separately if needed. It requires a transitional strategy that preserves a common serialization point.
-
-Also account for older installations that have `status` but no `membership_version`; the current migration SQL assumes both exist.
-
 ### 🟡 Medium — Existing hooks can silently lose their correctness guarantees
 
-**Location:** [MySqlEphemraStore.java:179–190](Ephemra/src/main/java/com/flower/ephemra/mysql/MySqlEphemraStore.java#L179-L190), [README.md:184–188](Ephemra/README.md#L184-L188)
+**Location:** [MySqlEphemraStore.java](src/main/java/com/flower/ephemra/mysql/MySqlEphemraStore.java#L160-L168), [README.md: Owner entities](README.md#owner-entities)
 
 Previously, an application could implement an insert hook as simply:
 
@@ -76,9 +39,9 @@ After EPH-21, the same application:
 
 This is an **intentional behavioral compatibility break**, not an implementation mistake. Nevertheless, it is especially dangerous because there may be no visible failure.
 
-The README discusses the change, but I would make it prominent at the beginning of the upgrade section:
+I would highlight the hook contract at the beginning of the README's **Owner entities** section:
 
-> **Breaking change:** Ephemra no longer creates owner entities or serializes membership changes on their behalf. Applications relying on either behavior must update their hooks before deployment, even if they retain their existing database schema.
+> Ephemra does not create owner entities or serialize membership changes on their behalf. Applications that store membership status must handle missing owners and have both hooks write the same owner row.
 
 I would not introduce a compatibility mode into the core.
 
@@ -240,7 +203,6 @@ The implementation retains the distinction between expected transaction conflict
 | Existing Java API compatibility | Preserved |
 | Existing application membership hooks | **Behavioral break** |
 | Existing schema compatibility | Preserved for the new library |
-| Rolling upgrades | **Requires better migration strategy** |
 
 One concurrency trade-off is worth noting: membership-aware applications now acquire the node lock before the application membership lock. Concurrent same-owner operations can consequently encounter additional deadlock scenarios compared with the previous owner-first ordering.
 
@@ -263,8 +225,6 @@ I would add three more regression cases:
 | Test | Purpose |
 |---|---|
 | Run the lifecycle after dropping `ephemeral_entity` entirely | Prove the operational store has no hidden dependency on the base table, including reads. |
-| Run against the previous schema with populated `status` and `membership_version` | Prove upgrade compatibility and preservation of legacy data. |
-| Execute the documented migration against populated legacy tables | Verify the migration itself, including data preservation. |
 
 The first test does not imply removing the base table from the distributed schema. It simply verifies the intended runtime independence.
 
@@ -272,13 +232,12 @@ The first test does not imply removing the base table from the distributed schem
 
 ## 5. Recommendation
 
-**Keep the implementation. Fix the migration instructions before closing EPH-21.**
+**Keep the implementation.**
 
 I would prioritize the remaining work as follows:
 
-1. Correct the migration sequence and prominently document the behavioral compatibility break.
+1. Make the application hooks' responsibilities explicit in the owner entity example.
 2. Strengthen the Galera test to exercise the documented hook and reject unexpected failures.
-3. Add legacy-schema and migration regression tests.
-4. Improve the concurrency test synchronization and simulation transaction contract.
+3. Improve the concurrency test synchronization and simulation transaction contract.
 
-I found no production-store correctness defect that warrants redesigning EPH-21. The principal remaining risk is how existing applications transition to the new ownership model, not the ownership model itself.
+I found no production-store correctness defect that warrants redesigning EPH-21.
