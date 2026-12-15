@@ -379,6 +379,56 @@ public class EphemraSimulationTest {
     assertEquals(1, store.marks().size());
   }
 
+  /**
+   * A voter reading from a Galera member that stopped applying the others' writes sees every other node stalled. Its
+   * live set and so its quorum shrink to itself, and it tries to delete them; but each delete is at a version they
+   * heartbeated past, which the store rejects, as Galera certification does.
+   */
+  @Test
+  void aVoterReadingStaleSnapshotsCantDeleteLiveNodes() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime va = a.voter();
+    NodeRuntime vb = new SimProcess("B").voter();
+    String bVoter = vb.currentNodeId();
+    Recorder recorder = new Recorder();
+    String cNode = new SimProcess("C").node(recorder).currentNodeId();
+
+    advanceSeconds(2);
+    a.connection.freezeReads();
+    advanceSeconds(20);
+
+    assertEquals(Set.of(va.currentNodeId()), va.lastLiveVoters(), "A counts only itself");
+    assertTrue(a.connection.deletesSent.get() > 0, "A tried to delete the others alone");
+    assertEquals("ACTIVE", store.status(bVoter));
+    assertEquals("ACTIVE", store.status(cNode));
+    assertTrue(deleted.isEmpty(), deleted.toString());
+    assertEquals(List.of("established " + cNode), recorder.events, "C never lost its instance");
+    assertEquals(ids(va, vb), vb.lastLiveVoters());
+
+    a.connection.thawReads();
+    advanceSeconds(2);
+    assertEquals(ids(va, vb), va.lastLiveVoters());
+    assertEquals("ACTIVE", store.status(cNode));
+  }
+
+  @Test
+  void minQuorumKeepsAVoterReadingStaleSnapshotsFromDeleting() {
+    EphemraConfig config = CONFIG.toBuilder().minQuorum(2).build();
+    SimProcess a = new SimProcess("A", Duration.ZERO, config);
+    NodeRuntime va = a.voter();
+    NodeRuntime vb = new SimProcess("B", Duration.ZERO, config).voter();
+    String cNode = new SimProcess("C", Duration.ZERO, config).node();
+
+    advanceSeconds(2);
+    a.connection.freezeReads();
+    advanceSeconds(20);
+
+    assertEquals(Set.of(va.currentNodeId()), va.lastLiveVoters());
+    assertEquals(0, a.connection.deletesSent.get(), "a quorum of 2 is out of reach of A's live set");
+    assertEquals("ACTIVE", store.status(vb.currentNodeId()));
+    assertEquals("ACTIVE", store.status(cNode));
+  }
+
   @Test
   void pausedProcessLosesItsNodesAndStartsAnew() {
     SimProcess a = new SimProcess("A");

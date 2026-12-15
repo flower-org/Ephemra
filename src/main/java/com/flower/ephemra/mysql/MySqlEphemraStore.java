@@ -30,8 +30,6 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.Supplier;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * {@link EphemraStore} on MySQL, MariaDB or Galera through the Vert.x reactive MySQL client. Tables are
@@ -41,8 +39,12 @@ import java.util.logging.Logger;
  * <p>This is Ephemra's only use of Vert.x: Vert.x futures are converted to {@link CompletableFuture}s at this
  * class's boundary. Hooks run on the Vert.x context of their transaction.
  *
- * <p>On Galera, enable causal reads on every pooled connection so ticks see heartbeats committed on other
- * nodes, e.g. {@code MySQLBuilder.pool().withConnectHandler(MySqlEphemraStore::enableCausalReads)}.
+ * <p>On Galera, leave {@code wsrep_sync_wait = 0} for Ephemra's connections. Causal reads ({@code 1}) make reads and
+ * transaction starts wait for the member to catch up, exactly when replication lags: the sweep's snapshot reads, and
+ * the insert and delete transactions. Standalone heartbeat {@code UPDATE}s don't wait, though they can be delayed
+ * indirectly, waiting for connections those hold in a shared pool. Ephemra doesn't need causal reads: what it
+ * observes may be stale, while what it writes is version-guarded and certified; see "Stale observations" in
+ * docs/design.md. Ephemra doesn't set session variables; consistency settings are the application's.
  *
  * <p>Ephemra abandons a wait that times out, not its query: the query keeps its connection, or its place in the
  * pool's wait queue, until it completes. Configure the pool so every operation does complete, and the queue stays
@@ -62,8 +64,6 @@ import java.util.logging.Logger;
  * {@link #MySqlEphemraStore(Pool, Pool, MySqlTables)}.
  */
 public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
-  private static final Logger LOGGER = Logger.getLogger("com.flower.ephemra");
-
   /** {@code ER_LOCK_DEADLOCK}; also how Galera reports a certification conflict. */
   static final int ER_LOCK_DEADLOCK = 1213;
   /**
@@ -152,23 +152,6 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   public MySqlTables tables() {
     return tables;
-  }
-
-  /**
-   * Galera connect handler enabling {@code wsrep_sync_wait = 1} (causal reads) on a new pooled connection.
-   */
-  public static void enableCausalReads(SqlConnection connection) {
-    // Closing a connection in a connect handler hands it to the pool rather than closing it
-    connection
-        .query("SET SESSION wsrep_sync_wait = 1")
-        .execute()
-        .onComplete(
-            ar -> {
-              if (ar.failed()) {
-                LOGGER.log(Level.WARNING, "Ephemra: enabling wsrep_sync_wait failed", ar.cause());
-              }
-              connection.close();
-            });
   }
 
   @Override

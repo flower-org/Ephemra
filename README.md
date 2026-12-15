@@ -29,8 +29,6 @@ Pool pool = MySQLBuilder.pool()
         // Bounds how many queries wait for a connection, and how long
         .setMaxWaitQueueSize(64)
         .setConnectionTimeout(5).setConnectionTimeoutUnit(TimeUnit.SECONDS))
-    // Galera only: causal reads, so ticks see heartbeats committed on other nodes
-    // .withConnectHandler(MySqlEphemraStore::enableCausalReads)
     .using(vertx)
     .build();
 
@@ -84,6 +82,14 @@ leadership.close();
 - `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then delete its row. After
   `close()`, no new instance is established, not even one whose insert has just succeeded. It
   doesn't shut down the engine or close the pool.
+- On Galera, leave `wsrep_sync_wait = 0` (the default) for Ephemra's connections. Causal reads (`1`) make reads and
+  transaction starts wait for the member to catch up, exactly when replication lags: the sweep's reads, and the
+  insert and delete transactions. Heartbeats, standalone `UPDATE`s, don't wait themselves, but can wait for
+  connections those hold in a shared pool. Ephemra doesn't need causal reads: what it reads may be stale, but its
+  deletes are version-guarded and certified. Ephemra doesn't set session variables; consistency settings are
+  yours. Rarely, a heartbeat reaching a member that hasn't applied its instance's insert yet makes the node give
+  that instance up and start a new one (`EXPIRED_WHILE_HEALTHY`). See
+  [Stale observations](docs/design.md#stale-observations).
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT
   EXISTS` statements, if you'd rather run them from code than from the SQL file.
 - Ephemra stops waiting for a query that takes too long, but the query runs on: it keeps its connection until it

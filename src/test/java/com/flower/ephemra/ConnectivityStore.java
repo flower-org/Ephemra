@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 
 /** Wraps a store so one process's database connection can be cut, made to hang, slowed down, and restored. */
 final class ConnectivityStore<TX> implements EphemraStore<TX> {
@@ -30,6 +31,11 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   final AtomicInteger heartbeatsToHang = new AtomicInteger();
   /** Heartbeats are held until {@link #releaseHeld()}, like a very slow connection. */
   volatile boolean holdHeartbeats;
+  /**
+   * Snapshot reads return this, read once by {@link #freezeReads()}, like reads from a Galera member that stopped
+   * applying the others' writes. Writes still go to the store, as Galera certifies them cluster-wide.
+   */
+  @Nullable private volatile EphemeralNodesSnapshot frozenSnapshot;
   /** Inserts are held until {@link #releaseHeld()}, like a very slow connection. */
   volatile boolean holdInserts;
   private final List<Runnable> held = new ArrayList<>();
@@ -39,6 +45,7 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   final AtomicInteger insertsSent = new AtomicInteger();
   final AtomicInteger heartbeatsSent = new AtomicInteger();
   final AtomicInteger readsSent = new AtomicInteger();
+  final AtomicInteger deletesSent = new AtomicInteger();
 
   ConnectivityStore(EphemraStore<TX> delegate) {
     this.delegate = delegate;
@@ -116,6 +123,16 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
     return late;
   }
 
+  /** From now on, snapshot reads return the store's current snapshot, however the store changes. */
+  void freezeReads() {
+    frozenSnapshot = delegate.readEphemeralNodesSnapshot().join();
+  }
+
+  /** Snapshot reads see the store again, like a member that caught up. */
+  void thawReads() {
+    frozenSnapshot = null;
+  }
+
   /** Runs and completes the held queries, late. */
   void releaseHeld() {
     List<Runnable> queries;
@@ -138,6 +155,10 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
     if (readsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
       return hung();
     }
+    EphemeralNodesSnapshot frozen = frozenSnapshot;
+    if (frozen != null && connected && !hang) {
+      return CompletableFuture.completedFuture(frozen);
+    }
     return connected && !hang ? delegate.readEphemeralNodesSnapshot() : unavailable();
   }
 
@@ -151,6 +172,7 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
 
   @Override
   public CompletableFuture<Boolean> delete(DeleteRequest request, DeleteHook<TX> hook) {
+    deletesSent.incrementAndGet();
     return connected && !hang ? delegate.delete(request, hook) : unavailable();
   }
 

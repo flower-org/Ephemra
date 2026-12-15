@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.flower.engine.Flower;
@@ -504,30 +505,6 @@ public class MySqlEphemraStoreIT {
   }
 
   @Test
-  void causalReadsConnectHandlerWorks() throws Exception {
-    MySQLConnectOptions options =
-        new MySQLConnectOptions()
-            .setHost(System.getenv("EPHEMRA_MYSQL_HOST"))
-            .setPort(Integer.parseInt(env("EPHEMRA_MYSQL_PORT", "3306")))
-            .setDatabase(env("EPHEMRA_MYSQL_DATABASE", "ephemra"))
-            .setUser(env("EPHEMRA_MYSQL_USER", "ephemra"))
-            .setPassword(env("EPHEMRA_MYSQL_PASSWORD", "ephemra"));
-    Pool galeraPool =
-        MySQLBuilder.pool()
-            .with(new PoolOptions().setMaxSize(1))
-            .withConnectHandler(MySqlEphemraStore::enableCausalReads)
-            .connectingTo(options)
-            .using(vertx)
-            .build();
-    try {
-      RowSet<Row> rows = await(galeraPool.query("SELECT @@SESSION.wsrep_sync_wait").execute());
-      assertEquals(1L, rows.iterator().next().getLong(0));
-    } finally {
-      await(galeraPool.close());
-    }
-  }
-
-  @Test
   void votersDeleteClosedNodesEndToEnd() throws Exception {
     List<DeletedNode> deleted = new CopyOnWriteArrayList<>();
     List<Anomaly> anomalies = new CopyOnWriteArrayList<>();
@@ -952,6 +929,7 @@ public class MySqlEphemraStoreIT {
   void onGaleraConcurrentMembershipChangesConflictAndSettle() throws Exception {
     String host2 = System.getenv("EPHEMRA_GALERA_HOST_2");
     assumeTrue(host2 != null, "EPHEMRA_GALERA_HOST_2 not set");
+    causalReadFailures.clear();
     Pool member1 = causalPool(System.getenv("EPHEMRA_MYSQL_HOST"), env("EPHEMRA_MYSQL_PORT", "3306"));
     Pool member2 = causalPool(host2, env("EPHEMRA_GALERA_PORT_2", env("EPHEMRA_MYSQL_PORT", "3306")));
     try {
@@ -959,6 +937,7 @@ public class MySqlEphemraStoreIT {
       MySqlEphemraStore on2 = new MySqlEphemraStore(member2, MySqlTables.DEFAULT);
       createWorker("E");
       await(on1.insertNode(new InsertedNode("B", "V", true), T0, InsertHook.none()));
+      assertCausalReads();
 
       // The last two nodes, deleted on different members
       await(on1.insertNode(new InsertedNode("a1", "E", false), T0, ONLINE_IF_OWNED));
@@ -973,6 +952,7 @@ public class MySqlEphemraStoreIT {
           on2.delete(request(record("a2"), List.of("B"), 1), offlineIfLastAfter(checked2, bothChecked));
       boolean committed1 = await(delete1);
       boolean committed2 = await(delete2);
+      assertCausalReads();
       assertTrue(bothChecked.isDone(), "both hooks saw the sibling before either committed");
       assertFalse(committed1 && committed2, "certification lets only one of them commit");
       for (String nodeId : List.of("a1", "a2")) {
@@ -1002,6 +982,7 @@ public class MySqlEphemraStoreIT {
                       .thenCompose(v -> both.orTimeout(10, TimeUnit.SECONDS)));
       boolean deleted = await(lastDelete);
       boolean replaced = succeeded(replacement);
+      assertCausalReads();
       assertFalse(deleted && replaced, "certification lets only one of them commit");
       if (!replaced) {
         await(on2.insertNode(new InsertedNode("a4", "E", false), T0, ONLINE_IF_OWNED));
@@ -1055,9 +1036,10 @@ public class MySqlEphemraStoreIT {
     }
   }
 
-  /** The entity's status matches its rows, read with causal reads on one member. */
+  /** The entity's status matches its rows, read with causal reads on one member (see {@link #causalPool}). */
   private static void assertSettled(Pool member, String entityId, String status, List<String> nodeIds)
       throws Exception {
+    assertCausalReads();
     assertEquals(nodeIds, nodesOf(member, entityId));
     assertEquals(
         status,
@@ -1070,6 +1052,26 @@ public class MySqlEphemraStoreIT {
             .getString(0));
   }
 
+  /**
+   * Failures to enable causal reads on a {@link #causalPool} connection. A connect handler can't keep a connection
+   * out of the pool, so they're recorded here, and fail the test at {@link #assertCausalReads()}.
+   */
+  private static final List<Throwable> causalReadFailures = new CopyOnWriteArrayList<>();
+
+  /** Fails the test if any pooled connection runs without causal reads: its assertions depend on them. */
+  private static void assertCausalReads() {
+    if (!causalReadFailures.isEmpty()) {
+      fail(
+          "enabling causal reads failed on " + causalReadFailures.size() + " connection(s)",
+          causalReadFailures.get(0));
+    }
+  }
+
+  /**
+   * A pool on one Galera member whose reads wait for the writes committed on the others: the test's choice, so its
+   * setup and assertions are deterministic. Ephemra itself needs no causal reads. A connection on which they can't
+   * be enabled fails the test (see {@link #assertCausalReads()}).
+   */
   private static Pool causalPool(String host, String port) {
     MySQLConnectOptions options = connectOptions;
     if (options == null) {
@@ -1077,7 +1079,19 @@ public class MySqlEphemraStoreIT {
     }
     return MySQLBuilder.pool()
         .with(new PoolOptions().setMaxSize(4))
-        .withConnectHandler(MySqlEphemraStore::enableCausalReads)
+        .withConnectHandler(
+            connection ->
+                connection
+                    .query("SET SESSION wsrep_sync_wait = 1")
+                    .execute()
+                    .onComplete(
+                        ar -> {
+                          if (ar.failed()) {
+                            causalReadFailures.add(ar.cause());
+                          }
+                          // Hands the connection to the pool
+                          connection.close();
+                        }))
         .connectingTo(new MySQLConnectOptions(options).setHost(host).setPort(Integer.parseInt(port)))
         .using(vertx)
         .build();

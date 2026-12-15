@@ -533,10 +533,14 @@ The protocol is the same on both. What differs is how the database behaves under
   two voters deleting the same node, are resolved at certification: one commits and the others fail with a
   deadlock error (`ER_LOCK_DEADLOCK`, 1213). Ephemra treats that as "someone else won"; the next tick
   re-reads and sees 0 matching rows.
-- **Stale reads.** Galera applies replicated write-sets asynchronously, so a read on one node can briefly miss
-  a heartbeat committed on another. The version-guarded delete keeps this safe: it either sees the new
-  version and matches no row, or conflicts with the heartbeat write-set and is aborted. To reduce false marks,
-  Check reads should use `wsrep_sync_wait` (causal reads).
+- **Stale reads.** Galera applies replicated write-sets asynchronously, so a read on one node can miss writes
+  committed on another. Leave `wsrep_sync_wait = 0` for Ephemra's connections: causal reads (`1`) make reads and
+  transaction starts (`BEGIN`) wait for the member to catch up, exactly when replication lags. That delays the
+  sweep's snapshot reads, and the insert and delete transactions, so establishing instances too. Heartbeats are
+  standalone `UPDATE`s, which `1` doesn't cover; they're delayed only indirectly, waiting for connections the
+  delayed operations hold in a shared pool (with a separate heartbeat pool, only inserts share theirs). Ephemra doesn't set
+  it either way; consistency settings are the application's. The principle: **observation can be eventually
+  consistent; mutation must be safe.** See [Stale observations](#stale-observations).
 - **Primary component.** Galera nodes outside the primary component reject queries. Ephemeral nodes connected to
   them stop heartbeating, and voters among them stop marking. The majority side deletes them after `N`; they
   have already given their instances up through their local loss deadline.
@@ -550,6 +554,39 @@ The protocol is the same on both. What differs is how the database behaves under
 
 The protocol's quorum and Galera's quorum are separate. Galera's quorum decides which database nodes accept
 writes; Ephemra's quorum decides which voting nodes must agree before a node is deleted.
+
+#### Stale observations
+
+A Galera member applies the others' write-sets in commit order, after they commit. So a read there sees a
+consistent state, but possibly an old one: the same a voter would see if its read had been delivered late. The
+protocol already has to tolerate late reads, e.g. from a paused voter, and every decision does:
+
+- **Stall detection.** A version seen late is timed from when it's seen, so lag only delays a stall. Lag that grows
+  can make a live node, or a live voter, look stalled for `N`: the voter then writes a mark at an old version, and
+  counts fewer live voters.
+- **Quorum.** Counting fewer live voters lowers the voter's quorum, but never below `minQuorum`: with a quorum
+  larger than its live set, it deletes nothing. Counting a dead voter as live only raises it. Live sets are each
+  voter's own view anyway (see [Check](#2-check)); they guard against erroneous voters, not against stale ones.
+- **Delete.** Safety rests on the delete, a write, not on what voters saw. Its locking read runs on the member's
+  own data, which may be stale too, but if the node heartbeated after the version it's marked at, that heartbeat
+  wrote the same row: either the member applies it first, and the delete matches no row or is aborted by the
+  applier, or certification aborts the delete (`ER_LOCK_DEADLOCK`). So a delete commits only if no heartbeat
+  committed after the marked version. Its voters timed the stall from when they first saw that version, after the
+  heartbeat that wrote it was sent, so the owner's local deadline, counted from that send, has passed too.
+- **Marks.** A mark upsert on a member that hasn't applied its node's insert fails the foreign key and is skipped,
+  as for a deleted node; a later tick writes it.
+- **Self-eviction.** A node gives an instance up at its local deadline, which reads nothing, or when its heartbeat
+  matches no row (`RECORD_NOT_FOUND`). A heartbeat is an `UPDATE` run on the member's own data, and one that
+  matches no row writes nothing, so nothing is certified: on a member that hasn't yet applied the instance's
+  insert, it matches no row, and the node gives a healthy instance up, reporting `EXPIRED_WHILE_HEALTHY`. That
+  takes a node's connections reaching another member than its insert's, lagging behind it by more than a
+  heartbeat interval. It costs a new instance, never a wrong delete. Pinning a node's connections to one member
+  would avoid it, but would make that member a single point of failure for the node, so Ephemra accepts it.
+  `wsrep_sync_wait` covering `UPDATE` (`2`, which `1` doesn't include) would avoid it too, putting heartbeats
+  behind the barrier as well.
+- **Hooks.** Hooks read the member's data too. A hook that must see the others' writes makes its transaction
+  conflict with them by writing a common row (see [Entity membership](#entity-membership)), or sets
+  `wsrep_sync_wait` on its own connection.
 
 ## Implementation on Flower
 
@@ -674,9 +711,6 @@ The diagrams in [flows/](flows/) are generated by Flower from the Flows' annotat
   (`MySQLConnectOptions.setCachePreparedStatements(true)`).
 - Hooks are bounded (a delete hook by `sweepTimeout`, a loss hook by `wrapUpTimeout`), so a hook that never
   completes fails its transaction, which rolls back and frees its connection and row locks.
-- On Galera, `wsrep_sync_wait` is a session variable. It is set on every pooled connection when the connection
-  is opened, through the pool's connect handler (`MySqlEphemraStore::enableCausalReads`), rather than with an
-  extra statement per tick.
 - Galera certification conflicts arrive as a failed future with a `MySQLException` whose error code is 1213;
   MariaDB's snapshot isolation conflicts as 1020. Ephemra doesn't retry them inline: a delete is retried on the
   next tick, after a re-read, and an insert as the node's next attempt.
@@ -713,7 +747,7 @@ complete, which the client and the server enforce, not Ephemra:
 | `PoolOptions.setMaxWaitQueueSize` | Bounds the pool's wait queue, especially when the pool is shared with the application | a bounded value, not the default unlimited |
 | Server statement timeout (MariaDB `max_statement_time`, MySQL `max_execution_time` for reads), `innodb_lock_wait_timeout` | Ends a slow statement, or a long lock wait, on the server | a few seconds to tens of seconds |
 
-Session variables can be set in the pool's connect handler, like `enableCausalReads`.
+Session variables can be set in the pool's connect handler.
 
 `MySqlEphemraStore(heartbeatPool, sweepPool, tables)` gives heartbeats connection capacity of their own:
 `heartbeatPool` serves inserts, with their insert hooks, and heartbeats; `sweepPool` serves the sweep, with its delete
@@ -798,6 +832,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | One of a node's Flows ends unexpectedly | The node fails closed: its instance is lost (`FAILED`), it stops, a voter stops voting; `established()` and `close()` fail, and `onFailed` is called. |
 | A node is closed | Its listener is told it's lost (`CLOSED`); the row is left for voters to delete. |
 | Galera partition | Minority side can't write; majority side deletes the minority's nodes after `N`. |
+| A Galera member lags | Voters reading from it see nodes late: they may mark live nodes and count fewer live voters, never quorums below `minQuorum`; deletes of nodes that heartbeated since abort at certification. A heartbeat reaching it before it applied its instance's insert matches no row: the node gives that instance up, reporting `EXPIRED_WHILE_HEALTHY`, and establishes a new one. See [Stale observations](#stale-observations). |
 | Many voters die at once | Dead voters drop out of each survivor's live set after `N`, so the survivors can still reach quorum, down to `minQuorum`. |
 | No voting node runs | Nothing is deleted until one does. |
 
