@@ -1,7 +1,7 @@
 # Ephemra — project review
 
-The ratings in the first table and the 52-test report are the original baseline. Sections 1,
-3 and 9 include the current assessment through `cd9ce33`.
+The ratings in the first table and the 52-test report are the original baseline. The follow-up
+review covers changes through `fc60ce5`.
 
 **My overall impression is very positive, especially for something written in a single day.** This is a genuinely interesting distributed systems project, not just a heartbeat table with a cleanup job attached.
 
@@ -43,10 +43,10 @@ depending on exclusive ownership.
 | Correctness | 8/10 | Expiry is final, close wins before publication, and membership changes write a common entity row. |
 | Public API | 9/10 | Validity checks, `onFailed`, transactional insert hooks and `SweepHealth` make the lifecycle easier to use. |
 | Operational practicality | 8.5/10 | Independent pools, bounded abandoned work and sweep metrics make outages easier to manage. Group compatibility remains manual. |
-| Production readiness | 7.5/10 | Suitable for a controlled membership pilot. Multi-primary behavior and recovery under load are not yet demonstrated by the available reports. |
+| Production readiness | 7.5/10 | Suitable for a controlled membership pilot. Recovery under load still needs testing. |
 
-The Galera and scalability ratings stay unchanged. The design now addresses membership write
-skew, but the cross-member test was skipped, and every voter still reads the full group.
+The two-member Galera test confirmed that concurrent membership changes conflict on the
+shared entity row. Every voter still reads the full group.
 
 ---
 
@@ -250,130 +250,11 @@ I don't see a reason for a substantial architectural rewrite.
 
 ---
 
-# 3. Correctness issues and possible bugs
+# 3. Configuration compatibility
 
-These are the findings I would prioritize.
-
-| ID | Severity | Finding |
-|---|---|---|
-| EPH-12 | 🟡 Low-medium | Configuration consistency is not enforced |
-| EPH-13 | 🟡 Low-medium | Shutdown has a child-Flow registration race |
-| EPH-19 | 🟡 Medium | The Galera membership test can mistake unrelated failures for certification conflicts |
-| EPH-20 | 🟡 Low | Concurrent sweep health sampling can report negative ages |
-
-## EPH-12. Configuration consistency is assumed rather than enforced
-
-TODO: add config to Node itself in store?
-
-**Severity: Low-medium for managed deployments; potentially high for mixed deployments**
-
-**Location:** `EphemraConfig.java`
-
-Configuration is per node.
-
-This permits:
-
-```text
-Owner:
-    expiryThreshold = 60 seconds
-    local loss timeout = 55 seconds
-
-Voters:
-    expiryThreshold = 10 seconds
-```
-
-The owner can still believe its instance is valid long after voters have deleted it.
-
-Similarly:
-
-```text
-Voter A: minQuorum = 3
-Voter B: minQuorum = 1
-```
-
-The weaker voter can perform a deletion the stronger voter considers unacceptable.
-
-The documentation says nodes should use the same configuration, which is reasonable during early development.
-
-For production, I would consider persistent group metadata:
-
-```text
-ephemra_group_config
-    protocol_version
-    expiry_threshold_ms
-    minimum_quorum
-    quorum_policy
-    ...
-```
-
-Not every setting needs to be shared. Heartbeat intervals and retry delays can reasonably differ within compatible bounds.
-
-But safety-related settings should either be validated or negotiated explicitly.
-
-This also matters during rolling upgrades.
-
----
-
-## EPH-13. Shutdown can miss a child Flow
-
-**Severity: Low-medium**
-
-**Location:** `flow/NodeRuntime.java:232-239`, `flow/HeartbeatFlow.java:81`
-
-The node's `close()` takes a snapshot of the currently registered Flow futures.
-
-```java
-CompletableFuture.allOf(flows.toArray(new CompletableFuture<?>[0]))
-```
-
-The sweep Flow is registered asynchronously from the heartbeat Flow's `START` step.
-
-An immediate:
-
-```java
-EphemeralNode node = builder.voting(true).start();
-node.close();
-```
-
-can race with the registration of the sweep.
-
-The close future may therefore fail to include the sweep in its wait set, unless Flower independently guarantees that the parent's completion awaits all such child Flows.
-
-The close signal should still eventually stop the child, but the advertised completion semantics deserve a stronger lifecycle barrier.
-
-I would add a dedicated immediate-start-and-close regression scenario.
-
----
-
-## EPH-19. The Galera membership test can pass for the wrong reason
-
-**Severity: Medium (test confidence).** `mysql/MySqlEphemraStoreIT.java:796–892`.
-
-`onGaleraConcurrentMembershipChangesConflictAndSettle` checks that the two attempts did not
-**both** commit, then retries missing changes. This allows zero initial winners. In the replacement
-race, `succeeded()` also treats every `ExecutionException` as a losing insert. A transient client
-failure followed by a successful retry can satisfy the final assertions without demonstrating
-that the shared entity write caused a certification conflict.
-
-**Recommendation:** Separate convergence from conflict verification. Keep the final assertions
-on both members. In the controlled two-writer case, verify that both reached the barrier, record
-the actual database outcomes before retrying, and require the expected winner and conflict.
-Do not classify a timeout or an unrelated SQL error as certification. Since `delete()` maps
-several outcomes to `false`, capture the cause at the store boundary in the test.
-
----
-
-## EPH-20. Sweep health can report a negative age
-
-**Severity: Low (diagnostics).** `flow/NodeRuntime.java:265`, `flow/SweepTicks.java:87,110–115`.
-
-`sweepHealth()` samples the clock before entering the synchronized `snapshot()` method. A
-concurrent sweep can publish a newer snapshot or tick timestamp in between. Subtracting that
-timestamp from the earlier sample returns a negative `Duration`. This affects monitoring,
-not the expiry decision.
-
-Sample the clock while holding the same lock as the timestamps, or clamp both ages to zero.
-Test a health read paused after sampling while the sweep records a later completion.
+Voters can inspect each instance's configuration through `lastSeenConfigs()`. Operators
+still need to check that expiry thresholds and quorum settings agree across the group.
+Automatic compatibility checks remain deferred to phase 3.
 
 ---
 
@@ -438,10 +319,12 @@ Alternatively, derive online status directly from the existence of nodes instead
 
 ### 4.2. Real multi-primary testing
 
-Before release, run `onGaleraConcurrentMembershipChangesConflictAndSettle` against two distinct
-Galera members. The recorded run skipped it because `EPHEMRA_GALERA_HOST_2` was unset.
-Verify the endpoints resolve to distinct members and distinguish conflicts from other failures
-as described in EPH-19. A matched `fence()` update is not proof of a committed acquisition.
+`onGaleraConcurrentMembershipChangesConflictAndSettle` passed on two distinct MariaDB 11.8.9
+Galera members. Both races produced a brute-force abort on the expected losing member.
+The test also accepts a certification failure. It checks both members before and after retry.
+
+Fencing still needs separate verification. A matched `fence()` update alone cannot prove
+that the acquisition committed.
 
 The following distinction matters:
 
@@ -458,7 +341,7 @@ Two connections to Galera member B
 
 The first exercises largely local locking behavior.
 
-The second exercises Galera certification behavior.
+The second exercises conflict handling across Galera members.
 
 Before calling Ephemra production-ready for Galera, I would want dedicated tests with connections pinned to different members.
 
@@ -467,7 +350,6 @@ Particularly:
 - Concurrent deletes on different members.
 - Heartbeat versus delete on different members.
 - Mark insertion versus voter deletion.
-- Concurrent deletion of multiple instances belonging to one entity.
 - Certification failure after a successful hook invocation.
 - Delayed replication application.
 - Member departure and rejoin.
@@ -1073,20 +955,8 @@ The original review recorded these test results:
 | `MySqlTablesTest` | 4 | 0 |
 | **Total** | **52** | **0** |
 
-**Latest available XML reports:** 88 tests across nine suites, **87 passed, one skipped,
-zero failures or errors**. These are recorded results, not a fresh execution. Java and Gradle
-weren't available in this environment.
-
-| Coverage | Passed | Skipped |
-|---|---:|---:|
-| Distributed simulations | 46 | 0 |
-| MySQL store integration | 20 | 1 |
-| Instance, observation and runtime lifecycle | 11 | 0 |
-| Configuration, Flower, diagrams and table names | 10 | 0 |
-
-The skipped case is the two-member Galera membership race in section 4.2. The simulations
-cover late results, terminal failure, close before publication and degraded voting. They
-complement rather than replace concurrent JVM and multi-primary database tests.
+The follow-up run passed **all 110 tests across 12 suites**, including 25 database
+integration tests on a two-member Galera cluster. No tests were skipped.
 
 ## The simulation framework is particularly good
 
@@ -1132,15 +1002,11 @@ That's a strong foundation.
 
 | Priority | Suggested test |
 |---|---|
-| P0 | `galeraMembershipRaceRejectsNonConflictFailures` |
-| P1 | `concurrentSweepHealthAgesAreNonNegative` |
 | P0 | `galeraConcurrentFenceAndDeleteLeaveNoOrphanClaim` |
 | P1 | `oneEarlySchedulerTickPreservesOwnerLossOrderingWithDefaultMargin` |
 | P0 | `pausedVoterCannotDeleteBeforeProcessingItsOwnLoss` |
 | P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
-| P1 | `immediateCloseAfterStartWaitsForAllFlows` |
-| P1 | `differentExpiryConfigurationsAreRejected` |
 | P1 | `manySimultaneousFailuresEventuallyConverge` |
 
 I would also add randomized simulation with reproducible seeds.
@@ -1354,7 +1220,8 @@ I would do these before adding new features.
 1. Extend public sweep diagnostics with lifecycle state and effective quorum.
 2. Metrics integration points.
 3. Group-level configuration.
-4. Configuration compatibility checks.
+4. Decide whether to enforce configuration compatibility. If mismatched expiry thresholds
+   should block startup, add `differentExpiryConfigurationsAreRejected`.
 5. Measure shared-pool pressure with per-Flow limits and slow insert hooks.
 6. Measured mass-expiration performance.
 7. Deployment and configuration guidance.
