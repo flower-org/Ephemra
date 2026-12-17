@@ -2,6 +2,7 @@ package com.flower.ephemra.flow;
 
 import com.flower.ephemra.SweepHealth;
 import java.time.Duration;
+import java.util.function.LongSupplier;
 
 /**
  * The outcomes of a voting node's sweep ticks, for {@link SweepHealth}. Written by the node's ExpirySweepFlow,
@@ -107,7 +108,12 @@ final class SweepTicks {
     inTick = false;
   }
 
-  synchronized SweepHealth snapshot(long now, boolean votingNow) {
+  /**
+   * Samples the clock under this lock: a sample taken before it could precede a timestamp a concurrent tick records,
+   * and report a negative age.
+   */
+  synchronized SweepHealth snapshot(LongSupplier nanoTime, boolean votingNow) {
+    long now = nanoTime.getAsLong();
     return new SweepHealth(
         votingNow,
         Duration.ofNanos(now - lastSnapshotNanos),

@@ -271,7 +271,7 @@ public final class NodeRuntime implements EphemeralNode {
 
   @Override
   public SweepHealth sweepHealth() {
-    return sweepTicks.snapshot(nanoTime(), votingNow);
+    return sweepTicks.snapshot(nanoTime, votingNow);
   }
 
   // ---------------------------------------------------------------- diagnostics
