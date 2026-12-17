@@ -120,6 +120,10 @@ leadership.close();
 
 ## Owner entities
 
+**Ephemra doesn't create owner entities, and doesn't serialize membership changes for you.** If you store a
+membership status, your hooks must handle a missing owner, and both the insert and delete hooks must write the same
+owner row; see below.
+
 `ephemeral_entity` is the base table your entities extend, and has only their id. Your application creates and
 retires entities; Ephemra only reads and writes nodes and marks. Your state goes in a table of your own, keyed by
 the same id:
