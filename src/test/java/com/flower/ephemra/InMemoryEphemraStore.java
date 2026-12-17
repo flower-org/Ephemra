@@ -17,7 +17,8 @@ import java.util.concurrent.CompletionException;
 
 /**
  * In-memory {@link EphemraStore} with the same conditional and transactional semantics as
- * {@link com.flower.ephemra.mysql.MySqlEphemraStore}. Thread-safe so nodes on different Flower engines can share it.
+ * {@link com.flower.ephemra.mysql.MySqlEphemraStore}, except that commit failures are not modeled (see {@link Tx}).
+ * Thread-safe so nodes on different Flower engines can share it.
  */
 final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx> {
   static final class NodeRow {
@@ -38,14 +39,18 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   }
 
   /**
-   * What hooks write the application's state through. Like a database transaction, its writes take effect
-   * atomically with the node change if the hook succeeds, and not at all otherwise. The store keeps no application
-   * state itself, entities included.
+   * What hooks write the application's state through. Like a database transaction, its writes take effect with the
+   * node change if the hook succeeds, and not at all otherwise. The store keeps no application state itself, entities
+   * included.
+   *
+   * <p>Commit failures are not modeled: staged writes run after the node change, one by one, with nothing to roll
+   * back to. So they must not throw, e.g. plain map updates; a hook's checks that can fail belong in the hook itself,
+   * before it returns. A simulation that needs commit failures needs transactional state instead.
    */
   static final class Tx {
     private final List<Runnable> writes = new ArrayList<>();
 
-    /** Applies {@code write} when the transaction commits. */
+    /** Applies {@code write} when the transaction commits; it must not throw (see {@link Tx}). */
     synchronized void write(Runnable write) {
       writes.add(write);
     }
