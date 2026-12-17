@@ -30,6 +30,7 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
+import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
@@ -37,6 +38,8 @@ import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -44,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -404,8 +408,8 @@ public class MySqlEphemraStoreIT {
   /**
    * Concurrent deletes of one node, all through one server or Galera member. Exactly one commits, and so do its hook's
    * changes. That the hook runs once holds only here, where the row lock serializes the deletes: across Galera
-   * members, each can run its hook before certification rolls all but one back, as hooks in
-   * {@link #onGaleraConcurrentMembershipChangesConflictAndSettle} run in transactions that certification aborts.
+   * members, each can run its hook before a Galera conflict rolls all but one back, as hooks in
+   * {@link #onGaleraConcurrentMembershipChangesConflictAndSettle} run in transactions that Galera aborts.
    */
   @Test
   void concurrentDeletesHaveExactlyOneWinner() throws Exception {
@@ -937,9 +941,15 @@ public class MySqlEphemraStoreIT {
 
   /**
    * On Galera, with connections pinned to two members (EPHEMRA_MYSQL_HOST, and EPHEMRA_GALERA_HOST_2 /
-   * EPHEMRA_GALERA_PORT_2; skipped without them): both hooks check for the sibling before either transaction commits.
-   * Both hooks write the entity's row, so certification lets only one commit; the other is retried, as a voter
-   * retries a delete on its next tick and a node retries a failed insert, and the status settles to match the rows.
+   * EPHEMRA_GALERA_PORT_2; skipped without them): both hooks check for the sibling before either transaction commits,
+   * and both write the entity's row. The first to proceed commits; the second proceeds only after it, so Galera must
+   * roll it back, and the test requires exactly that: a timeout or any other error fails it. Which mechanism does is
+   * timing: the winner's applier usually brute-force aborts the loser before it reaches certification; otherwise
+   * certification fails it at commit. Either counts, and the test checks that one of the two counters rose on the
+   * losing member. Then the loser is retried, as a voter retries a delete on its next tick and a node retries a
+   * failed insert, and the status settles to match the rows on both members.
+   *
+   * <p>Assumes the test cluster runs no other conflicting workload: one would also raise those counters.
    */
   @Test
   void onGaleraConcurrentMembershipChangesConflictAndSettle() throws Exception {
@@ -950,68 +960,169 @@ public class MySqlEphemraStoreIT {
     Pool member2 = causalPool(host2, env("EPHEMRA_GALERA_PORT_2", env("EPHEMRA_MYSQL_PORT", "3306")));
     try {
       MySqlEphemraStore on1 = new MySqlEphemraStore(member1, MySqlTables.DEFAULT);
-      MySqlEphemraStore on2 = new MySqlEphemraStore(member2, MySqlTables.DEFAULT);
       createWorker("E");
       await(on1.insertNode(new InsertedNode("B", "V", true), T0, StoreInsertHook.none()));
       assertCausalReads();
 
-      // The last two nodes, deleted on different members
+      // The last two nodes, deleted on different members: a1's delete commits first, a2's after it
       await(on1.insertNode(new InsertedNode("a1", "E", false), T0, ONLINE_IF_OWNED));
       await(on1.insertNode(new InsertedNode("a2", "E", false), T0, ONLINE_IF_OWNED));
       await(upsertMarks(on1, List.of(new NodeMark("a1", "B", 0, 5000, T0), new NodeMark("a2", "B", 0, 5000, T0))));
+      RecordingStore first = new RecordingStore(member1);
+      RecordingStore second = new RecordingStore(member2);
       CompletableFuture<Void> checked1 = new CompletableFuture<>();
       CompletableFuture<Void> checked2 = new CompletableFuture<>();
       CompletableFuture<Void> bothChecked = CompletableFuture.allOf(checked1, checked2);
+      long conflictsBefore = galeraConflicts(member2);
       CompletableFuture<Boolean> delete1 =
-          on1.delete(request(record("a1"), List.of("B"), 1), offlineIfLastAfter(checked1, bothChecked));
+          first.store.delete(request(record("a1"), List.of("B"), 1), offlineIfLastAfter(checked1, bothChecked));
+      // Proceeds once the first committed; if it failed, so does this one's hook, and the test
       CompletableFuture<Boolean> delete2 =
-          on2.delete(request(record("a2"), List.of("B"), 1), offlineIfLastAfter(checked2, bothChecked));
-      boolean committed1 = await(delete1);
-      boolean committed2 = await(delete2);
+          second.store.delete(
+              request(record("a2"), List.of("B"), 1),
+              offlineIfLastAfter(checked2, CompletableFuture.allOf(bothChecked, delete1)));
+      boolean committed1 = committed(delete1, first);
+      boolean committed2 = committed(delete2, second);
       assertCausalReads();
       assertTrue(bothChecked.isDone(), "both hooks saw the sibling before either committed");
-      assertFalse(committed1 && committed2, "certification lets only one of them commit");
-      for (String nodeId : List.of("a1", "a2")) {
-        if (!nodesOf(member1, "E").contains(nodeId)) {
-          continue;
-        }
-        assertTrue(await(on1.delete(request(record(nodeId), List.of("B"), 1), OFFLINE_IF_LAST)));
-      }
+      assertTrue(committed1, "the first delete commits");
+      assertFalse(committed2, "Galera rolls back the second");
+      assertGaleraConflictCounted(member2, conflictsBefore);
+      assertEquals(List.of("a2"), nodesOf(member1, "E"));
+      assertEquals(List.of("a2"), nodesOf(member2, "E"));
+      assertTrue(await(on1.delete(request(record("a2"), List.of("B"), 1), OFFLINE_IF_LAST)));
       assertSettled(member1, "E", "OFFLINE", List.of());
       assertSettled(member2, "E", "OFFLINE", List.of());
 
-      // A replacement inserted on one member, racing the last node's delete on the other
+      // A replacement inserted on one member, racing the last node's delete on the other: the replacement commits
+      // first, the delete after it
       await(on1.insertNode(new InsertedNode("a3", "E", false), T0, ONLINE_IF_OWNED));
       await(upsertMarks(on1, List.of(new NodeMark("a3", "B", 0, 5000, T0))));
+      RecordingStore inserter = new RecordingStore(member2);
+      RecordingStore deleter = new RecordingStore(member1);
       CompletableFuture<Void> deleteChecked = new CompletableFuture<>();
       CompletableFuture<Void> insertDone = new CompletableFuture<>();
       CompletableFuture<Void> both = CompletableFuture.allOf(deleteChecked, insertDone);
-      CompletableFuture<Boolean> lastDelete =
-          on1.delete(request(record("a3"), List.of("B"), 1), offlineIfLastAfter(deleteChecked, both));
+      long deleterConflictsBefore = galeraConflicts(member1);
       CompletableFuture<Void> replacement =
-          on2.insertNode(
+          inserter.store.insertNode(
               new InsertedNode("a4", "E", false),
               T0,
               (tx, node) ->
                   ONLINE_IF_OWNED.onInsert(tx, node)
                       .thenRun(() -> insertDone.complete(null))
                       .thenCompose(v -> both.orTimeout(10, TimeUnit.SECONDS)));
-      boolean deleted = await(lastDelete);
-      boolean replaced = succeeded(replacement);
+      CompletableFuture<Boolean> lastDelete =
+          deleter.store.delete(
+              request(record("a3"), List.of("B"), 1),
+              offlineIfLastAfter(deleteChecked, CompletableFuture.allOf(both, replacement)));
+      boolean replaced = committed(replacement, inserter);
+      boolean deleted = committed(lastDelete, deleter);
       assertCausalReads();
-      assertFalse(deleted && replaced, "certification lets only one of them commit");
-      if (!replaced) {
-        await(on2.insertNode(new InsertedNode("a4", "E", false), T0, ONLINE_IF_OWNED));
-      }
-      if (!deleted) {
-        assertTrue(await(on1.delete(request(record("a3"), List.of("B"), 1), OFFLINE_IF_LAST)));
-      }
+      assertTrue(both.isDone(), "the delete's hook found no sibling before the replacement committed");
+      assertTrue(replaced, "the replacement commits");
+      assertFalse(deleted, "Galera rolls back the delete");
+      assertGaleraConflictCounted(member1, deleterConflictsBefore);
+      assertEquals(List.of("a3", "a4"), nodesOf(member1, "E"));
+      assertEquals(List.of("a3", "a4"), nodesOf(member2, "E"));
+      assertTrue(await(on1.delete(request(record("a3"), List.of("B"), 1), OFFLINE_IF_LAST)));
       assertSettled(member1, "E", "ONLINE", List.of("a4"));
       assertSettled(member2, "E", "ONLINE", List.of("a4"));
     } finally {
       await(member1.close());
       await(member2.close());
     }
+  }
+
+  /**
+   * A store on one member that records why its transactions failed, for {@link #committed}: {@code delete()} reports
+   * a conflict and a node that doesn't qualify alike, as {@code false}. Its pool forwards to the member's.
+   */
+  private static final class RecordingStore {
+    final List<Throwable> failures = new CopyOnWriteArrayList<>();
+    final MySqlEphemraStore store;
+
+    RecordingStore(Pool member) {
+      Pool recording =
+          (Pool)
+              Proxy.newProxyInstance(
+                  Pool.class.getClassLoader(),
+                  new Class<?>[] {Pool.class},
+                  (proxy, method, args) -> {
+                    Object result;
+                    try {
+                      result = method.invoke(member, args);
+                    } catch (InvocationTargetException e) {
+                      throw e.getCause();
+                    }
+                    // andThen: recorded before the store's recovery sees the failure, unlike onFailure
+                    return method.getName().equals("withTransaction") && result instanceof Future
+                        ? ((Future<?>) result)
+                            .andThen(
+                                ar -> {
+                                  if (ar.failed()) {
+                                    failures.add(ar.cause());
+                                  }
+                                })
+                        : result;
+                  });
+      store = new MySqlEphemraStore(recording, MySqlTables.DEFAULT);
+    }
+  }
+
+  /**
+   * Whether a racing attempt committed. One that didn't must have lost to a Galera conflict; a timeout,
+   * another error, or a delete that didn't qualify fails the test.
+   */
+  private static boolean committed(CompletableFuture<?> attempt, RecordingStore on) throws Exception {
+    Object result;
+    try {
+      result = await(attempt);
+    } catch (ExecutionException e) {
+      assertGaleraConflict(e.getCause());
+      return false;
+    }
+    if (Boolean.FALSE.equals(result)) {
+      assertEquals(1, on.failures.size(), () -> "the transaction failed once: " + on.failures);
+      assertGaleraConflict(on.failures.get(0));
+      return false;
+    }
+    assertEquals(List.of(), on.failures, "the transaction committed");
+    return true;
+  }
+
+  /** Error 1213: how Galera reports both a certification failure and a brute-force abort. */
+  private static void assertGaleraConflict(Throwable error) {
+    Throwable cause = error;
+    while (cause instanceof CompletionException && cause.getCause() != null) {
+      cause = cause.getCause();
+    }
+    assertTrue(
+        cause instanceof MySQLException
+            && ((MySQLException) cause).getErrorCode() == MySqlEphemraStore.ER_LOCK_DEADLOCK,
+        () -> "not a Galera conflict: " + error);
+  }
+
+  /** Conflicts that rolled back local transactions on {@code member}: certification failures and brute-force aborts. */
+  private static long galeraConflicts(Pool member) throws Exception {
+    long conflicts = 0;
+    for (Row row :
+        await(
+            member
+                .query(
+                    "SHOW GLOBAL STATUS WHERE Variable_name IN ('wsrep_local_cert_failures', 'wsrep_local_bf_aborts')")
+                .execute())) {
+      conflicts += Long.parseLong(row.getString(1));
+    }
+    return conflicts;
+  }
+
+  /** The race's loser lost to Galera on {@code member}: one of its conflict counters rose. */
+  private static void assertGaleraConflictCounted(Pool member, long conflictsBefore) throws Exception {
+    long conflicts = galeraConflicts(member);
+    assertTrue(
+        conflicts > conflictsBefore,
+        () -> "no certification failure or brute-force abort counted on the losing member: " + conflicts);
   }
 
   /**
@@ -1041,15 +1152,6 @@ public class MySqlEphemraStoreIT {
                                   ? setStatus(tx, node.ownerEntityId(), "OFFLINE")
                                   : CompletableFuture.completedFuture(null));
                 });
-  }
-
-  private static boolean succeeded(CompletableFuture<?> future) throws Exception {
-    try {
-      await(future);
-      return true;
-    } catch (ExecutionException e) {
-      return false;
-    }
   }
 
   /** The entity's status matches its rows, read with causal reads on one member (see {@link #causalPool}). */
