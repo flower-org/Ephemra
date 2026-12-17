@@ -53,6 +53,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -95,10 +96,10 @@ public class MySqlEphemraStoreIT {
    */
   private static final String WORKERS = "ephemra_it_worker";
   /**
-   * MariaDB's {@code innodb_snapshot_isolation}: a delete hook's first write to a row changed since the delete locked
-   * its node then fails with {@code ER_CHECKREAD}, and the delete is retried.
+   * Whether the database's transactions take gap locks: under {@code REPEATABLE READ} and {@code SERIALIZABLE}, not
+   * under {@code READ COMMITTED}. A delete hook's locking check then also locks the gaps between the entity's nodes.
    */
-  private static boolean snapshotIsolation;
+  private static boolean gapLocks;
 
   @BeforeAll
   static void setUp() throws Exception {
@@ -150,8 +151,12 @@ public class MySqlEphemraStoreIT {
             + " (ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY, status VARCHAR(32) NULL, "
             + "membership_version BIGINT NOT NULL DEFAULT 0, "
             + "FOREIGN KEY (ephemeral_entity_id) REFERENCES ephemeral_entity (ephemeral_entity_id)) ENGINE = InnoDB");
-    RowSet<Row> isolation = await(pool.query("SHOW VARIABLES LIKE 'innodb_snapshot_isolation'").execute());
-    snapshotIsolation = isolation.size() == 1 && "ON".equalsIgnoreCase(isolation.iterator().next().getString(1));
+    // transaction_isolation on MySQL 8 and MariaDB 11.1+; tx_isolation on earlier MariaDB
+    RowSet<Row> level =
+        await(
+            pool.query("SHOW VARIABLES WHERE Variable_name IN ('transaction_isolation', 'tx_isolation')").execute());
+    String levelName = level.iterator().next().getString(1);
+    gapLocks = levelName.equals("REPEATABLE-READ") || levelName.equals("SERIALIZABLE");
   }
 
   @AfterAll
@@ -839,27 +844,39 @@ public class MySqlEphemraStoreIT {
     EphemeralNodeRecord a2 = record("a2");
     CompletableFuture<Void> gate = new CompletableFuture<>();
     CompletableFuture<Void> checked = new CompletableFuture<>();
+    CompletableFuture<Long> bumping = new CompletableFuture<>();
     CompletableFuture<Void> bumped = new CompletableFuture<>();
+
+    RecordingStore firstStore = new RecordingStore(pool);
+    RecordingStore secondStore = new RecordingStore(pool);
 
     // The first delete's hook has checked for a sibling (a2 is there), and holds its transaction open
     CompletableFuture<Boolean> first =
-        store.delete(
+        firstStore.store.delete(
             request(a1, List.of("B"), 1),
             (tx, node) ->
                 OFFLINE_IF_LAST.onDelete(tx, node).thenRun(() -> checked.complete(null)).thenCompose(v -> gate));
     await(checked);
-    CompletableFuture<Boolean> second = store.delete(request(a2, List.of("B"), 1), signalingBump(bumped));
+    CompletableFuture<Boolean> second =
+        secondStore.store.delete(request(a2, List.of("B"), 1), signalingBump(bumping, bumped));
     try {
-      Thread.sleep(500);
-      assertFalse(bumped.isDone(), "the second delete's hook waits for the entity row before it checks");
+      assertWaitsAt(
+          await(bumping),
+          "UPDATE " + WORKERS + " SET membership_version",
+          "the second delete waits for the entity row");
+      assertFalse(bumped.isDone(), "before it checks");
     } finally {
       gate.complete(null);
     }
-    assertTrue(await(first));
-    assertEquals(!snapshotIsolation, await(second), "with snapshot isolation, the second conflicts");
-    if (snapshotIsolation) {
-      // Rolled back whole, and retried, as on a voter's next tick
-      assertEquals(List.of("a2"), nodesOf("E"));
+    // Each commits, or loses to a conflict, depending on the isolation level and innodb_snapshot_isolation; one that
+    // lost was rolled back whole, and is retried, as on a voter's next tick
+    boolean firstCommitted = committed(first, firstStore, MySqlEphemraStoreIT::assertRetryableConflict);
+    boolean secondCommitted = committed(second, secondStore, MySqlEphemraStoreIT::assertRetryableConflict);
+    assertTrue(firstCommitted || secondCommitted, "at least one racing transaction commits");
+    if (!firstCommitted) {
+      assertTrue(await(store.delete(request(a1, List.of("B"), 1), OFFLINE_IF_LAST)));
+    }
+    if (!secondCommitted) {
       assertTrue(await(store.delete(request(a2, List.of("B"), 1), OFFLINE_IF_LAST)));
     }
     assertEquals("OFFLINE", entityStatus("E"));
@@ -878,26 +895,44 @@ public class MySqlEphemraStoreIT {
     CompletableFuture<Void> checked = new CompletableFuture<>();
     CompletableFuture<Void> written = new CompletableFuture<>();
 
+    RecordingStore deleter = new RecordingStore(pool);
+    RecordingStore inserter = new RecordingStore(pool);
+
     // The last node's delete has found no sibling, set OFFLINE, and holds its transaction open
     CompletableFuture<Boolean> delete =
-        store.delete(
+        deleter.store.delete(
             request(a1, List.of("B"), 1),
             (tx, node) ->
                 OFFLINE_IF_LAST.onDelete(tx, node).thenRun(() -> checked.complete(null)).thenCompose(v -> gate));
     await(checked);
     CompletableFuture<Void> replacement =
-        store.insertNode(
+        inserter.store.insertNode(
             inserted("a2", "E", false),
             T0,
             (tx, node) -> ONLINE_IF_OWNED.onInsert(tx, node).thenRun(() -> written.complete(null)));
     try {
-      Thread.sleep(500);
-      assertFalse(written.isDone(), "the insert waits for the delete");
+      // With gap locks, the delete's check also locked the gaps between the entity's nodes: the insert waits at its
+      // node row, before it reaches the entity row. Without them, and on Galera, which doesn't replicate them, the
+      // entity row serializes the two; see onGaleraConcurrentMembershipChangesConflictAndSettle
+      assertWaitsAt(
+          null,
+          gapLocks ? "INSERT INTO `ephemeral_node`" : "UPDATE " + WORKERS + " SET status = 'ONLINE'",
+          "the insert waits for the delete");
+      assertFalse(written.isDone(), "before its hook");
     } finally {
       gate.complete(null);
     }
-    assertTrue(await(delete));
-    await(replacement);
+    // Each commits, or loses to a conflict, and is retried: the delete on a voter's next tick, the insert as the
+    // node's next attempt
+    boolean deleted = committed(delete, deleter, MySqlEphemraStoreIT::assertRetryableConflict);
+    boolean replaced = committed(replacement, inserter, MySqlEphemraStoreIT::assertRetryableConflict);
+    assertTrue(deleted || replaced, "at least one racing transaction commits");
+    if (!deleted) {
+      assertTrue(await(store.delete(request(a1, List.of("B"), 1), OFFLINE_IF_LAST)));
+    }
+    if (!replaced) {
+      await(store.insertNode(inserted("a2", "E", false), T0, ONLINE_IF_OWNED));
+    }
     assertEquals("ONLINE", entityStatus("E"));
     assertEquals(List.of("a2"), nodesOf("E"));
   }
@@ -911,38 +946,94 @@ public class MySqlEphemraStoreIT {
     EphemeralNodeRecord a1 = record("a1");
     CompletableFuture<Void> gate = new CompletableFuture<>();
     CompletableFuture<Void> inserted = new CompletableFuture<>();
+    CompletableFuture<Long> bumping = new CompletableFuture<>();
     CompletableFuture<Void> bumped = new CompletableFuture<>();
+
+    RecordingStore inserter = new RecordingStore(pool);
+    RecordingStore deleter = new RecordingStore(pool);
 
     // The replacement is inserted, ONLINE, and holds its transaction open
     CompletableFuture<Void> replacement =
-        store.insertNode(
+        inserter.store.insertNode(
             inserted("a2", "E", false),
             T0,
             (tx, node) ->
                 ONLINE_IF_OWNED.onInsert(tx, node).thenRun(() -> inserted.complete(null)).thenCompose(v -> gate));
     await(inserted);
-    CompletableFuture<Boolean> delete = store.delete(request(a1, List.of("B"), 1), signalingBump(bumped));
+    CompletableFuture<Boolean> delete =
+        deleter.store.delete(request(a1, List.of("B"), 1), signalingBump(bumping, bumped));
     try {
-      Thread.sleep(500);
-      assertFalse(bumped.isDone(), "the delete's hook waits for the entity row before it checks");
+      assertWaitsAt(
+          await(bumping), "UPDATE " + WORKERS + " SET membership_version", "the delete waits for the entity row");
+      assertFalse(bumped.isDone(), "before it checks");
     } finally {
       gate.complete(null);
     }
-    await(replacement);
-    assertEquals(!snapshotIsolation, await(delete), "with snapshot isolation, the delete conflicts");
-    if (snapshotIsolation) {
+    // Each commits, or loses to a conflict, and is retried
+    boolean replaced = committed(replacement, inserter, MySqlEphemraStoreIT::assertRetryableConflict);
+    boolean deleted = committed(delete, deleter, MySqlEphemraStoreIT::assertRetryableConflict);
+    assertTrue(deleted || replaced, "at least one racing transaction commits");
+    if (!replaced) {
+      await(store.insertNode(inserted("a2", "E", false), T0, ONLINE_IF_OWNED));
+    }
+    if (!deleted) {
       assertTrue(await(store.delete(request(a1, List.of("B"), 1), OFFLINE_IF_LAST)));
     }
     assertEquals("ONLINE", entityStatus("E"), "the delete saw the replacement");
     assertEquals(List.of("a2"), nodesOf("E"));
   }
 
-  /** {@link #OFFLINE_IF_LAST}, signaling {@code bumped} once its write of the entity row is done. */
-  private static StoreDeleteHook<SqlConnection> signalingBump(CompletableFuture<Void> bumped) {
+  /**
+   * {@link #OFFLINE_IF_LAST}, completing {@code bumping} with its connection's id right before its write of the
+   * entity row, and {@code bumped} once that's done.
+   */
+  private static StoreDeleteHook<SqlConnection> signalingBump(
+      CompletableFuture<Long> bumping, CompletableFuture<Void> bumped) {
     return (tx, node) ->
-        bumpMembership(tx, node.ownerEntityId())
+        tx.query("SELECT CONNECTION_ID()")
+            .execute()
+            .toCompletionStage()
+            .toCompletableFuture()
+            .thenAccept(rows -> bumping.complete(rows.iterator().next().getLong(0)))
+            .thenCompose(v -> bumpMembership(tx, node.ownerEntityId()))
             .thenRun(() -> bumped.complete(null))
             .thenCompose(v -> setStatusIfNoOtherNode(tx, node.ownerEntityId(), node.nodeId(), "OFFLINE"));
+  }
+
+  /**
+   * Waits until a transaction of the test database waits for a row lock, and asserts the statement it waits at
+   * starts with {@code statement}: proof that a competing transaction reached a conflicting statement, rather than
+   * not having run yet, and of which lock it waits for. {@code threadId}: the waiting connection's, if known.
+   *
+   * <p>Reads {@code information_schema.INNODB_TRX}, as on MySQL and MariaDB, which needs the PROCESS privilege.
+   * MariaDB refreshes it only after 100 ms without a read, so it's read every 200 ms: polled faster, it can stay
+   * stale.
+   */
+  private static void assertWaitsAt(@Nullable Long threadId, String statement, String message) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (true) {
+      Thread.sleep(200);
+      List<String> waiting = new ArrayList<>();
+      for (Row row :
+          await(
+              pool.preparedQuery(
+                      "SELECT t.trx_query FROM information_schema.INNODB_TRX t "
+                          + "JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id "
+                          + "WHERE t.trx_state = 'LOCK WAIT' AND p.DB = DATABASE() "
+                          + "AND (? IS NULL OR t.trx_mysql_thread_id = ?)")
+                  .execute(Tuple.of(threadId, threadId)))) {
+        waiting.add(row.getString(0));
+      }
+      if (!waiting.isEmpty()) {
+        assertEquals(1, waiting.size(), () -> "one transaction waits: " + waiting);
+        String query = String.valueOf(waiting.get(0));
+        assertTrue(query.startsWith(statement), () -> message + ", at " + statement + "..., not at: " + query);
+        return;
+      }
+      if (System.nanoTime() - deadline > 0) {
+        fail(message + ": no transaction waits for a lock");
+      }
+    }
   }
 
   /**
@@ -989,8 +1080,8 @@ public class MySqlEphemraStoreIT {
           second.store.delete(
               request(record("a2"), List.of("B"), 1),
               offlineIfLastThenAwait(checked2, CompletableFuture.allOf(bothChecked, delete1)));
-      boolean committed1 = committed(delete1, first);
-      boolean committed2 = committed(delete2, second);
+      boolean committed1 = committed(delete1, first, MySqlEphemraStoreIT::assertGaleraConflict);
+      boolean committed2 = committed(delete2, second, MySqlEphemraStoreIT::assertGaleraConflict);
       assertCausalReads();
       assertTrue(bothChecked.isDone(), "both hooks saw the sibling before either committed");
       assertTrue(committed1, "the first delete commits");
@@ -1024,8 +1115,8 @@ public class MySqlEphemraStoreIT {
           deleter.store.delete(
               request(record("a3"), List.of("B"), 1),
               offlineIfLastThenAwait(deleteChecked, CompletableFuture.allOf(both, replacement)));
-      boolean replaced = committed(replacement, inserter);
-      boolean deleted = committed(lastDelete, deleter);
+      boolean replaced = committed(replacement, inserter, MySqlEphemraStoreIT::assertGaleraConflict);
+      boolean deleted = committed(lastDelete, deleter, MySqlEphemraStoreIT::assertGaleraConflict);
       assertCausalReads();
       assertTrue(both.isDone(), "the delete's hook found no sibling before the replacement committed");
       assertTrue(replaced, "the replacement commits");
@@ -1079,24 +1170,33 @@ public class MySqlEphemraStoreIT {
   }
 
   /**
-   * Whether a racing attempt committed. One that didn't must have lost to a Galera conflict; a timeout,
-   * another error, or a delete that didn't qualify fails the test.
+   * Whether a racing attempt committed. One that didn't must have lost to a conflict that {@code assertConflict}
+   * accepts; a timeout, another error, or a delete that didn't qualify fails the test.
    */
-  private static boolean committed(CompletableFuture<?> attempt, RecordingStore on) throws Exception {
+  private static boolean committed(
+      CompletableFuture<?> attempt, RecordingStore on, Consumer<Throwable> assertConflict) throws Exception {
     Object result;
     try {
       result = await(attempt);
     } catch (ExecutionException e) {
-      assertGaleraConflict(e.getCause());
+      assertConflict.accept(e.getCause());
       return false;
     }
     if (Boolean.FALSE.equals(result)) {
       assertEquals(1, on.failures.size(), () -> "the transaction failed once: " + on.failures);
-      assertGaleraConflict(on.failures.get(0));
+      assertConflict.accept(on.failures.get(0));
       return false;
     }
     assertEquals(List.of(), on.failures, "the transaction committed");
     return true;
+  }
+
+  /**
+   * A conflict the store retries ({@link MySqlEphemraStore#isConflict}): a deadlock or lock conflict
+   * ({@code ER_LOCK_DEADLOCK}), or a snapshot-isolation conflict ({@code ER_CHECKREAD}).
+   */
+  private static void assertRetryableConflict(Throwable error) {
+    assertTrue(MySqlEphemraStore.isConflict(error), () -> "not a retryable conflict: " + error);
   }
 
   /** Error 1213: how Galera reports both a certification failure and a brute-force abort. */

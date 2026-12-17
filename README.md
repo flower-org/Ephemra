@@ -214,4 +214,6 @@ EPHEMRA_MYSQL_HOST=127.0.0.1 EPHEMRA_MYSQL_DATABASE=ephemra_test EPHEMRA_MYSQL_U
 EPHEMRA_MYSQL_PASSWORD=... gradle :Ephemra:test
 ```
 
-`EPHEMRA_MYSQL_PORT` defaults to 3306.
+`EPHEMRA_MYSQL_PORT` defaults to 3306. The test user needs all privileges on the scratch database, and the global
+`PROCESS` privilege: the single-server race tests read `information_schema.INNODB_TRX` to see which statement a
+competing transaction waits at.
