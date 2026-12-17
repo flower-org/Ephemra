@@ -85,6 +85,8 @@ public class MySqlEphemraStoreIT {
   private static MySqlEphemraStore store;
   /** A second, independent group of ephemeral nodes in the same database. */
   private static final MySqlTables GROUP2 = MySqlTables.withPrefix("ephemra_it_g2_");
+  /** A group whose entity table is dropped: see {@link #theStoreNeverUsesTheEntityTable}. */
+  private static final MySqlTables NO_ENTITY = MySqlTables.withPrefix("ephemra_it_noentity_");
   private static MySqlEphemraStore store2;
   /** An application table referencing ephemeral nodes, with a foreign key that blocks deleting them. */
   private static final String REFERENCES = "ephemra_it_node_ref";
@@ -162,7 +164,17 @@ public class MySqlEphemraStoreIT {
   @AfterAll
   static void tearDown() throws Exception {
     if (vertx != null) {
-      for (String table : List.of(REFERENCES, CLAIMS, WORKERS, GROUP2.mark(), GROUP2.node(), GROUP2.entity())) {
+      for (String table :
+          List.of(
+              REFERENCES,
+              CLAIMS,
+              WORKERS,
+              GROUP2.mark(),
+              GROUP2.node(),
+              GROUP2.entity(),
+              NO_ENTITY.mark(),
+              NO_ENTITY.node(),
+              NO_ENTITY.entity())) {
         sql("DROP TABLE IF EXISTS " + table);
       }
       await(pool.close());
@@ -790,6 +802,49 @@ public class MySqlEphemraStoreIT {
         () -> await(store.insertNode(inserted("n1", "retired", false), T0, ONLINE_IF_OWNED)));
     assertEquals(List.of(), nodesOf("retired"), "the insert rolled back");
     assertEquals(List.of(), entityIds());
+  }
+
+  /**
+   * EPH-21: the store neither reads nor writes the entity table. With it dropped, every store operation works:
+   * establishing, heartbeating, reading snapshots, marking, fencing, the loss hook's transaction, deleting, and
+   * re-establishing.
+   */
+  @Test
+  void theStoreNeverUsesTheEntityTable() throws Exception {
+    for (String table : List.of(NO_ENTITY.mark(), NO_ENTITY.node(), NO_ENTITY.entity())) {
+      sql("DROP TABLE IF EXISTS " + table);
+    }
+    applySchema(NO_ENTITY);
+    sql("DROP TABLE " + NO_ENTITY.entity());
+    try {
+      MySqlEphemraStore noEntity = new MySqlEphemraStore(pool, NO_ENTITY);
+      await(noEntity.insertNode(inserted("B", "V", true), T0, StoreInsertHook.none()));
+      await(noEntity.insertNode(inserted("a1", "A", false), T0, StoreInsertHook.none()));
+      assertTrue(await(noEntity.heartbeat("a1", T0.plusSeconds(1))));
+      assertTrue(await(pool.<Boolean>withTransaction(tx -> vertxFuture(noEntity.fence(tx, "a1")))));
+      StoreLossHook<SqlConnection> noLossHook = (tx, node) -> CompletableFuture.completedFuture(null);
+      await(noEntity.runLossHook(new LostNode("a1", "A", false, LossReason.ABANDON), noLossHook));
+
+      assertTrue(await(upsertMarks(noEntity, List.of(new NodeMark("a1", "B", 1, 5000, T0)))).get(0));
+      EphemeralNodeRecord a1 =
+          await(noEntity.readEphemeralNodesSnapshot()).records().stream()
+              .filter(n -> n.nodeId().equals("a1"))
+              .findFirst()
+              .orElseThrow();
+      assertTrue(await(noEntity.delete(request(a1, List.of("B"), 1), StoreDeleteHook.none())));
+
+      await(noEntity.insertNode(inserted("a2", "A", false), T0, StoreInsertHook.none()));
+      assertEquals(
+          List.of("B", "a2"),
+          await(noEntity.readEphemeralNodesSnapshot()).records().stream()
+              .map(EphemeralNodeRecord::nodeId)
+              .sorted()
+              .toList());
+    } finally {
+      for (String table : List.of(NO_ENTITY.mark(), NO_ENTITY.node())) {
+        sql("DROP TABLE IF EXISTS " + table);
+      }
+    }
   }
 
   private static void waitForHeartbeat(String nodeId) throws Exception {
