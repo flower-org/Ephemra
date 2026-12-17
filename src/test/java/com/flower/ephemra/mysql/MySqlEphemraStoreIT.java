@@ -947,13 +947,14 @@ public class MySqlEphemraStoreIT {
 
   /**
    * On Galera, with connections pinned to two members (EPHEMRA_MYSQL_HOST, and EPHEMRA_GALERA_HOST_2 /
-   * EPHEMRA_GALERA_PORT_2; skipped without them): both hooks check for the sibling before either transaction commits,
-   * and both write the entity's row. The first to proceed commits; the second proceeds only after it, so Galera must
-   * roll it back, and the test requires exactly that: a timeout or any other error fails it. Which mechanism does is
-   * timing: the winner's applier usually brute-force aborts the loser before it reaches certification; otherwise
-   * certification fails it at commit. Either counts, and the test checks that one of the two counters rose on the
-   * losing member. Then the loser is retried, as a voter retries a delete on its next tick and a node retries a
-   * failed insert, and the status settles to match the rows on both members.
+   * EPHEMRA_GALERA_PORT_2; skipped without them): the README's hooks run in both transactions before either commits,
+   * {@link #OFFLINE_IF_LAST} in each delete and {@link #ONLINE_IF_OWNED} in the insert. Each writes the entity's row,
+   * and each delete checks for a sibling in its status {@code UPDATE}. The first to proceed commits; the second
+   * proceeds only after it, so Galera must roll it back, and the test requires exactly that: a timeout or any other
+   * error fails it. Which mechanism does is timing: the winner's applier usually brute-force aborts the loser before
+   * it reaches certification; otherwise certification fails it at commit. Either counts, and the test checks that
+   * one of the two counters rose on the losing member. Then the loser is retried, as a voter retries a delete on its
+   * next tick and a node retries a failed insert, and the status settles to match the rows on both members.
    *
    * <p>Assumes the test cluster runs no other conflicting workload: one would also raise those counters.
    */
@@ -981,12 +982,13 @@ public class MySqlEphemraStoreIT {
       CompletableFuture<Void> bothChecked = CompletableFuture.allOf(checked1, checked2);
       long conflictsBefore = galeraConflicts(member2);
       CompletableFuture<Boolean> delete1 =
-          first.store.delete(request(record("a1"), List.of("B"), 1), offlineIfLastAfter(checked1, bothChecked));
+          first.store.delete(
+              request(record("a1"), List.of("B"), 1), offlineIfLastThenAwait(checked1, bothChecked));
       // Proceeds once the first committed; if it failed, so does this one's hook, and the test
       CompletableFuture<Boolean> delete2 =
           second.store.delete(
               request(record("a2"), List.of("B"), 1),
-              offlineIfLastAfter(checked2, CompletableFuture.allOf(bothChecked, delete1)));
+              offlineIfLastThenAwait(checked2, CompletableFuture.allOf(bothChecked, delete1)));
       boolean committed1 = committed(delete1, first);
       boolean committed2 = committed(delete2, second);
       assertCausalReads();
@@ -1021,7 +1023,7 @@ public class MySqlEphemraStoreIT {
       CompletableFuture<Boolean> lastDelete =
           deleter.store.delete(
               request(record("a3"), List.of("B"), 1),
-              offlineIfLastAfter(deleteChecked, CompletableFuture.allOf(both, replacement)));
+              offlineIfLastThenAwait(deleteChecked, CompletableFuture.allOf(both, replacement)));
       boolean replaced = committed(replacement, inserter);
       boolean deleted = committed(lastDelete, deleter);
       assertCausalReads();
@@ -1132,32 +1134,16 @@ public class MySqlEphemraStoreIT {
   }
 
   /**
-   * A delete hook that writes the entity's row, checks for a sibling, signals {@code checked}, waits for
-   * {@code proceed}, then acts.
+   * The README's delete hook, {@link #OFFLINE_IF_LAST}, then a rendezvous before commit: it signals {@code checked}
+   * once it has written the entity's row and checked for a sibling in its status {@code UPDATE}, and waits for
+   * {@code proceed}.
    */
-  private static StoreDeleteHook<SqlConnection> offlineIfLastAfter(
+  private static StoreDeleteHook<SqlConnection> offlineIfLastThenAwait(
       CompletableFuture<Void> checked, CompletableFuture<Void> proceed) {
     return (tx, node) ->
-        bumpMembership(tx, node.ownerEntityId())
-            .thenCompose(
-                v ->
-                    tx.preparedQuery(
-                            "SELECT COUNT(*) FROM ephemeral_node WHERE owner_entity_id = ? AND ephemeral_node_id <> ?")
-                        .execute(Tuple.of(node.ownerEntityId(), node.nodeId()))
-                        .toCompletionStage()
-                        .toCompletableFuture())
-            .thenCompose(
-                rows -> {
-                  long siblings = rows.iterator().next().getLong(0);
-                  checked.complete(null);
-                  return proceed
-                      .orTimeout(10, TimeUnit.SECONDS)
-                      .thenCompose(
-                          v ->
-                              siblings == 0
-                                  ? setStatus(tx, node.ownerEntityId(), "OFFLINE")
-                                  : CompletableFuture.completedFuture(null));
-                });
+        OFFLINE_IF_LAST.onDelete(tx, node)
+            .thenRun(() -> checked.complete(null))
+            .thenCompose(v -> proceed.orTimeout(10, TimeUnit.SECONDS));
   }
 
   /** The entity's status matches its rows, read with causal reads on one member (see {@link #causalPool}). */
