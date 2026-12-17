@@ -172,6 +172,7 @@ public class ExpirySweepFlow {
       Throwable error = NodeRuntime.failure(reading);
       if (error == null) {
         node.sweepTicks.snapshotRead(node.nanoTime(), votesAs(node, voter));
+        node.seenConfigs(reading.getNow(null).records());
       } else {
         node.sweepTicks.readFailed();
       }

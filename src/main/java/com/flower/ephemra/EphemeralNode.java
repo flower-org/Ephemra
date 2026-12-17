@@ -1,6 +1,7 @@
 package com.flower.ephemra;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import javax.annotation.Nullable;
 
@@ -64,6 +65,13 @@ public interface EphemeralNode {
    * {@link SweepHealth}.
    */
   SweepHealth sweepHealth();
+
+  /**
+   * Voting nodes: the config of every instance in the last snapshot the sweep read, this node's own included, in
+   * the snapshot's order; empty before the first read, and for a non-voting node, which reads none. For visibility
+   * only: Ephemra assumes nodes of one store share a config, and neither compares nor enforces them.
+   */
+  List<NodeConfig> lastSeenConfigs();
 
   /**
    * Stops this node: if an instance is established, the listener is told it's {@link LossReason#CLOSED lost}. The

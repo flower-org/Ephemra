@@ -69,6 +69,7 @@ CREATE TABLE ephemeral_node (
   ephemeral_node_id  VARCHAR(64) NOT NULL PRIMARY KEY,
   owner_entity_id    VARCHAR(64) NOT NULL,
   voting             BOOLEAN     NOT NULL,          -- whether the node votes
+  config             TEXT        NULL,              -- the owner's EphemraConfig as JSON; for visibility only
   heartbeat_version  BIGINT      NOT NULL,          -- incremented by every heartbeat
   last_heartbeat_at  DATETIME(3) NOT NULL,          -- UTC, owner's reference time; diagnostics only
   fence_count        BIGINT      NOT NULL DEFAULT 0, -- incremented by fenced acquisitions (see Guarantees and fencing)
@@ -840,7 +841,14 @@ Failed attempts to establish an instance are retried after `H`, doubling up to `
 (`EphemraConfig.retryDelay`).
 
 Construction fails unless `safetyMargin < N` and `H < N - safetyMargin`; otherwise nodes would give up their
-instances between heartbeats. Config is per node; nodes of one store should use the same.
+instances between heartbeats. Config is per node; nodes of one store should use the same. Ephemra doesn't check
+that they do, but makes it visible: each instance's row stores its owner's config (`ephemeral_node.config`, as
+JSON), and a voting node's `lastSeenConfigs()` lists the configs of the instances its last snapshot read. A
+config that can't be read, e.g. from a writer that predates the column, or of an incompatible version, is `null`.
+
+The column was added after the first schema. `CREATE TABLE IF NOT EXISTS` doesn't add it to an existing table:
+upgrade one with `ALTER TABLE ephemeral_node ADD COLUMN config TEXT NULL AFTER voting` before starting nodes of
+this version, which write it. Nodes of earlier versions keep working against the upgraded table.
 
 Worst-case detection latency is about `N + T` plus the time to collect `Q` marks.
 

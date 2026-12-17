@@ -13,6 +13,10 @@ CREATE TABLE IF NOT EXISTS ephemeral_node (
   ephemeral_node_id  VARCHAR(64) NOT NULL PRIMARY KEY,
   owner_entity_id    VARCHAR(64) NOT NULL,
   voting             BOOLEAN     NOT NULL,
+  -- The owner's EphemraConfig as JSON, written with the instance; other nodes only read it, for visibility.
+  -- Nullable: rows of writers that predate it have none. Added to an existing table by
+  -- ALTER TABLE ephemeral_node ADD COLUMN config TEXT NULL AFTER voting
+  config             TEXT        NULL,
   heartbeat_version  BIGINT      NOT NULL,
   last_heartbeat_at  DATETIME(3) NOT NULL,
   -- Incremented by MySqlEphemraStore.fence, in the owner's transactions that acquire resources

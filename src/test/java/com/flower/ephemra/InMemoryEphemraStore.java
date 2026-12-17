@@ -24,13 +24,15 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     final String nodeId;
     final String ownerEntityId;
     final boolean voting;
+    final EphemraConfig config;
     long version;
     Instant lastHeartbeatAt;
 
-    NodeRow(String nodeId, String ownerEntityId, boolean voting, Instant lastHeartbeatAt) {
+    NodeRow(String nodeId, String ownerEntityId, boolean voting, EphemraConfig config, Instant lastHeartbeatAt) {
       this.nodeId = nodeId;
       this.ownerEntityId = ownerEntityId;
       this.voting = voting;
+      this.config = config;
       this.lastHeartbeatAt = lastHeartbeatAt;
     }
   }
@@ -79,7 +81,9 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
         (v, err) -> {
           synchronized (this) {
             if (err == null) {
-              nodes.put(node.nodeId(), new NodeRow(node.nodeId(), node.ownerEntityId(), node.voting(), now));
+              nodes.put(
+                  node.nodeId(),
+                  new NodeRow(node.nodeId(), node.ownerEntityId(), node.voting(), node.config(), now));
               tx.commit();
               return null;
             } else {
@@ -91,7 +95,8 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
 
   /** Inserts a node without a hook. */
   CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
-    return insertNode(new InsertedNode(nodeId, ownerEntityId, voting), now, StoreInsertHook.none());
+    return insertNode(
+        new InsertedNode(nodeId, ownerEntityId, voting, EphemraConfig.DEFAULTS), now, StoreInsertHook.none());
   }
 
   @Override
@@ -109,7 +114,9 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
   public synchronized CompletableFuture<EphemeralNodesSnapshot> readEphemeralNodesSnapshot() {
     List<EphemeralNodeRecord> records = new ArrayList<>();
     for (NodeRow row : nodes.values()) {
-      records.add(new EphemeralNodeRecord(row.nodeId, row.ownerEntityId, row.voting, row.version, row.lastHeartbeatAt));
+      records.add(
+          new EphemeralNodeRecord(
+              row.nodeId, row.ownerEntityId, row.voting, row.version, row.lastHeartbeatAt, row.config));
     }
     return CompletableFuture.completedFuture(new EphemeralNodesSnapshot(records, new ArrayList<>(marks.values())));
   }

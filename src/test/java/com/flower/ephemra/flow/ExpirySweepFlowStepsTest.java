@@ -118,7 +118,7 @@ public class ExpirySweepFlowStepsTest {
 
   /** One new mark on {@code n1}, and {@code n1} to delete. */
   private EphemeralNodesObservationState.TickPlan plan() {
-    EphemeralNodeRecord n1 = new EphemeralNodeRecord("n1", "B", false, 3, Instant.EPOCH);
+    EphemeralNodeRecord n1 = new EphemeralNodeRecord("n1", "B", false, 3, Instant.EPOCH, EphemraConfig.DEFAULTS);
     ArrayDeque<NodeMark> marks = new ArrayDeque<>(List.of(new NodeMark("n1", "v", 3, 10_000, Instant.EPOCH)));
     ArrayDeque<DeleteRequest> deletes = new ArrayDeque<>(List.of(new DeleteRequest(n1, List.of("v"), 1, "v")));
     return new EphemeralNodesObservationState.TickPlan(marks, deletes);

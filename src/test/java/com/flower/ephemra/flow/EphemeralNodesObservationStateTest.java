@@ -38,10 +38,10 @@ public class EphemeralNodesObservationStateTest {
   /** Voting nodes a (this voter), b and c, and a non-voting node d, none heartbeating. */
   private final List<EphemeralNodeRecord> records =
       List.of(
-          new EphemeralNodeRecord("a", "A", true, 0, T0),
-          new EphemeralNodeRecord("b", "B", true, 0, T0),
-          new EphemeralNodeRecord("c", "C", true, 0, T0),
-          new EphemeralNodeRecord("d", "D", false, 0, T0));
+          new EphemeralNodeRecord("a", "A", true, 0, T0, EphemraConfig.DEFAULTS),
+          new EphemeralNodeRecord("b", "B", true, 0, T0, EphemraConfig.DEFAULTS),
+          new EphemeralNodeRecord("c", "C", true, 0, T0, EphemraConfig.DEFAULTS),
+          new EphemeralNodeRecord("d", "D", false, 0, T0, EphemraConfig.DEFAULTS));
 
   @Test
   void aJumpOfTheMonotonicClockDoesntMakeOthersStalled() {

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.flower.engine.Flower;
 import java.time.Duration;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -105,6 +106,36 @@ public class EphemraFlowerTest {
   void aVotingNodeClosedRightAfterStartClosesCleanly() throws Exception {
     EphemeralNode voter = Ephemra.node(flower, new InMemoryEphemraStore(), "V").voting(true).config(FAST).start();
     voter.close().get(5, TimeUnit.SECONDS);
+  }
+
+  /** EPH-12: each instance's config is stored with it, and voting nodes see the configs of all the instances. */
+  @Test
+  void votingNodesSeeEachOthersConfigs() throws Exception {
+    InMemoryEphemraStore store = new InMemoryEphemraStore();
+    EphemraConfig quorumOfTwo = FAST.toBuilder().minQuorum(2).build();
+    EphemeralNode a = Ephemra.node(flower, store, "A").voting(true).config(FAST).start();
+    EphemeralNode b = Ephemra.node(flower, store, "B").voting(true).config(quorumOfTwo).start();
+    EphemeralNode c = Ephemra.node(flower, store, "C").config(FAST).start();
+    String aId = a.established().get(5, TimeUnit.SECONDS);
+    String bId = b.established().get(5, TimeUnit.SECONDS);
+    String cId = c.established().get(5, TimeUnit.SECONDS);
+
+    List<NodeConfig> expected =
+        List.of(
+            new NodeConfig(aId, "A", true, FAST),
+            new NodeConfig(bId, "B", true, quorumOfTwo),
+            new NodeConfig(cId, "C", false, FAST));
+    for (EphemeralNode voter : List.of(a, b)) {
+      waitFor(() -> sorted(voter.lastSeenConfigs()).equals(expected), Duration.ofSeconds(5));
+    }
+    assertEquals(List.of(), c.lastSeenConfigs(), "a non-voting node reads no snapshots");
+    for (EphemeralNode node : List.of(a, b, c)) {
+      node.close().get(5, TimeUnit.SECONDS);
+    }
+  }
+
+  private static List<NodeConfig> sorted(List<NodeConfig> configs) {
+    return configs.stream().sorted(Comparator.comparing(NodeConfig::ownerEntityId)).toList();
   }
 
   public static void waitFor(BooleanSupplier condition, Duration timeout) throws InterruptedException {

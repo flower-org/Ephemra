@@ -75,14 +75,16 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   static final int ER_NO_REFERENCED_ROW = 1452;
 
   private static final String INSERT_NODE_SQL =
-      "INSERT INTO {node} (ephemeral_node_id, owner_entity_id, voting, heartbeat_version, last_heartbeat_at) "
-          + "VALUES (?, ?, ?, 0, ?)";
+      "INSERT INTO {node} "
+          + "(ephemeral_node_id, owner_entity_id, voting, config, heartbeat_version, last_heartbeat_at) "
+          + "VALUES (?, ?, ?, ?, 0, ?)";
   private static final String HEARTBEAT_SQL =
       "UPDATE {node} SET heartbeat_version = heartbeat_version + 1, last_heartbeat_at = ? "
           + "WHERE ephemeral_node_id = ?";
   // One statement, so one snapshot; a mark always has its node (foreign keys)
   private static final String READ_EPHEMERAL_NODES_SNAPSHOT_SQL =
-      "SELECT n.ephemeral_node_id, n.owner_entity_id, n.voting, n.heartbeat_version, n.last_heartbeat_at, "
+      "SELECT n.ephemeral_node_id, n.owner_entity_id, n.voting, n.config, n.heartbeat_version, "
+          + "n.last_heartbeat_at, "
           + "m.marked_node_id, m.marker_node_id, m.observed_version, m.elapsed_ms, m.marked_at "
           + "FROM {node} n LEFT JOIN {mark} m ON m.marked_node_id = n.ephemeral_node_id";
   // VALUES() rather than a row alias: MariaDB, the usual Galera, doesn't support the alias syntax
@@ -165,7 +167,13 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
         connection ->
             connection
                 .preparedQuery(insertNodeSql)
-                .execute(Tuple.of(node.nodeId(), node.ownerEntityId(), node.voting(), toDb(now)))
+                .execute(
+                    Tuple.of(
+                        node.nodeId(),
+                        node.ownerEntityId(),
+                        node.voting(),
+                        ConfigJson.write(node.config()),
+                        toDb(now)))
                 .compose(v -> runHook(() -> hook.onInsert(connection, node))));
   }
 
@@ -203,7 +211,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                           row.getString("owner_entity_id"),
                           row.getInteger("voting") != 0,
                           row.getLong("heartbeat_version"),
-                          fromDb(row.getLocalDateTime("last_heartbeat_at"))));
+                          fromDb(row.getLocalDateTime("last_heartbeat_at")),
+                          ConfigJson.read(row.getString("config"))));
                 }
                 String markedNodeId = row.getString("marked_node_id");
                 if (markedNodeId != null) {

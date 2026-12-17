@@ -8,17 +8,20 @@ import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.InsertedNode;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.LostNode;
+import com.flower.ephemra.NodeConfig;
 import com.flower.ephemra.StoreDeleteHook;
 import com.flower.ephemra.StoreInsertHook;
 import com.flower.ephemra.StoreLossHook;
 import com.flower.ephemra.SweepHealth;
 import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.ephemra.store.DeleteRequest;
+import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.eventbus.FlowEventBus;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.Set;
@@ -103,6 +106,7 @@ public final class NodeRuntime implements EphemeralNode {
   /** The ExpirySweepFlow's tick outcomes. */
   final SweepTicks sweepTicks;
   private volatile Set<String> lastLiveVoters = Set.of();
+  private volatile List<NodeConfig> lastSeenConfigs = List.of();
 
   private NodeRuntime(
       String ownerEntityId,
@@ -274,6 +278,11 @@ public final class NodeRuntime implements EphemeralNode {
   }
 
   @Override
+  public List<NodeConfig> lastSeenConfigs() {
+    return lastSeenConfigs;
+  }
+
+  @Override
   public SweepHealth sweepHealth() {
     return sweepTicks.snapshot(nanoTime, votingNow);
   }
@@ -392,7 +401,7 @@ public final class NodeRuntime implements EphemeralNode {
 
   /** Inserts a new instance of this node, with the insert hook, in one transaction. */
   CompletableFuture<Void> insert(String nodeId) {
-    return inserter.apply(new InsertedNode(nodeId, ownerEntityId, voting));
+    return inserter.apply(new InsertedNode(nodeId, ownerEntityId, voting, config));
   }
 
   CompletableFuture<Boolean> delete(DeleteRequest request) {
@@ -440,6 +449,15 @@ public final class NodeRuntime implements EphemeralNode {
 
   void liveVoters(Set<String> voters) {
     lastLiveVoters = Set.copyOf(voters);
+  }
+
+  /** Voting nodes: a snapshot was read; see {@link #lastSeenConfigs()}. */
+  void seenConfigs(List<EphemeralNodeRecord> records) {
+    List<NodeConfig> configs = new ArrayList<>(records.size());
+    for (EphemeralNodeRecord record : records) {
+      configs.add(new NodeConfig(record.nodeId(), record.ownerEntityId(), record.voting(), record.config()));
+    }
+    lastSeenConfigs = Collections.unmodifiableList(configs);
   }
 
   /**
