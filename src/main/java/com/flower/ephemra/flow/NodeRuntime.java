@@ -88,6 +88,8 @@ public final class NodeRuntime implements EphemeralNode {
   final CompletableFuture<Void> closeSignal = new CompletableFuture<>();
   /** Futures that complete once a Flow has ended and its supervision has run; see {@link #trackFlow}. */
   private final Queue<CompletableFuture<?>> flows = new ConcurrentLinkedQueue<>();
+  /** Stays complete for non-voters and if the heartbeat fails before starting the sweep. */
+  private volatile CompletableFuture<Void> sweepDone = CompletableFuture.completedFuture(null);
 
   @Nullable private volatile EphemeralNodeInstance current;
   /** Completed with the established instance; replaced with a fresh future when it's lost. */
@@ -246,6 +248,8 @@ public final class NodeRuntime implements EphemeralNode {
     // Outside the lock: the Flows may handle the signal right away, on this thread
     closeSignal.complete(null);
     return CompletableFuture.allOf(flows.toArray(new CompletableFuture<?>[0]))
+        // Read sweepDone only after the heartbeat ends. Its START step may still be registering the sweep at close().
+        .thenCompose(v -> sweepDone)
         .thenCompose(
             v -> {
               // Seen after supervision ran: the Flows' stages complete only then
@@ -295,14 +299,25 @@ public final class NodeRuntime implements EphemeralNode {
    * that completes after this supervision, so it sees a failure that it records.
    */
   public void trackFlow(String flowName, CompletableFuture<?> flow) {
-    flows.add(
-        flow.handle(
-            (result, error) -> {
-              if (error != null || !closing()) {
-                failed(flowName, error);
-              }
-              return null;
-            }));
+    flows.add(supervise(flowName, flow));
+  }
+
+  /**
+   * Call synchronously from {@link HeartbeatFlow#START} when it starts the sweep. {@link #close()} relies on
+   * registration being complete by the time the heartbeat ends, when it reads {@link #sweepDone}.
+   */
+  void trackSweep(CompletableFuture<?> flow) {
+    sweepDone = supervise("ExpirySweepFlow", flow);
+  }
+
+  private CompletableFuture<Void> supervise(String flowName, CompletableFuture<?> flow) {
+    return flow.handle(
+        (result, error) -> {
+          if (error != null || !closing()) {
+            failed(flowName, error);
+          }
+          return null;
+        });
   }
 
   /**

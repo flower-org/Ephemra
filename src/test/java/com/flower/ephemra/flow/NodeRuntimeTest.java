@@ -36,9 +36,13 @@ public class NodeRuntimeTest {
   private final NodeRuntime node = newNode("A");
 
   private NodeRuntime newNode(String ownerEntityId) {
+    return newNode(ownerEntityId, false);
+  }
+
+  private NodeRuntime newNode(String ownerEntityId, boolean voting) {
     return NodeRuntime.create(
         ownerEntityId,
-        false,
+        voting,
         EphemraConfig.DEFAULTS,
         new UnusedStore(),
         StoreInsertHook.none(),
@@ -223,6 +227,42 @@ public class NodeRuntimeTest {
 
     flow.completeExceptionally(new IllegalStateException("boom"));
     assertEquals(List.of("established a", "lost a FAILED", "failed"), events);
+  }
+
+  /** EPH-13: the HeartbeatFlow's START runs the sweep asynchronously, so close() can come before it's tracked. */
+  @Test
+  void closeBeforeTheSweepIsTrackedWaitsForIt() {
+    NodeRuntime voter = newNode("V", true);
+    CompletableFuture<Void> heartbeat = new CompletableFuture<>();
+    CompletableFuture<Void> other = new CompletableFuture<>();
+    voter.trackFlow("HeartbeatFlow", heartbeat);
+    voter.trackFlow("SomeFlow", other);
+
+    CompletableFuture<Void> closed = voter.close();
+    other.complete(null); // An unrelated Flow ending says nothing about whether START will run the sweep.
+    CompletableFuture<Void> sweep = new CompletableFuture<>();
+    voter.trackSweep(sweep);
+    heartbeat.complete(null);
+    assertFalse(closed.isDone(), "waits for the sweep, tracked after close()");
+    sweep.complete(null);
+
+    assertTrue(closed.isDone());
+    assertFalse(closed.isCompletedExceptionally());
+    assertEquals(List.of(), events);
+  }
+
+  @Test
+  void closeReportsHeartbeatFailureBeforeTheSweepStarts() {
+    NodeRuntime voter = newNode("V", true);
+    CompletableFuture<Void> heartbeat = new CompletableFuture<>();
+    voter.trackFlow("HeartbeatFlow", heartbeat);
+
+    CompletableFuture<Void> closed = voter.close();
+    IllegalStateException failure = new IllegalStateException("boom");
+    heartbeat.completeExceptionally(failure);
+    assertTrue(closed.isCompletedExceptionally());
+    assertEquals(failure, NodeRuntime.failure(closed));
+    assertEquals(List.of("failed"), events);
   }
 
   /** The lifecycle doesn't touch the store. */

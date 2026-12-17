@@ -101,6 +101,12 @@ public class EphemraFlowerTest {
     node.close().get(5, TimeUnit.SECONDS);
   }
 
+  @Test
+  void aVotingNodeClosedRightAfterStartClosesCleanly() throws Exception {
+    EphemeralNode voter = Ephemra.node(flower, new InMemoryEphemraStore(), "V").voting(true).config(FAST).start();
+    voter.close().get(5, TimeUnit.SECONDS);
+  }
+
   public static void waitFor(BooleanSupplier condition, Duration timeout) throws InterruptedException {
     long deadline = System.nanoTime() + timeout.toNanos();
     while (!condition.getAsBoolean()) {
