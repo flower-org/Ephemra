@@ -153,37 +153,16 @@ public final class NodeRuntime implements EphemeralNode {
         voting,
         config,
         store,
-        inserted -> store.insertNode(inserted, clock.instant(), bounded(storeInsertHook, config.localLossTimeout())),
-        request -> store.delete(request, bounded(storeDeleteHook, config.sweepTimeout())),
+        // The store bounds the hooks: only it can keep a timed-out hook's statements from taking effect (EPH-22)
+        inserted -> store.insertNode(inserted, clock.instant(), storeInsertHook, config.localLossTimeout()),
+        request -> store.delete(request, storeDeleteHook, config.sweepTimeout()),
         storeLossHook == null
             ? null
-            : lostNode -> store.runLossHook(lostNode, bounded(storeLossHook, config.wrapUpTimeout())),
+            : lostNode -> store.runLossHook(lostNode, storeLossHook, config.wrapUpTimeout()),
         clock,
         nanoTime,
         listener,
         anomalyListener);
-  }
-
-  /**
-   * A delete hook that fails if it takes longer than {@code timeout}, so one that never completes fails its
-   * transaction: the store rolls it back, which frees its connection and row locks.
-   */
-  private static <TX> StoreDeleteHook<TX> bounded(StoreDeleteHook<TX> hook, Duration timeout) {
-    return (tx, node) -> hook.onDelete(tx, node).copy().orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
-  }
-
-  /**
-   * An insert hook that fails if it takes longer than {@code timeout}; see {@link #bounded(StoreDeleteHook, Duration)}.
-   */
-  private static <TX> StoreInsertHook<TX> bounded(StoreInsertHook<TX> hook, Duration timeout) {
-    return (tx, node) -> hook.onInsert(tx, node).copy().orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
-  }
-
-  /**
-   * A loss hook that fails if it takes longer than {@code timeout}; see {@link #bounded(StoreDeleteHook, Duration)}.
-   */
-  private static <TX> StoreLossHook<TX> bounded(StoreLossHook<TX> hook, Duration timeout) {
-    return (tx, node) -> hook.onLost(tx, node).copy().orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
   }
 
   /** The failure a completed future completed with, or null if it succeeded. */

@@ -34,6 +34,7 @@ import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
+import io.vertx.sqlclient.PreparedQuery;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
@@ -52,8 +53,10 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -97,6 +100,8 @@ public class MySqlEphemraStoreIT {
    * {@code worker} table: Ephemra never writes either.
    */
   private static final String WORKERS = "ephemra_it_worker";
+  /** A transactional outbox, as the delete hook's documentation recommends; see the EPH-22 tests. */
+  private static final String OUTBOX = "ephemra_it_outbox";
   /**
    * Whether the database's transactions take gap locks: under {@code REPEATABLE READ} and {@code SERIALIZABLE}, not
    * under {@code READ COMMITTED}. A delete hook's locking check then also locks the gaps between the entity's nodes.
@@ -130,6 +135,7 @@ public class MySqlEphemraStoreIT {
       sql("DROP TABLE IF EXISTS " + REFERENCES);
       sql("DROP TABLE IF EXISTS " + CLAIMS);
       sql("DROP TABLE IF EXISTS " + WORKERS);
+      sql("DROP TABLE IF EXISTS " + OUTBOX);
       for (String table : List.of(tables.mark(), tables.node(), tables.entity())) {
         sql("DROP TABLE IF EXISTS " + table);
       }
@@ -153,6 +159,7 @@ public class MySqlEphemraStoreIT {
             + " (ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY, status VARCHAR(32) NULL, "
             + "membership_version BIGINT NOT NULL DEFAULT 0, "
             + "FOREIGN KEY (ephemeral_entity_id) REFERENCES ephemeral_entity (ephemeral_entity_id)) ENGINE = InnoDB");
+    sql("CREATE TABLE " + OUTBOX + " (event_id VARCHAR(64) NOT NULL PRIMARY KEY) ENGINE = InnoDB");
     // transaction_isolation on MySQL 8 and MariaDB 11.1+; tx_isolation on earlier MariaDB
     RowSet<Row> level =
         await(
@@ -169,6 +176,7 @@ public class MySqlEphemraStoreIT {
               REFERENCES,
               CLAIMS,
               WORKERS,
+              OUTBOX,
               GROUP2.mark(),
               GROUP2.node(),
               GROUP2.entity(),
@@ -187,6 +195,7 @@ public class MySqlEphemraStoreIT {
     sql("DELETE FROM " + REFERENCES);
     sql("DELETE FROM " + CLAIMS);
     sql("DELETE FROM " + WORKERS);
+    sql("DELETE FROM " + OUTBOX);
     for (MySqlTables tables : List.of(MySqlTables.DEFAULT, GROUP2)) {
       for (String table : List.of(tables.mark(), tables.node(), tables.entity())) {
         sql("DELETE FROM " + table);
@@ -501,6 +510,198 @@ public class MySqlEphemraStoreIT {
         };
     assertThrows(ExecutionException.class, () -> await(store.runLossHook(lost, throwing)));
     assertEquals("LOST", entityStatus("A"));
+  }
+
+  /** The store's three hooks, each bounded by a timeout: see the EPH-22 tests. */
+  private enum HookKind {
+    INSERT,
+    DELETE,
+    LOSS
+  }
+
+  private static final Duration HOOK_TIMEOUT = Duration.ofMillis(200);
+
+  /**
+   * EPH-22: a hook that outlasts its timeout keeps running, and goes on writing through its connection: the early
+   * write runs in the transaction, a slow statement outlasts the timeout, and the late write comes after it. None of
+   * it may commit, and the store's own change is rolled back.
+   */
+  @Test
+  void aTimedOutHookCommitsNothingLater() throws Exception {
+    for (HookKind kind : HookKind.values()) {
+      wipe();
+      CompletableFuture<Void> lateWrite = new CompletableFuture<>();
+      CompletableFuture<?> result =
+          runTimedHook(
+              store,
+              kind,
+              tx ->
+                  outbox(tx, "early")
+                      .thenCompose(v -> completable(tx.query("SELECT SLEEP(0.8)").execute()))
+                      .thenCompose(
+                          v -> {
+                            CompletableFuture<Void> late = outbox(tx, "late");
+                            return late.whenComplete((ok, err) -> lateWrite.complete(null));
+                          }));
+      assertTimedOut(kind, result);
+      await(lateWrite);
+      assertNothingCommitted(kind);
+    }
+  }
+
+  /**
+   * EPH-22: a hook that outlasts its timeout while waiting outside the database, and then writes through its
+   * connection, also with a query it prepared before the timeout. The next borrower of the pool's only connection
+   * must not see those writes, and they mustn't commit with its transaction.
+   */
+  @Test
+  void aTimedOutHookCantWriteIntoTheNextBorrowersTransaction() throws Exception {
+    for (HookKind kind : HookKind.values()) {
+      wipe();
+      Pool single = singleConnectionPool();
+      try {
+        MySqlEphemraStore singleStore = new MySqlEphemraStore(single);
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        CompletableFuture<Void> lateWrites = new CompletableFuture<>();
+        CompletableFuture<?> result =
+            runTimedHook(
+                singleStore,
+                kind,
+                tx -> {
+                  PreparedQuery<RowSet<Row>> prepared =
+                      tx.preparedQuery("INSERT INTO " + OUTBOX + " (event_id) VALUES (?)");
+                  return completable(prepared.execute(Tuple.of("early")))
+                      .thenCompose(v -> gate)
+                      .thenCompose(
+                          v -> {
+                            CompletableFuture<Void> late =
+                                completable(prepared.execute(Tuple.of("late-prepared")))
+                                    .handle((ok, err) -> null)
+                                    .thenCompose(ignored -> outbox(tx, "late-direct"));
+                            return late.whenComplete((ok, err) -> lateWrites.complete(null));
+                          });
+                });
+        assertTimedOut(kind, result);
+
+        // The next borrower, in a transaction, while the timed-out hook writes
+        SqlConnection next = await(single.getConnection());
+        try {
+          Transaction tx = await(next.begin());
+          gate.complete(null);
+          await(lateWrites);
+          long seen =
+              await(next.query("SELECT COUNT(*) FROM " + OUTBOX).execute()).iterator().next().getLong(0);
+          assertEquals(0, seen, kind + ": the next borrower sees the hook's writes");
+          await(tx.commit());
+        } finally {
+          await(next.close());
+        }
+        assertNothingCommitted(kind);
+      } finally {
+        await(single.close());
+      }
+    }
+  }
+
+  /**
+   * EPH-22: if the session survives the attempt to end it, a timed-out hook's connection must not go back to the
+   * pool, and nothing the hook writes may commit. Here {@code DO} stands in for {@code KILL CONNECTION}: it succeeds,
+   * and ends nothing. The operation completes only once something else ends the session, as the idle timeout would.
+   */
+  @Test
+  void aSessionThatSurvivesItsEndKeepsItsConnectionOutOfThePool() throws Exception {
+    for (HookKind kind : HookKind.values()) {
+      wipe();
+      Pool single = singleConnectionPool();
+      try {
+        MySqlEphemraStore keeping = new MySqlEphemraStore(single, single, MySqlTables.DEFAULT, id -> "DO " + id);
+        CompletableFuture<Long> sessionId = new CompletableFuture<>();
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        CompletableFuture<Void> lateWrite = new CompletableFuture<>();
+        CompletableFuture<?> result =
+            runTimedHook(
+                keeping,
+                kind,
+                tx ->
+                    completable(
+                            tx.query("SELECT CONNECTION_ID()")
+                                .execute()
+                                .map(rows -> sessionId.complete(rows.iterator().next().getLong(0))))
+                        .thenCompose(v -> outbox(tx, "early"))
+                        .thenCompose(v -> gate)
+                        .thenCompose(
+                            v -> outbox(tx, "late").whenComplete((ok, err) -> lateWrite.complete(null))));
+        Thread.sleep(HOOK_TIMEOUT.toMillis() * 3);
+        assertFalse(result.isDone(), kind + ": the operation completed while its session lives");
+        CompletableFuture<SqlConnection> borrowed = single.getConnection().toCompletionStage().toCompletableFuture();
+        Thread.sleep(300);
+        assertFalse(borrowed.isDone(), kind + ": the live connection went back to the pool");
+
+        // The hook writes on, in its transaction, which stays open and uncommitted
+        gate.complete(null);
+        await(lateWrite);
+        assertEquals(0, one("SELECT COUNT(*) FROM " + OUTBOX).getLong(0), kind + ": a hook write committed");
+
+        // Something else ends the session
+        sql("KILL CONNECTION " + await(sessionId));
+        assertTimedOut(kind, result);
+        SqlConnection next = await(borrowed);
+        try {
+          long seen =
+              await(next.query("SELECT COUNT(*) FROM " + OUTBOX).execute()).iterator().next().getLong(0);
+          assertEquals(0, seen, kind + ": the next borrower sees the hook's writes");
+        } finally {
+          await(next.close());
+        }
+        assertNothingCommitted(kind);
+      } finally {
+        await(single.close());
+      }
+    }
+  }
+
+  /** Sets up what {@code kind}'s hook needs, and runs {@code body} as that hook through {@code on}. */
+  private static CompletableFuture<?> runTimedHook(
+      MySqlEphemraStore on, HookKind kind, Function<SqlConnection, CompletableFuture<Void>> body) throws Exception {
+    switch (kind) {
+      case INSERT:
+        return on.insertNode(inserted("n1", "A", false), T0, (tx, node) -> body.apply(tx), HOOK_TIMEOUT);
+      case DELETE:
+        insertVoters("B");
+        await(store.insertNode(inserted("n1", "A", false), T0, StoreInsertHook.none()));
+        await(upsertMarks(store, List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+        return on.delete(request(record("n1"), List.of("B"), 1), (tx, node) -> body.apply(tx), HOOK_TIMEOUT);
+      case LOSS:
+        return on.runLossHook(
+            new LostNode("n1", "A", false, LossReason.ABANDON), (tx, node) -> body.apply(tx), HOOK_TIMEOUT);
+    }
+    throw new AssertionError(kind);
+  }
+
+  private static void assertTimedOut(HookKind kind, CompletableFuture<?> result) {
+    ExecutionException error = assertThrows(ExecutionException.class, () -> await(result), kind + " hook");
+    assertTrue(error.getCause() instanceof TimeoutException, kind + ": " + error.getCause());
+  }
+
+  /** Read through the shared pool, so from an independent connection. */
+  private static void assertNothingCommitted(HookKind kind) throws Exception {
+    assertEquals(0, one("SELECT COUNT(*) FROM " + OUTBOX).getLong(0), kind + ": a hook write committed");
+    List<String> nodes =
+        await(store.readEphemeralNodesSnapshot()).records().stream()
+            .map(EphemeralNodeRecord::nodeId)
+            .filter(id -> id.equals("n1"))
+            .toList();
+    // Only the delete's node existed before: the insert and the delete are rolled back
+    assertEquals(kind == HookKind.DELETE ? List.of("n1") : List.of(), nodes, kind + ": the node");
+  }
+
+  private static CompletableFuture<Void> outbox(SqlConnection tx, String eventId) {
+    return completable(
+        tx.preparedQuery("INSERT INTO " + OUTBOX + " (event_id) VALUES (?)").execute(Tuple.of(eventId)));
+  }
+
+  private static CompletableFuture<Void> completable(Future<?> future) {
+    return future.toCompletionStage().toCompletableFuture().thenApply(ignored -> null);
   }
 
   @Test

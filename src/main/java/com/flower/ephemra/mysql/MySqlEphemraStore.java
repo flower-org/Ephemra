@@ -12,12 +12,14 @@ import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.NodeMark;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -29,7 +31,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 
 /**
  * {@link EphemraStore} on MySQL, MariaDB or Galera through the Vert.x reactive MySQL client. Tables are
@@ -59,6 +65,17 @@ import java.util.function.Supplier;
  *   <li>a server-side statement timeout (MariaDB {@code max_statement_time}, MySQL {@code max_execution_time} for
  *     reads) and {@code innodb_lock_wait_timeout}, e.g. set in the pool's connect handler.
  * </ul>
+ *
+ * <p>A hook that outlasts its timeout ends its connection's database session ({@code KILL CONNECTION}, sent on the
+ * connection itself): the server rolls the transaction back, and the pool replaces the connection. The hook may
+ * still be running and hold the connection, so rolling back and reusing the connection would let its later
+ * statements commit on their own, or run in the next borrower's transaction (EPH-22). Ending the session also fails
+ * the hook's statements, prepared queries included. The transaction fails only once the connection is closed, which
+ * is the proof the session is gone: until then it stays open, never commits, and keeps the connection out of the
+ * pool, however the {@code KILL} went. If the session survived it, the operation stays outstanding until the
+ * connection closes otherwise, e.g. by {@code setIdleTimeout}. A statement the hook is running when it times out is
+ * waited for first, as a rollback would be: bound those with the server-side timeouts below. A hook given a timeout
+ * must not set the connection's {@code closeHandler}: the store uses it.
  *
  * <p>Heartbeats can have a pool of their own, so that a slow sweep or hook can't take the connections they need:
  * {@link #MySqlEphemraStore(Pool, Pool, MySqlTables)}.
@@ -122,6 +139,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private final String deleteNodeMarksSql;
   private final String deleteNodeSql;
   private final String fenceSql;
+  /** The statement ending the session with the given id; replaceable only by tests. */
+  private final LongFunction<String> endSessionSql;
 
   /** A store on the {@linkplain MySqlTables#DEFAULT default} tables. */
   public MySqlEphemraStore(Pool pool) {
@@ -139,6 +158,12 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
    * hooks then can't starve heartbeats of connections.
    */
   public MySqlEphemraStore(Pool heartbeatPool, Pool sweepPool, MySqlTables tables) {
+    this(heartbeatPool, sweepPool, tables, id -> "KILL CONNECTION " + id);
+  }
+
+  /** For tests: {@code endSessionSql} stands in for {@code KILL CONNECTION}, e.g. to keep the session alive. */
+  MySqlEphemraStore(Pool heartbeatPool, Pool sweepPool, MySqlTables tables, LongFunction<String> endSessionSql) {
+    this.endSessionSql = endSessionSql;
     this.heartbeatPool = heartbeatPool;
     this.sweepPool = sweepPool;
     this.tables = tables;
@@ -158,10 +183,17 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   @Override
   public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, StoreInsertHook<SqlConnection> hook) {
-    return toCompletable(insertNodeVertx(node, now, hook));
+    return toCompletable(insertNodeVertx(node, now, hook, null));
   }
 
-  private Future<Void> insertNodeVertx(InsertedNode node, Instant now, StoreInsertHook<SqlConnection> hook) {
+  @Override
+  public CompletableFuture<Void> insertNode(
+      InsertedNode node, Instant now, StoreInsertHook<SqlConnection> hook, Duration hookTimeout) {
+    return toCompletable(insertNodeVertx(node, now, hook, hookTimeout));
+  }
+
+  private Future<Void> insertNodeVertx(
+      InsertedNode node, Instant now, StoreInsertHook<SqlConnection> hook, @Nullable Duration hookTimeout) {
     // Only the node row: the owner entity is the application's, written by its hooks if at all (see StoreInsertHook)
     return heartbeatPool.withTransaction(
         connection ->
@@ -174,7 +206,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                         node.voting(),
                         ConfigJson.write(node.config()),
                         toDb(now)))
-                .compose(v -> runHook(() -> hook.onInsert(connection, node))));
+                .compose(v -> runHook(connection, hookTimeout, () -> hook.onInsert(connection, node))));
   }
 
   @Override
@@ -250,10 +282,17 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   @Override
   public CompletableFuture<Boolean> delete(DeleteRequest request, StoreDeleteHook<SqlConnection> hook) {
-    return toCompletable(deleteVertx(request, hook));
+    return toCompletable(deleteVertx(request, hook, null));
   }
 
-  private Future<Boolean> deleteVertx(DeleteRequest request, StoreDeleteHook<SqlConnection> hook) {
+  @Override
+  public CompletableFuture<Boolean> delete(
+      DeleteRequest request, StoreDeleteHook<SqlConnection> hook, Duration hookTimeout) {
+    return toCompletable(deleteVertx(request, hook, hookTimeout));
+  }
+
+  private Future<Boolean> deleteVertx(
+      DeleteRequest request, StoreDeleteHook<SqlConnection> hook, @Nullable Duration hookTimeout) {
     List<String> liveVoters = request.liveVoters();
     if (liveVoters.isEmpty()) {
       return Future.succeededFuture(false);
@@ -279,7 +318,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                     .compose(
                         rows -> {
                           if (rows.size() == 1) {
-                            return runHook(() -> hook.onDelete(connection, request.deletedNode()))
+                            return runHook(
+                                    connection, hookTimeout, () -> hook.onDelete(connection, request.deletedNode()))
                                 .compose(
                                     v ->
                                         connection
@@ -327,25 +367,93 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   @Override
   public CompletableFuture<Void> runLossHook(LostNode node, StoreLossHook<SqlConnection> hook) {
-    return toCompletable(sweepPool.<Void>withTransaction(connection -> runHook(() -> hook.onLost(connection, node))));
+    return toCompletable(runLossHookVertx(node, hook, null));
+  }
+
+  @Override
+  public CompletableFuture<Void> runLossHook(LostNode node, StoreLossHook<SqlConnection> hook, Duration hookTimeout) {
+    return toCompletable(runLossHookVertx(node, hook, hookTimeout));
+  }
+
+  private Future<Void> runLossHookVertx(
+      LostNode node, StoreLossHook<SqlConnection> hook, @Nullable Duration hookTimeout) {
+    return sweepPool.<Void>withTransaction(
+        connection -> runHook(connection, hookTimeout, () -> hook.onLost(connection, node)));
   }
 
   private static <T> CompletableFuture<T> toCompletable(Future<T> future) {
     return future.toCompletionStage().toCompletableFuture();
   }
 
-  /** Runs a hook, on the transaction's Vert.x context; a hook that throws fails the transaction. */
-  private static Future<Void> runHook(Supplier<CompletableFuture<Void>> hook) {
-    CompletableFuture<Void> result;
+  /**
+   * Runs a hook, on the transaction's Vert.x context, on {@code connection}; a hook that throws fails the
+   * transaction. One that outlasts {@code timeout}, if given, has its session ended, and the transaction fails with
+   * a {@link TimeoutException} only once the connection is closed: see the class documentation.
+   */
+  private Future<Void> runHook(
+      SqlConnection connection, @Nullable Duration timeout, Supplier<CompletableFuture<Void>> hook) {
+    Context context = Vertx.currentContext();
+    Promise<Void> closed = Promise.promise();
+    if (timeout != null && context != null) {
+      // Before the hook runs, so a close at any time is seen
+      connection.closeHandler(v -> closed.tryComplete());
+    }
+    CompletableFuture<Void> hookFuture;
     try {
-      result = hook.get();
+      hookFuture = hook.get();
     } catch (RuntimeException e) {
+      connection.closeHandler(null);
       return Future.failedFuture(e);
     }
-    Context context = Vertx.currentContext();
-    return context != null
-        ? Future.fromCompletionStage(result, context)
-        : Future.fromCompletionStage(result);
+    Future<Void> result =
+        context != null ? Future.fromCompletionStage(hookFuture, context) : Future.fromCompletionStage(hookFuture);
+    if (timeout == null || context == null) {
+      // withTransaction always runs its function on a context: without one there's no transaction to bound
+      return result;
+    }
+    Promise<Void> outcome = Promise.promise();
+    AtomicBoolean settled = new AtomicBoolean();
+    // Both handlers run on the transaction's context
+    long timer =
+        context
+            .owner()
+            .setTimer(
+                Math.max(1, timeout.toMillis()),
+                id -> {
+                  if (settled.compareAndSet(false, true)) {
+                    // Its outcome proves nothing: only the close does. Until then the transaction stays open
+                    endSession(connection);
+                    closed
+                        .future()
+                        .onComplete(
+                            v ->
+                                outcome.fail(
+                                    new TimeoutException(
+                                        "hook took longer than " + timeout + "; its session was ended")));
+                  }
+                });
+    result.onComplete(
+        ar -> {
+          if (settled.compareAndSet(false, true)) {
+            context.owner().cancelTimer(timer);
+            connection.closeHandler(null);
+            outcome.handle(ar);
+          }
+        });
+    return outcome.future();
+  }
+
+  /**
+   * Asks the server to end {@code connection}'s session, which rolls back its open transaction, so a statement
+   * queued after it can't commit on its own, or run in the next borrower's transaction. Sent on the connection itself,
+   * so it reaches the same server behind a proxy or load balancer, and needs no other connection. Success isn't
+   * reported: a statement's result can't tell whether the session ended, only the connection's close can.
+   */
+  private void endSession(SqlConnection connection) {
+    connection
+        .query("SELECT CONNECTION_ID()")
+        .execute()
+        .compose(rows -> connection.query(endSessionSql.apply(rows.iterator().next().getLong(0))).execute());
   }
 
   /**

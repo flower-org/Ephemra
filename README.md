@@ -113,8 +113,9 @@ leadership.close();
     database is often unreachable then.
 
   An insert hook taking longer than `N - safetyMargin`, a delete hook taking longer than `sweepTimeout`, or a loss
-  hook taking longer than `wrapUpTimeout`, fails, and its transaction rolls back. A failed insert hook fails the
-  attempt, which is retried with a new instance.
+  hook taking longer than `wrapUpTimeout`, fails, and its transaction rolls back: the store ends the connection's
+  database session, so nothing the hook writes afterwards takes effect, and the pool replaces the connection. A
+  failed insert hook fails the attempt, which is retried with a new instance.
 
   Listeners run on Flower threads. None of them may block.
 
