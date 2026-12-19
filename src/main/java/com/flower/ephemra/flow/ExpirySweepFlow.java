@@ -69,9 +69,14 @@ public class ExpirySweepFlow {
     this.node = node;
   }
 
-  /** Waits until the node establishes an instance, checking for close every {@code T}. */
+  /**
+   * Waits until the node establishes an instance, or close. Both are signalled, so the wait has no timeout, and each
+   * future is registered once: registering one again after it fired, but before it was delivered, would queue it
+   * twice, and its second delivery would reach a wait that doesn't expect it (EPH-28).
+   */
   @StepFunction(transit = "AFTER_AWAIT_INSTANCE", note = "Wait until the node is established")
-  static CompletableFuture<Optional<CompletableFuture<?>>> AWAIT_INSTANCE(
+  @SuppressWarnings("FutureReturnValueIgnored") // A future of the fired future: the bus's own result type
+  static CompletableFuture<CompletableFuture<?>> AWAIT_INSTANCE(
       @In NodeRuntime node,
       @EventBus FlowEventBus bus,
       @Out OutPrm<CompletableFuture<EphemeralNodeInstance>> awaited) {
@@ -80,7 +85,7 @@ public class ExpirySweepFlow {
     awaited.setOutValue(established);
     bus.register(established);
     bus.register(node.closeSignal);
-    return bus.next(node.config.tickInterval());
+    return bus.next();
   }
 
   @TransitFunction
@@ -88,13 +93,12 @@ public class ExpirySweepFlow {
       @In NodeRuntime node,
       @In EphemeralNodesObservationState observedNodes,
       @In CompletableFuture<EphemeralNodeInstance> awaited,
-      @InRet Optional<CompletableFuture<?>> fired,
+      @InRet CompletableFuture<?> fired,
       @EventBus FlowEventBus bus,
       @Out(out = Output.OPTIONAL) OutPrm<EphemeralNodeInstance> voter,
-      @StepRef(note = "not established yet: keep waiting") Transition AWAIT_INSTANCE,
       @StepRef(note = "instance established: start voting") Transition WAIT,
       @Terminal(note = "close requested") Transition END) {
-    if (fired.isPresent() && fired.get() == awaited) {
+    if (fired == awaited) {
       if (!awaited.isCompletedExceptionally()) {
         EphemeralNodeInstance instance = awaited.getNow(null);
         voter.setOutValue(instance);
@@ -106,11 +110,8 @@ public class ExpirySweepFlow {
       // The established future fails only when the node is closed
       return stopVoting(node, END);
     }
-    if (fired.isEmpty()) {
-      return AWAIT_INSTANCE;
-    }
     bus.unregister(awaited);
-    return onClose(node, fired.get(), END);
+    return onClose(node, fired, END);
   }
 
   /** Waits {@code T} before the next tick; the voter's instance being lost, or close, end the wait early. */

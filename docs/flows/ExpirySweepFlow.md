@@ -30,7 +30,6 @@ WRITE_MARK -->|"<b>AWAIT_INSTANCE:</b><br/><i>voter's instance</i><br/><i>lost: 
 WRITE_MARK -->|"<b>END:</b> <i>close requested</i>"| END([END])
 AWAIT_INSTANCE[["<b>AWAIT_INSTANCE</b><br/><i>Wait until the node<br/>is established</i><br/>in: node, observedNodes<br/>out: voter<br/>inout: awaited"]]
 BEGIN([BEGIN]) --> AWAIT_INSTANCE
-AWAIT_INSTANCE -->|"<b>AWAIT_INSTANCE:</b><br/><i>not established</i><br/><i>yet: keep waiting</i>"| AWAIT_INSTANCE
 AWAIT_INSTANCE -->|"<b>WAIT:</b> <i>instance</i><br/><i>established:</i><br/><i>start voting</i>"| WAIT
 AWAIT_INSTANCE -->|"<b>END:</b> <i>close requested</i>"| END([END])
 WAIT[["<b>WAIT</b><br/><i>Wait T; wake early<br/>if the node is<br/>lost, or on close</i><br/>in: node, observedNodes, voter"]]

@@ -20,7 +20,9 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -660,6 +662,34 @@ public class EphemraSimulationTest {
 
     a.resume();
     assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events.subList(0, 2));
+  }
+
+  /**
+   * EPH-28: the voter's wait for establishment times out at {@code T}, and the insert completes right after, before
+   * the wait's next round. The establishment must be delivered to the voter once: a second delivery reaches a wait
+   * that expects only loss or close, and fails the node.
+   */
+  @Test
+  void anInsertCompletingRightAfterTheVotersWaitTimedOutStartsVotingOnce() {
+    SimProcess a = new SimProcess("A", Duration.ZERO, EphemraConfig.DEFAULTS);
+    a.connection.holdInserts = true;
+    Recorder recorder = new Recorder();
+    NodeRuntime voter = a.start(true, recorder);
+    // At T = 2s, scheduled after the voter's wait timer, so it runs right after the timeout
+    ScheduledFuture<?> unused =
+        a.scheduler.schedule(
+            () -> {
+              a.connection.holdInserts = false;
+              a.connection.releaseHeld();
+            },
+            2,
+            TimeUnit.SECONDS);
+
+    advanceSeconds(4.1);
+
+    assertTrue(recorder.nodeFailures.isEmpty(), recorder.nodeFailures.toString());
+    assertNotNull(voter.currentNodeId());
+    assertTrue(a.connection.readsSent.get() > 0, "the voter doesn't vote");
   }
 
   @Test
