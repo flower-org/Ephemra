@@ -130,11 +130,16 @@ owner row; see below.
 
 `ephemeral_entity` is the base table your entities extend, and has only their id. Your application creates and
 retires entities; Ephemra only reads and writes nodes and marks. Your state goes in a table of your own, keyed by
-the same id:
+the same id.
+
+Ids match exactly, case and accents included: Ephemra's id columns are `utf8mb4_bin`, whatever your database's
+default, and your columns holding its ids need the same. An `ownerEntityId` is 1 to 64 characters and mustn't end
+in a space, which `utf8mb4_bin` ignores. See [Identifiers](docs/design.md#identifiers).
 
 ```sql
 CREATE TABLE worker (
-  ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY,
+  -- Ephemra's ids match exactly: use their collation (see Identifiers in docs/design.md)
+  ephemeral_entity_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
   status              VARCHAR(32) NULL,
   -- Written by every insert and delete of the worker's nodes, so that concurrent ones conflict
   membership_version  BIGINT      NOT NULL DEFAULT 0,

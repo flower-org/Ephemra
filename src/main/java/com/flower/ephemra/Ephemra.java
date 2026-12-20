@@ -51,10 +51,40 @@ public final class Ephemra {
    * (see {@link #registerFlows}) and be initialized.
    *
    * <p>{@code ownerEntityId} is an opaque id of your application's, stored on each node. Ephemra doesn't create,
-   * check or write an entity for it; hooks can, see {@link StoreInsertHook}.
+   * check or write an entity for it; hooks can, see {@link StoreInsertHook}. It's matched exactly, case, accents and
+   * all, and must be 1 to 64 characters of well-formed UTF-16, not ending in a space; see docs/design.md#identifiers.
+   *
+   * @throws IllegalArgumentException if {@code ownerEntityId} doesn't qualify
    */
   public static <TX> NodeBuilder<TX> node(FlowerEngine flower, EphemraStore<TX> store, String ownerEntityId) {
     return new NodeBuilder<>(flower, store, ownerEntityId);
+  }
+
+  /**
+   * Checks an id that Ephemra stores, e.g. an owner entity's, against what the schema can match exactly (see
+   * docs/design.md#identifiers): 1 to 64 Unicode characters, as {@code VARCHAR(64)} counts them; well-formed
+   * UTF-16, since the driver would encode a lone surrogate as {@code ?}, and two ids could then be stored the same;
+   * and not ending in a space, which {@code utf8mb4_bin} ignores when it compares. Case, accents and Unicode
+   * normalization are kept as given: ids match only if {@link String#equals} matches them.
+   *
+   * @throws IllegalArgumentException if {@code id} doesn't qualify
+   */
+  static void checkId(String id, String what) {
+    int length = id.codePointCount(0, id.length());
+    if (length < 1 || length > 64) {
+      throw new IllegalArgumentException(what + " must be 1-64 characters: " + length);
+    }
+    if (id.endsWith(" ")) {
+      throw new IllegalArgumentException(what + " mustn't end in a space: '" + id + "'");
+    }
+    for (int i = 0; i < id.length(); i++) {
+      char c = id.charAt(i);
+      if (Character.isHighSurrogate(c) && i + 1 < id.length() && Character.isLowSurrogate(id.charAt(i + 1))) {
+        i++;
+      } else if (Character.isSurrogate(c)) {
+        throw new IllegalArgumentException(what + " has an unpaired surrogate at index " + i);
+      }
+    }
   }
 
   /** Builds ephemeral nodes. Reusable: every {@link #start()} starts a new, independent node. */
@@ -74,9 +104,7 @@ public final class Ephemra {
     private DoubleSupplier jitter = () -> ThreadLocalRandom.current().nextDouble();
 
     private NodeBuilder(FlowerEngine flower, EphemraStore<TX> store, String ownerEntityId) {
-      if (ownerEntityId.isEmpty() || ownerEntityId.length() > 64) {
-        throw new IllegalArgumentException("ownerEntityId must be 1-64 characters");
-      }
+      checkId(ownerEntityId, "ownerEntityId");
       this.flower = flower;
       this.store = store;
       this.ownerEntityId = ownerEntityId;

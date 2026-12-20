@@ -37,7 +37,9 @@ public class MySqlTablesTest {
     assertTrue(statements.get(1).startsWith("CREATE TABLE IF NOT EXISTS `g2_ephemeral_node` ("));
     assertTrue(statements.get(2).startsWith("CREATE TABLE IF NOT EXISTS `g2_ephemeral_node_mark` ("));
     // Column names that contain the default table names are untouched
-    assertTrue(statements.get(1).contains("ephemeral_node_id  VARCHAR(64) NOT NULL PRIMARY KEY"));
+    assertTrue(
+        statements.get(1).contains(
+            "ephemeral_node_id  VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY"));
     // So are foreign keys' targets
     assertTrue(
         statements.get(2).contains("REFERENCES `g2_ephemeral_node` (ephemeral_node_id)"), statements.get(2));

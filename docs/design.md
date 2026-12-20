@@ -61,13 +61,14 @@ EphemeralEntity 1 ──── * EphemeralNode
 ```
 
 ```sql
+-- Every id column is VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, shortened to ID here: see Identifiers
 CREATE TABLE ephemeral_entity (                    -- the base your entity tables extend; Ephemra never writes it
-  ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY
+  ephemeral_entity_id ID NOT NULL PRIMARY KEY
 ) ENGINE = InnoDB;
 
 CREATE TABLE ephemeral_node (
-  ephemeral_node_id  VARCHAR(64) NOT NULL PRIMARY KEY,
-  owner_entity_id    VARCHAR(64) NOT NULL,
+  ephemeral_node_id  ID          NOT NULL PRIMARY KEY,
+  owner_entity_id    ID          NOT NULL,
   voting             BOOLEAN     NOT NULL,          -- whether the node votes
   config             TEXT        NULL,              -- the owner's EphemraConfig as JSON, with its group policy
   heartbeat_version  BIGINT      NOT NULL,          -- incremented by every heartbeat
@@ -77,8 +78,8 @@ CREATE TABLE ephemeral_node (
 ) ENGINE = InnoDB;
 
 CREATE TABLE ephemeral_node_mark (
-  marked_node_id    VARCHAR(64) NOT NULL,
-  marker_node_id    VARCHAR(64) NOT NULL,           -- the voting node that marked it
+  marked_node_id    ID          NOT NULL,
+  marker_node_id    ID          NOT NULL,           -- the voting node that marked it
   observed_version  BIGINT      NOT NULL,           -- heartbeat_version the marker saw stalled
   elapsed_ms        BIGINT      NOT NULL,           -- how long the marker saw it stalled
   marked_at         DATETIME(3) NOT NULL,           -- marker's reference time
@@ -109,6 +110,47 @@ Notes:
   above are the defaults.
 - SQL in this doc uses `:name` placeholders for readability. The implementation uses `?` placeholders with a
   Vert.x `Tuple`, and expands lists such as `:liveVoters` into one `?` per element.
+
+### Identifiers
+
+An id matches only itself, as Java's `String.equals` decides: `E` isn't `e`, `é` isn't `e`, and `é` written as
+one code point isn't `é` written as `e` plus a combining accent. Ephemra compares ids in Java and in SQL, so both
+must agree, and an entity's identity mustn't change with the server's settings.
+
+- **Every id column is `utf8mb4_bin`**: `VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`, set per column,
+  so the database's default doesn't apply. Those defaults ignore case and accents (`utf8mb4_0900_ai_ci` on MySQL
+  8, `utf8mb4_uca1400_ai_ci` on MariaDB 11): with them, `E` and `e` are one primary key, and a membership query
+  for one returns the other's nodes. `utf8mb4_bin` compares code points, on MySQL and on MariaDB alike.
+- **No trailing spaces**: `utf8mb4_bin` is a `PAD SPACE` collation, so `'e'` and `'e '` still compare equal.
+  Ephemra rejects an `ownerEntityId` that ends in a space (U+0020; other whitespace isn't padded), so every id it
+  stores compares as Java does.
+- **Well-formed, 1 to 64 characters**: `VARCHAR(64)` counts Unicode characters, so does Ephemra. A lone
+  surrogate is rejected: the driver would send it as `?`, and two ids could be stored the same.
+- **No normalization**: Ephemra stores ids as given. If your ids come from users, normalize them, e.g. to NFC,
+  before you use them; Ephemra won't treat two spellings as one.
+- Instance ids are UUIDs Ephemra generates, lowercase, so they qualify.
+
+**Your tables** that hold these ids, an entity table extending `ephemeral_entity`, a claim's `owner_node_id`, a
+delete hook's references, need the same character set and collation:
+
+- a foreign key to an Ephemra id column requires them anyway, and fails to be created without them;
+- a column without a foreign key would silently match differently: a claim held by `E` would be released by the
+  delete of `e`'s node, or a status written for one entity would be read for another;
+- the same rules hold for the ids you insert into them: not ending in a space, well-formed, and as exact as you
+  want them matched.
+
+**Existing tables aren't converted.** This schema is for fresh installations. Ephemra ships no migration from
+tables created with another collation, and converting them isn't a matter of changing column types:
+
+- MariaDB refuses to change a column used in a foreign key, even with `foreign_key_checks` off (error 1832), so
+  the foreign keys must be dropped, every referencing and referenced column converted, and the keys recreated.
+- References that matched only under the old collation, e.g. `X` referring to `x`, stop matching: recreating a
+  foreign key then fails, and a column without one, such as a claim's owner, silently points at nothing.
+- Ids that were distinct under a `NO PAD` collation, such as `E` and `E `, collide under `utf8mb4_bin`.
+
+So before using tables Ephemra didn't create, check that every id column has the collation above. The
+`information_schema.COLUMNS` query in `MySqlEphemraStoreIT.everyIdColumnIsBinaryCollated` does it for Ephemra's
+tables. A tested migration is future work.
 
 ## Protocol
 
@@ -651,7 +693,8 @@ For resources in the same database, claim rows fence reliably:
 ```sql
 CREATE TABLE resource_claim (
   resource_id    VARCHAR(64) NOT NULL PRIMARY KEY,
-  owner_node_id  VARCHAR(64) NULL,                  -- an ephemeral node's instance id, or NULL if free
+  -- An ephemeral node's instance id, or NULL if free; collated as Ephemra's ids (see Identifiers)
+  owner_node_id  VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
   generation     BIGINT      NOT NULL,              -- incremented by every takeover: a fencing token
   use_count      BIGINT      NOT NULL DEFAULT 0     -- changed by every protected operation
 ) ENGINE = InnoDB;

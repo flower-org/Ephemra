@@ -73,6 +73,9 @@ import org.junit.jupiter.api.Test;
  * EPHEMRA_MYSQL_DATABASE, EPHEMRA_MYSQL_USER, EPHEMRA_MYSQL_PASSWORD.
  */
 public class MySqlEphemraStoreIT {
+  /** The column type of Ephemra's ids, which application tables holding them must share; see Identifiers. */
+  private static final String ID = "VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin";
+
   private static final Instant T0 = Instant.parse("2026-01-01T00:00:00.123456Z");
   /** Fast, but loose enough that a cold JVM and a real database don't miss loss deadlines. */
   private static final EphemraConfig END_TO_END =
@@ -147,17 +150,17 @@ public class MySqlEphemraStoreIT {
     sql(
         "CREATE TABLE IF NOT EXISTS "
             + REFERENCES
-            + " (ref_id VARCHAR(64) NOT NULL PRIMARY KEY, node_id VARCHAR(64) NOT NULL, "
+            + " (ref_id VARCHAR(64) NOT NULL PRIMARY KEY, node_id " + ID + " NOT NULL, "
             + "FOREIGN KEY (node_id) REFERENCES ephemeral_node (ephemeral_node_id)) ENGINE = InnoDB");
     sql(
         "CREATE TABLE "
             + CLAIMS
-            + " (resource_id VARCHAR(64) NOT NULL PRIMARY KEY, owner_node_id VARCHAR(64) NULL, "
+            + " (resource_id VARCHAR(64) NOT NULL PRIMARY KEY, owner_node_id " + ID + " NULL, "
             + "generation BIGINT NOT NULL) ENGINE = InnoDB");
     sql(
         "CREATE TABLE "
             + WORKERS
-            + " (ephemeral_entity_id VARCHAR(64) NOT NULL PRIMARY KEY, status VARCHAR(32) NULL, "
+            + " (ephemeral_entity_id " + ID + " NOT NULL PRIMARY KEY, status VARCHAR(32) NULL, "
             + "membership_version BIGINT NOT NULL DEFAULT 0, "
             + "FOREIGN KEY (ephemeral_entity_id) REFERENCES ephemeral_entity (ephemeral_entity_id)) ENGINE = InnoDB");
     sql("CREATE TABLE " + OUTBOX + " (event_id VARCHAR(64) NOT NULL PRIMARY KEY) ENGINE = InnoDB");
@@ -1840,6 +1843,68 @@ public class MySqlEphemraStoreIT {
     sql("UPDATE ephemeral_node SET config = NULL WHERE ephemeral_node_id = 'n1'");
     assertNull(record("n1").config());
     assertEquals(StoredPolicy.missing(), record("n1").policy());
+  }
+
+  /**
+   * Ids match exactly, as in Java, whatever the database's default collation: case, accents, Unicode normalization
+   * and characters outside the BMP all tell ids apart. The test database's default is typically accent- and
+   * case-insensitive, so this fails without the schema's per-column utf8mb4_bin.
+   */
+  @Test
+  void idsMatchExactlyAsInJava() throws Exception {
+    // Every pair differs only in a way an _ai_ci collation ignores, or that normalization would merge
+    List<String> owners =
+        List.of("E", "e", "\u00e9", "e\u0301", "\u00df", "ss", "a\uD83D\uDE00", "a\uD83D\uDE01", "\u00c5", "\u212b");
+    for (String owner : owners) {
+      await(
+          pool.preparedQuery("INSERT INTO ephemeral_entity (ephemeral_entity_id) VALUES (?)")
+              .execute(Tuple.of(owner)));
+      await(store.insertNode(inserted("node-" + owner, owner, false), T0, StoreInsertHook.none()));
+    }
+    for (String owner : owners) {
+      assertEquals(List.of("node-" + owner), nodesOf(owner), owner);
+      // Read back exactly as written
+      assertEquals(owner, record("node-" + owner).ownerEntityId());
+    }
+    assertEquals(owners.size(), one("SELECT COUNT(*) FROM ephemeral_entity").getLong(0));
+
+    // Node ids differing in case are two instances: a heartbeat, a fence and a delete touch only their own
+    await(store.insertNode(inserted("n", "E", false), T0, StoreInsertHook.none()));
+    await(store.insertNode(inserted("N", "E", false), T0, StoreInsertHook.none()));
+    assertTrue(await(store.heartbeat("N", T0)));
+    assertEquals(0, record("n").heartbeatVersion());
+    assertEquals(1, record("N").heartbeatVersion());
+    deleteWithQuorum("n", 0, "B");
+    assertTrue(await(pool.<Boolean>withTransaction(tx -> vertxFuture(store.fence(tx, "N")))));
+    assertFalse(await(pool.<Boolean>withTransaction(tx -> vertxFuture(store.fence(tx, "n")))));
+    assertEquals(1, record("N").heartbeatVersion());
+
+    // utf8mb4_bin still pads: a trailing space matches, which is why Ephemra rejects ids ending in one
+    assertEquals(List.of("N", "node-E"), nodesOf("E "));
+  }
+
+  /** Every id column, in Ephemra's tables, is utf8mb4_bin: a readiness check an operator can run too. */
+  @Test
+  void everyIdColumnIsBinaryCollated() throws Exception {
+    List<String> columns = new ArrayList<>();
+    for (Row row :
+        await(
+            pool.query(
+                    "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME "
+                        + "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN "
+                        + "('ephemeral_entity', 'ephemeral_node', 'ephemeral_node_mark') "
+                        + "AND COLUMN_NAME LIKE '%_id' ORDER BY TABLE_NAME, COLUMN_NAME")
+                .execute())) {
+      columns.add(row.getString(0) + "." + row.getString(1) + " " + row.getString(2) + " " + row.getString(3));
+    }
+    assertEquals(
+        List.of(
+            "ephemeral_entity.ephemeral_entity_id utf8mb4 utf8mb4_bin",
+            "ephemeral_node.ephemeral_node_id utf8mb4 utf8mb4_bin",
+            "ephemeral_node.owner_entity_id utf8mb4 utf8mb4_bin",
+            "ephemeral_node_mark.marked_node_id utf8mb4 utf8mb4_bin",
+            "ephemeral_node_mark.marker_node_id utf8mb4 utf8mb4_bin"),
+        columns);
   }
 
   /** A new instance, with the default config. */
