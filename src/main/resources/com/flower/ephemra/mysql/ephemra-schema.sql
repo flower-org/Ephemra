@@ -20,9 +20,10 @@ CREATE TABLE IF NOT EXISTS ephemeral_node (
   voting             BOOLEAN     NOT NULL,
   -- The owner's EphemraConfig as JSON, written with the instance. Voters judge the instance by the group policy in
   -- it, and never delete an instance whose policy they can't read (docs/design.md#group-policy).
-  -- Nullable: rows of writers that predate it have none. Added to an existing table by
-  -- ALTER TABLE ephemeral_node ADD COLUMN config TEXT NULL AFTER voting
-  config             TEXT        NULL,
+  -- Nullable: rows of writers that predate it have none. utf8mb4 whatever the database's default, so it's stored
+  -- exactly; its delete hook versions are ASCII as well, so voters compare what the owner required (EPH-36). Added
+  -- to an existing table by ALTER TABLE ephemeral_node ADD COLUMN config TEXT CHARACTER SET utf8mb4 NULL AFTER voting
+  config             TEXT CHARACTER SET utf8mb4 NULL,
   heartbeat_version  BIGINT      NOT NULL,
   last_heartbeat_at  DATETIME(3) NOT NULL,
   -- Incremented by MySqlEphemraStore.fence, in the owner's transactions that acquire resources

@@ -70,7 +70,7 @@ CREATE TABLE ephemeral_node (
   ephemeral_node_id  ID          NOT NULL PRIMARY KEY,
   owner_entity_id    ID          NOT NULL,
   voting             BOOLEAN     NOT NULL,          -- whether the node votes
-  config             TEXT        NULL,              -- the owner's EphemraConfig as JSON, with its group policy
+  config             TEXT CHARACTER SET utf8mb4 NULL, -- the owner's EphemraConfig as JSON, with its group policy
   heartbeat_version  BIGINT      NOT NULL,          -- incremented by every heartbeat
   last_heartbeat_at  DATETIME(3) NOT NULL,          -- UTC, owner's reference time; diagnostics only
   fence_count        BIGINT      NOT NULL DEFAULT 0, -- incremented by fenced acquisitions (see Guarantees and fencing)
@@ -456,7 +456,15 @@ DELETE FROM ephemeral_node WHERE ephemeral_node_id = :id AND config IS NULL;
 #### Delete hook versions
 
 `deleteHookVersion` names the cleanup contract a node's instances require of the voter that deletes them, and
-that its own `StoreDeleteHook` fulfils when it votes. It's opaque, compared exactly, at most 64 characters.
+that its own `StoreDeleteHook` fulfils when it votes. It's opaque, compared exactly: at most 64 ASCII letters,
+digits, `.`, `_` and `-`, e.g. `claims-v2`.
+
+- ASCII only, so a version is stored exactly in any character set, and a voter compares what the owner required
+  (EPH-36). A Unicode version could change on its way in: under a latin1 default `vЖ` is stored as `v?`, and the
+  driver sends a lone surrogate as `?`, so a voter accepting `v?` would delete it. The `config` column is
+  `utf8mb4` as well, whatever the database's default.
+- A voter accepts at most 64 further versions, so a stored config always fits its `TEXT` column (EPH-37): one cut
+  short would be unreadable, and its node never deleted.
 
 - A voter deletes a node only if the node's version is its own, or one of its `acceptsDeleteHookVersions`.
 - Acceptance is one way: a `v2` voter accepting `v1` deletes `v1` nodes, but a `v1` voter still doesn't delete
@@ -841,7 +849,8 @@ closed; see its diagram in [flows/HeartbeatFlow.md](flows/HeartbeatFlow.md).
   first, the instance is given up while the query is still in flight, so a hung connection can't delay the
   decision. Ephemra doesn't rely on query timeouts for this. The abandoned queries still run, so they're bounded
   by `maxAbandonedOperations`; see [Connections and timeouts](#connections-and-timeouts).
-- `PAUSE` never sleeps past the deadline, and wakes on close.
+- `PAUSE` waits `H`, or after a failed or withheld heartbeat a shorter jittered retry delay (see
+  [Keeping a node alive](#keeping-a-node-alive)); it never sleeps past the deadline, and wakes on close.
 - On a loss, `EPHEMERAL_NODE_LOST` tells the listener and waits for its wrap-up before `ESTABLISH` starts anew.
   Past `wrapUpTimeout`, with `KEEP_WAITING`, `AWAIT_WRAP_UP` keeps waiting, one `wrapUpTimeout` at a time. Each instance's loss is a future, which `ExpirySweepFlow` watches.
 - Waits that end for reasons other than their own future (a deadline, close) unregister that future from the
@@ -1096,8 +1105,9 @@ config that can't be read in full, e.g. from a writer that predates the column, 
 is `null` there.
 
 The column was added after the first schema. `CREATE TABLE IF NOT EXISTS` doesn't add it to an existing table:
-upgrade one with `ALTER TABLE ephemeral_node ADD COLUMN config TEXT NULL AFTER voting` before starting nodes of
-this version, which write it. Nodes of earlier versions keep working against the upgraded table.
+upgrade one with `ALTER TABLE ephemeral_node ADD COLUMN config TEXT CHARACTER SET utf8mb4 NULL AFTER voting`
+before starting nodes of this version, which write it. Nodes of earlier versions keep working against the upgraded
+table.
 
 Worst-case detection latency is about `N + T` plus the time to collect `Q` marks, or `X + T` for a node whose
 policy keeps it valid longer.

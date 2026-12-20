@@ -33,11 +33,13 @@ import java.util.Set;
  *     {@link AbandonedOperations}
  *   <li>{@code deleteHookVersion}: the version of the cleanup contract this node's instances require of the voter
  *     that deletes them, and that this node's own {@link StoreDeleteHook} fulfils if it votes. Opaque, compared
- *     exactly; at most 64 characters. Empty, the default, means unversioned: any voter with an empty version may
+ *     exactly; at most 64 ASCII letters, digits, {@code .}, {@code _} and {@code -}, so it's stored exactly
+ *     in any character set. Empty, the default, means unversioned: any voter with an empty version may
  *     delete the instance, including one that left the delete hook out. See docs/design.md#delete-hook-versions
  *   <li>{@code acceptsDeleteHookVersions}: further versions this node's delete hook can also clean up, e.g. the
  *     previous one during a migration. Local: only this voter accepts them; a voter of such a version doesn't
- *     accept this node's. Compared exactly, without patterns
+ *     accept this node's. Compared exactly, without patterns; at most {@link #MAX_ACCEPTED_DELETE_HOOK_VERSIONS},
+ *     each like {@code deleteHookVersion}
  * </ul>
  *
  * <p>{@code expiryThreshold}, {@code safetyMargin}, {@code minQuorum} and {@code deleteHookVersion} are the node's
@@ -61,6 +63,12 @@ public record EphemraConfig(
     Set<String> acceptsDeleteHookVersions) {
 
   public static final EphemraConfig DEFAULTS = builder().build();
+
+  /**
+   * The most {@code acceptsDeleteHookVersions} a config may have: with each version at most 64 ASCII characters,
+   * the stored config stays well within its {@code TEXT} column's 65,535 bytes (EPH-37).
+   */
+  public static final int MAX_ACCEPTED_DELETE_HOOK_VERSIONS = 64;
 
   public EphemraConfig {
     requirePositive(heartbeatInterval, "heartbeatInterval");
@@ -97,6 +105,12 @@ public record EphemraConfig(
     requireVersion(deleteHookVersion, "deleteHookVersion");
     if (acceptsDeleteHookVersions == null) {
       throw new IllegalArgumentException("acceptsDeleteHookVersions must be set");
+    }
+    if (acceptsDeleteHookVersions.size() > MAX_ACCEPTED_DELETE_HOOK_VERSIONS) {
+      // So the stored config always fits its column (EPH-37)
+      throw new IllegalArgumentException(
+          "acceptsDeleteHookVersions must have at most " + MAX_ACCEPTED_DELETE_HOOK_VERSIONS + " versions: "
+              + acceptsDeleteHookVersions.size());
     }
     for (String version : acceptsDeleteHookVersions) {
       requireVersion(version, "acceptsDeleteHookVersions");
@@ -190,12 +204,7 @@ public record EphemraConfig(
   }
 
   private static void requireVersion(String version, String name) {
-    if (version == null) {
-      throw new IllegalArgumentException(name + " must be set");
-    }
-    if (version.length() > 64) {
-      throw new IllegalArgumentException(name + " must be at most 64 characters: " + version);
-    }
+    DeleteHookVersions.check(version, name);
   }
 
   private static void requirePositive(Duration value, String name) {

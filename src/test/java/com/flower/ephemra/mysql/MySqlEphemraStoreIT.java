@@ -49,6 +49,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1881,6 +1882,79 @@ public class MySqlEphemraStoreIT {
 
     // utf8mb4_bin still pads: a trailing space matches, which is why Ephemra rejects ids ending in one
     assertEquals(List.of("N", "node-E"), nodesOf("E "));
+  }
+
+  /**
+   * EPH-36: on a database whose default character set isn't Unicode, the tables Ephemra creates still store ids and
+   * configs exactly: Unicode owner ids in their utf8mb4 columns, and the config, with its ASCII delete hook versions,
+   * in a utf8mb4 one. Creates a table group with the database's default set to latin1, then restores it.
+   */
+  @Test
+  void aNonUnicodeDatabaseDefaultStillStoresVersionsExactly() throws Exception {
+    MySqlTables latin1 = MySqlTables.withPrefix("l1_");
+    Row schema =
+        one(
+            "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA "
+                + "WHERE SCHEMA_NAME = DATABASE()");
+    String database = "`" + schema.getString(0).replace("`", "``") + "`";
+    for (String table : List.of(latin1.mark(), latin1.node(), latin1.entity())) {
+      sql("DROP TABLE IF EXISTS " + table);
+    }
+    sql("ALTER DATABASE " + database + " CHARACTER SET latin1 COLLATE latin1_swedish_ci");
+    try {
+      applySchema(latin1);
+    } finally {
+      sql(
+          "ALTER DATABASE " + database + " CHARACTER SET " + schema.getString(1) + " COLLATE "
+              + schema.getString(2));
+    }
+    try {
+      MySqlEphemraStore latin1Store = new MySqlEphemraStore(pool, latin1);
+      List<String> versions = List.of("claims-v2", "A.b_c-9", "");
+      for (String version : versions) {
+        EphemraConfig config =
+            EphemraConfig.builder()
+                .deleteHookVersion(version)
+                .acceptsDeleteHookVersions(Set.of("claims-v1", "x".repeat(64)))
+                .build();
+        String nodeId = "node-" + versions.indexOf(version);
+        await(
+            latin1Store.insertNode(
+                new InsertedNode(nodeId, "owner-\u0416", false, config), T0, StoreInsertHook.none()));
+        EphemeralNodeRecord stored =
+            await(latin1Store.readEphemeralNodesSnapshot()).records().stream()
+                .filter(n -> n.nodeId().equals(nodeId))
+                .findFirst()
+                .orElseThrow();
+        assertEquals("owner-\u0416", stored.ownerEntityId());
+        assertEquals(config, stored.config(), version);
+        // The policy voters judge it by requires exactly this version
+        assertEquals(StoredPolicy.known(config.policy()), stored.policy(), version);
+      }
+      List<String> columns = new ArrayList<>();
+      for (Row row :
+          await(
+              pool.query(
+                      "SELECT TABLE_NAME, COLUMN_NAME, CHARACTER_SET_NAME FROM information_schema.COLUMNS "
+                          + "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'l1\\_%' "
+                          + "AND CHARACTER_SET_NAME IS NOT NULL ORDER BY TABLE_NAME, COLUMN_NAME")
+                  .execute())) {
+        columns.add(row.getString(0) + "." + row.getString(1) + " " + row.getString(2));
+      }
+      assertEquals(
+          List.of(
+              "l1_ephemeral_entity.ephemeral_entity_id utf8mb4",
+              "l1_ephemeral_node.config utf8mb4",
+              "l1_ephemeral_node.ephemeral_node_id utf8mb4",
+              "l1_ephemeral_node.owner_entity_id utf8mb4",
+              "l1_ephemeral_node_mark.marked_node_id utf8mb4",
+              "l1_ephemeral_node_mark.marker_node_id utf8mb4"),
+          columns);
+    } finally {
+      for (String table : List.of(latin1.mark(), latin1.node(), latin1.entity())) {
+        sql("DROP TABLE IF EXISTS " + table);
+      }
+    }
   }
 
   /** Every id column, in Ephemra's tables, is utf8mb4_bin: a readiness check an operator can run too. */

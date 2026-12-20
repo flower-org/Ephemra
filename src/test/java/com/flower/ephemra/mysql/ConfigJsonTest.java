@@ -153,4 +153,32 @@ public class ConfigJsonTest {
     change.accept(object);
     return object.encode();
   }
+
+  /** EPH-37: the largest config the builder accepts fits the schema's {@code TEXT} column, and reads back exactly. */
+  @Test
+  void theLargestConfigFitsItsColumn() {
+    Set<String> accepted = new java.util.HashSet<>();
+    for (int i = 0; i < EphemraConfig.MAX_ACCEPTED_DELETE_HOOK_VERSIONS; i++) {
+      String index = String.valueOf(i);
+      accepted.add("x".repeat(64 - index.length()) + index);
+    }
+    EphemraConfig largest =
+        EphemraConfig.builder().deleteHookVersion("y".repeat(64)).acceptsDeleteHookVersions(accepted).build();
+    String json = ConfigJson.write(largest);
+    int bytes = json.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    // About 4.5 KB: ASCII versions aren't escaped
+    org.junit.jupiter.api.Assertions.assertTrue(bytes <= 65_535, bytes + " bytes");
+    assertEquals(largest, ConfigJson.read(json));
+    assertEquals(StoredPolicy.known(largest.policy()), ConfigJson.policy(json));
+  }
+
+  /** A stored version that isn't one, e.g. written by hand or corrupted, makes the policy malformed: withheld. */
+  @Test
+  void aStoredVersionThatIsntAsciiIsMalformed() {
+    for (String version : List.of("v\u0416", "v?")) {
+      JsonObject json = new JsonObject(ConfigJson.write(EphemraConfig.DEFAULTS)).put("deleteHookVersion", version);
+      assertEquals(StoredPolicy.Status.MALFORMED, ConfigJson.policy(json.encode()).status(), version);
+      assertNull(ConfigJson.read(json.encode()), version);
+    }
+  }
 }

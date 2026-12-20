@@ -91,6 +91,9 @@ leadership.close();
   yours. Rarely, a heartbeat reaching a member that hasn't applied its instance's insert yet makes the node give
   that instance up and start a new one (`EXPIRED_WHILE_HEALTHY`). See
   [Stale observations](docs/design.md#stale-observations).
+- Run the database in strict SQL mode (`STRICT_TRANS_TABLES`, the default on MySQL 8 and MariaDB 10.2.4 and
+  later). Ephemra checks ids' and configs' sizes before writing them, so valid input fits its columns, but without
+  strict mode a value that doesn't fit is silently cut short instead of rejected.
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT
   EXISTS` statements, if you'd rather run them from code than from the SQL file.
 - Ephemra stops waiting for a query that takes too long, but the query runs on: it keeps its connection until it
@@ -216,7 +219,8 @@ gradle :Ephemra:test
 ```
 
 `MySqlEphemraStoreIT` runs against a real database only when `EPHEMRA_MYSQL_HOST` is set. It creates the
-tables itself and **deletes all rows from them** before each test, so use a scratch database:
+tables itself and **deletes all rows from them** before each test, so use a scratch database in strict SQL mode,
+the default (one test writes an oversized id and expects it to be rejected):
 
 ```shell
 EPHEMRA_MYSQL_HOST=127.0.0.1 EPHEMRA_MYSQL_DATABASE=ephemra_test EPHEMRA_MYSQL_USER=ephemra \

@@ -28,9 +28,7 @@ public record NodePolicy(
     if (minQuorum < 1) {
       throw new IllegalArgumentException("minQuorum must be at least 1");
     }
-    if (deleteHookVersion == null || deleteHookVersion.length() > 64) {
-      throw new IllegalArgumentException("deleteHookVersion must be set, at most 64 characters");
-    }
+    DeleteHookVersions.check(deleteHookVersion, "deleteHookVersion");
   }
 
   /** {@code N - safetyMargin}: how long the instance stays valid after its last successful heartbeat was sent. */

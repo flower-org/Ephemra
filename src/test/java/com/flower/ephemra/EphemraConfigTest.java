@@ -151,4 +151,47 @@ public class EphemraConfigTest {
         Duration.ofMillis(2010).plusNanos(1),
         fractional.safetyMargin(Duration.ofMillis(2010).plusNanos(1)).build().safetyMargin());
   }
+
+  /** EPH-36: versions are ASCII, so they're stored exactly in any character set. */
+  @Test
+  void deleteHookVersionsAreAscii() {
+    for (String version : java.util.List.of("", "v2", "claims-v2", "A.b_c-9", "x".repeat(64))) {
+      assertEquals(version, EphemraConfig.builder().deleteHookVersion(version).build().deleteHookVersion());
+      assertTrue(
+          EphemraConfig.builder().acceptsDeleteHookVersions(Set.of(version)).build()
+              .acceptsDeleteHookVersion(version));
+      assertEquals(version, new NodePolicy(Duration.ofSeconds(10), Duration.ofSeconds(3), 1, version)
+          .deleteHookVersion());
+    }
+    // A latin1 database would store vЖ and v😀 as v?, and the driver sends a lone surrogate as ?
+    for (String version :
+        java.util.List.of(
+            "v\u0416", "v\uD83D\uDE00", "v\uD83D", "v?", "v 2", "v/2", "v\u00e9", "x".repeat(65))) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> EphemraConfig.builder().deleteHookVersion(version).build(),
+          version);
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> EphemraConfig.builder().acceptsDeleteHookVersions(Set.of("v1", version)).build(),
+          version);
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> new NodePolicy(Duration.ofSeconds(10), Duration.ofSeconds(3), 1, version),
+          version);
+    }
+  }
+
+  /** EPH-37: a bounded number of accepted versions, so the stored config fits its column. */
+  @Test
+  void aVoterAcceptsABoundedNumberOfVersions() {
+    Set<String> most = new java.util.HashSet<>();
+    for (int i = 0; i < EphemraConfig.MAX_ACCEPTED_DELETE_HOOK_VERSIONS; i++) {
+      most.add("v" + i);
+    }
+    assertEquals(most, EphemraConfig.builder().acceptsDeleteHookVersions(most).build().acceptsDeleteHookVersions());
+    most.add("one-too-many");
+    assertThrows(
+        IllegalArgumentException.class, () -> EphemraConfig.builder().acceptsDeleteHookVersions(most).build());
+  }
 }

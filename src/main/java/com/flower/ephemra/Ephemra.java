@@ -77,13 +77,9 @@ public final class Ephemra {
     if (id.endsWith(" ")) {
       throw new IllegalArgumentException(what + " mustn't end in a space: '" + id + "'");
     }
-    for (int i = 0; i < id.length(); i++) {
-      char c = id.charAt(i);
-      if (Character.isHighSurrogate(c) && i + 1 < id.length() && Character.isLowSurrogate(id.charAt(i + 1))) {
-        i++;
-      } else if (Character.isSurrogate(c)) {
-        throw new IllegalArgumentException(what + " has an unpaired surrogate at index " + i);
-      }
+    int unpaired = Utf16.unpairedSurrogate(id);
+    if (unpaired >= 0) {
+      throw new IllegalArgumentException(what + " has an unpaired surrogate at index " + unpaired);
     }
   }
 
