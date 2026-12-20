@@ -657,12 +657,13 @@ CREATE TABLE resource_claim (
 ) ENGINE = InnoDB;
 
 -- Acquire, as instance :me, in one transaction: fence the instance first (MySqlEphemraStore.fence);
--- both must update 1 row, else roll back
+-- both must update 1 row, else roll back. Acquired only once the transaction commits
 UPDATE ephemeral_node SET fence_count = fence_count + 1 WHERE ephemeral_node_id = :me;
 UPDATE resource_claim SET owner_node_id = :me, generation = generation + 1
  WHERE resource_id = :id AND owner_node_id IS NULL;
 
--- In the transaction of every protected operation: must update 1 row, else roll back
+-- In the transaction of every protected operation: must update 1 row, else roll back. Done only once it
+-- commits
 UPDATE resource_claim SET use_count = use_count + 1
  WHERE resource_id = :id AND owner_node_id = :me AND generation = :generation;
 
@@ -672,12 +673,21 @@ UPDATE resource_claim SET owner_node_id = NULL WHERE owner_node_id = :deleted;
 
 **Acquisition** is fenced on the instance itself. Without that, a process paused before acquiring could
 resume after its instance was deleted and its claims released, and claim a free resource with the deleted id:
-nothing would ever release it again. The fence writes the node row, as the instance's delete does: on a single
-server the row's lock serializes them, and on Galera certification fails one of them. So either the delete
-comes first, and the fence updates no row and the acquisition rolls back; or the acquisition comes first, and
-the delete runs after it, so its hook releases what was acquired. `fence_count` exists only for this: the fence
-must not touch `heartbeat_version`, which the delete is conditional on. On Galera the fence can conflict with a
-concurrent heartbeat, like any write to that row; retry the acquisition then.
+nothing would ever release it again. The fence and the delete both write the node row.
+The fence increments `fence_count` so it leaves `heartbeat_version` unchanged for the delete's version check.
+A fence that finds no row requires a rollback. On Galera a concurrent heartbeat can also conflict with the
+fence. After a confirmed conflict, retry the entire acquisition.
+
+**Act only after the commit.** On a single server the fence locks the node row until the transaction ends.
+On Galera a delete on another member can commit while the acquisition transaction is open. Even if every
+statement succeeded, the acquisition can still lose at commit. If the acquisition commits first, a competing
+delete may have to retry before its hook can release the claim.
+
+A confirmed rollback means the transaction had no effect. A connection loss during commit can leave the
+outcome unknown. Before acting on an acquisition, verify the expected owner and generation in an up-to-date
+read: on Galera, a causal one (`SET SESSION wsrep_sync_wait = 1` for that read), since a member may not have
+applied the commit yet. For a protected operation, verify its own outcome before acting or retrying, for example by checking
+a unique operation ID recorded in the same transaction. The claim alone cannot establish that outcome.
 
 **Use** is fenced on the claim. An old owner's operation and the release by the delete hook both write the same
 claim row: its lock, or certification, lets only one of them commit. The protected update must change the row,

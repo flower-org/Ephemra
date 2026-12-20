@@ -77,7 +77,8 @@ leadership.close();
 - A paused process (a long GC pause, a frozen VM) may act on an instance it has already lost before its
   listener is told. `isCurrent(nodeId)` and `remainingValidity()` check the local deadline right before acting,
   but for locks and leadership, fence the resource itself: fence acquisitions on the instance with
-  `MySqlEphemraStore.fence(tx, nodeId)`, and uses on the claim; see
+  `MySqlEphemraStore.fence(tx, nodeId)`, and uses on the claim, and act on either only once its transaction has
+  committed: on Galera, a fence that succeeded can still lose at commit. See
   [Guarantees and fencing](docs/design.md#guarantees-and-fencing).
 - `close()` tells the listener the node is lost (`CLOSED`) and stops it; voting nodes then delete its row. After
   `close()`, no new instance is established, not even one whose insert has just succeeded. It
@@ -220,3 +221,8 @@ EPHEMRA_MYSQL_PASSWORD=... gradle :Ephemra:test
 `EPHEMRA_MYSQL_PORT` defaults to 3306. The test user needs all privileges on the scratch database, and the global
 `PROCESS` privilege: the single-server race tests read `information_schema.INNODB_TRX` to see which statement a
 competing transaction waits at.
+
+To run the two Galera race tests, point `EPHEMRA_MYSQL_HOST` and `EPHEMRA_GALERA_HOST_2` directly at
+different members of the same cluster. Set `EPHEMRA_GALERA_PORT_2` if the second port differs from
+`EPHEMRA_MYSQL_PORT`. Both members must serve the same scratch database. Run `gradle :Ephemra:test --rerun`
+to force a fresh run. Without the second host, the membership and fenced acquisition races are skipped.

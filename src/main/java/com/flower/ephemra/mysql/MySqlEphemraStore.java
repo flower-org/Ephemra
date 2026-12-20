@@ -361,17 +361,29 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   /**
    * Fences an acquisition on an instance, in the caller's transaction {@code tx}: completes with true if the
-   * instance {@code nodeId} still exists, and from then on it can't be deleted until {@code tx} ends.
+   * instance {@code nodeId} still exists as {@code tx} sees it.
    *
-   * <p>Use it in every transaction that acquires something the delete hook releases, e.g. a claim on a resource,
-   * before acquiring it, and roll back on false. It serializes the acquisition with the instance's delete: on a
-   * single server through the node row's lock, on Galera through a certification conflict on that row. So either
-   * the delete comes first and the acquisition fails, or the acquisition comes first and the delete hook, which
-   * runs after it, releases what it acquired. Checking validity locally can't do that: the process may pause
-   * between the check and the acquisition.
+   * <p><b>Act on an acquisition only after its transaction has committed.</b> On a single server the node
+   * row's lock makes a concurrent delete wait until {@code tx} ends. On Galera a delete on another member can
+   * commit while {@code tx} is open. Every statement in {@code tx}, including the fence, can succeed and its
+   * commit can still fail with a conflict.
    *
-   * <p>It writes the node row: on Galera, it can fail with a certification conflict against a concurrent
+   * <p>Call this before acquiring anything the delete hook releases, and roll back on false. If the delete
+   * commits first, the fence finds no row or the acquisition transaction loses the race. If the acquisition
+   * commits first, a competing delete may need to retry before its hook can release the claim.
+   *
+   * <p>A confirmed rollback leaves nothing acquired. If the commit acknowledgement is lost, the outcome is
+   * unknown. Before acting, verify the expected owner and generation against an up-to-date claim: on Galera, read
+   * it causally ({@code wsrep_sync_wait = 1}), since a member may not have applied the commit yet. For a
+   * protected operation with an uncertain outcome, verify that specific operation's result before acting or
+   * retrying. The claim alone cannot tell you whether the operation committed.
+   *
+   * <p>It writes the node row: on Galera, it can also fail with a certification conflict against a concurrent
    * heartbeat, like any write; retry the transaction then.
+   *
+   * <p>The same holds for each later use of what was acquired: make it conditional on the claim, e.g. its owner and
+   * generation, in its own transaction, and act on it only once that commits. See "Guarantees and fencing" in
+   * docs/design.md.
    */
   public CompletableFuture<Boolean> fence(SqlConnection tx, String nodeId) {
     return toCompletable(tx.preparedQuery(fenceSql).execute(Tuple.of(nodeId)).map(rows -> rows.rowCount() == 1));

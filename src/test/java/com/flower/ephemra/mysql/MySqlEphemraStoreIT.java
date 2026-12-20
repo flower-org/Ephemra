@@ -1300,6 +1300,91 @@ public class MySqlEphemraStoreIT {
   }
 
   /**
+   * Both acquisition statements succeed on member 1 while member 2 sees the resource as free. Only the node
+   * row, written by fence and deleted by the sweep, forces a conflict. Exercise both commit orders.
+   */
+  @Test
+  void onGaleraFencedAcquisitionAndDeleteConflictAndSettle() throws Exception {
+    String host2 = System.getenv("EPHEMRA_GALERA_HOST_2");
+    assumeTrue(host2 != null, "EPHEMRA_GALERA_HOST_2 not set");
+    causalReadFailures.clear();
+    Pool member1 = causalPool(System.getenv("EPHEMRA_MYSQL_HOST"), env("EPHEMRA_MYSQL_PORT", "3306"));
+    Pool member2 = causalPool(host2, env("EPHEMRA_GALERA_PORT_2", env("EPHEMRA_MYSQL_PORT", "3306")));
+    try {
+      insertVoters("B");
+      sql("INSERT INTO " + CLAIMS + " (resource_id, owner_node_id, generation) VALUES ('r', NULL, 0)");
+      RecordingStore deleter = new RecordingStore(member2);
+
+      // Delete commits while the fenced acquisition is still open. The first failure must be at COMMIT.
+      DeleteRequest first = markedClaimOwner("n1");
+      long before = galeraConflicts(member1);
+      SqlConnection owner = await(member1.getConnection());
+      try {
+        Transaction tx = await(owner.begin());
+        assertTrue(await(acquire(owner, "n1", "r")));
+        assertTrue(await(deleter.store.delete(first, IT_RELEASE_CLAIMS)));
+        ExecutionException rejected = assertThrows(ExecutionException.class, () -> await(tx.commit()));
+        assertGaleraConflict(rejected.getCause());
+      } finally {
+        await(owner.close());
+      }
+      assertGaleraConflictCounted(member1, before);
+      assertClaimOnBoth(member1, member2, List.of(), "r: null, 0");
+
+      // Now hold the delete after the hook saw no claim. Committing the acquisition must invalidate that
+      // delete, or it could remove the node and leave a dangling claim.
+      DeleteRequest second = markedClaimOwner("n2");
+      long beforeDelete = galeraConflicts(member2);
+      CompletableFuture<Void> checked = new CompletableFuture<>();
+      CompletableFuture<Void> proceed = new CompletableFuture<>();
+      CompletableFuture<Boolean> deletion;
+      SqlConnection nextOwner = await(member1.getConnection());
+      try {
+        Transaction tx = await(nextOwner.begin());
+        assertTrue(await(acquire(nextOwner, "n2", "r")));
+        deletion =
+            deleter.store.delete(
+                second,
+                (connection, node) ->
+                    IT_RELEASE_CLAIMS.onDelete(connection, node)
+                        .thenRun(() -> checked.complete(null))
+                        .thenCompose(v -> proceed.orTimeout(10, TimeUnit.SECONDS)));
+        await(CompletableFuture.anyOf(checked, deletion));
+        assertTrue(checked.isDone(), "delete reached the hook before acquisition committed");
+        await(tx.commit());
+      } finally {
+        proceed.complete(null);
+        await(nextOwner.close());
+      }
+      assertFalse(committed(deletion, deleter, MySqlEphemraStoreIT::assertGaleraConflict));
+      assertGaleraConflictCounted(member2, beforeDelete);
+      assertClaimOnBoth(member1, member2, List.of("n2"), "r: n2, 1");
+
+      // A fresh delete sees the committed claim and releases it without rolling back the generation.
+      assertTrue(await(deleter.store.delete(second, IT_RELEASE_CLAIMS)));
+      assertClaimOnBoth(member1, member2, List.of(), "r: null, 1");
+    } finally {
+      await(member1.close());
+      await(member2.close());
+    }
+  }
+
+  private static DeleteRequest markedClaimOwner(String id) throws Exception {
+    await(store.insertNode(inserted(id, "A", false), T0, StoreInsertHook.none()));
+    assertTrue(await(store.upsertMark(new NodeMark(id, "B", 0, 5000, T0))));
+    return request(record(id), List.of("B"), 1);
+  }
+
+  private static void assertClaimOnBoth(Pool member1, Pool member2, List<String> nodes, String claim)
+      throws Exception {
+    for (Pool member : List.of(member1, member2)) {
+      assertEquals(nodes, nodesOf(member, "A"));
+      assertEquals(List.of(claim), claims(member));
+    }
+    assertCausalReads();
+  }
+
+  /**
    * On Galera, with connections pinned to two members (EPHEMRA_MYSQL_HOST, and EPHEMRA_GALERA_HOST_2 /
    * EPHEMRA_GALERA_PORT_2; skipped without them): the README's hooks run in both transactions before either commits,
    * {@link #OFFLINE_IF_LAST} in each delete and {@link #ONLINE_IF_OWNED} in the insert. Each writes the entity's row,
@@ -1704,9 +1789,13 @@ public class MySqlEphemraStoreIT {
 
   /** The claims, as {@code resource: owner, generation}. */
   private static List<String> claims() throws Exception {
+    return claims(pool);
+  }
+
+  private static List<String> claims(Pool member) throws Exception {
     List<String> claims = new ArrayList<>();
     for (Row row :
-        await(pool.query("SELECT resource_id, owner_node_id, generation FROM " + CLAIMS + " ORDER BY 1").execute())) {
+        await(member.query("SELECT resource_id, owner_node_id, generation FROM " + CLAIMS + " ORDER BY 1").execute())) {
       claims.add(row.getString(0) + ": " + row.getString(1) + ", " + row.getLong(2));
     }
     return claims;
