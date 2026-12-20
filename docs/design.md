@@ -754,9 +754,21 @@ can't serve as tokens.
 
 ## Single server vs Galera
 
-The protocol is the same on both. What differs is how the database behaves underneath.
+Ephemra supports one standalone server (MySQL, MariaDB or Percona Server for MySQL) or one Galera cluster
+(including MariaDB Galera Cluster and Percona XtraDB Cluster).
+All nodes in a group must use the same database and rely on it to preserve acknowledged commits
+across recovery and failover.
 
-### Single MySQL server
+**Asynchronous replication.** Keep asynchronous replicas out of Ephemra's read and write paths, including
+after failover. Suppose a voter commits a node deletion and its hook releases a claim. The server
+acknowledges the commit, then fails before the replica receives it. Promoting that replica brings back
+both the node and the claim. Ephemra's version checks and quorum cannot recover the missing transaction.
+
+Galera can also serve a stale read while a member applies writes. Within the primary component, conflicting
+writes still undergo certification against the cluster's shared transaction order. A promoted asynchronous
+replica can instead accept writes without ever receiving the missing commit.
+
+### Standalone server
 
 - One clock and one serialization point. The conditional update is trivially race-free.
 - The server is a single point of failure. While it is down, no heartbeats succeed and nothing is deleted.

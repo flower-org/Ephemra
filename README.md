@@ -1,10 +1,20 @@
 # Ephemra
 
-ZooKeeper-style ephemeral nodes on MySQL, MariaDB or Galera. A node lives while it heartbeats; when the
+ZooKeeper-style ephemeral nodes on MySQL, MariaDB or Percona Server for MySQL. A node lives while it heartbeats. When the
 heartbeats stop, a quorum of **voting nodes** deletes it, committing your delete hook's changes with it. Fully non-blocking: each node runs as Flows on a [Flower](https://github.com/flower-org/flower) engine, and uses the
 Vert.x reactive MySQL client for the database.
 
 See [docs/design.md](docs/design.md) for the protocol, and [docs/flows](docs/flows) for diagrams of its Flows.
+
+## Database requirements
+
+Use **one standalone server** (MySQL, MariaDB or Percona Server for MySQL) or **one Galera cluster**
+(including MariaDB Galera Cluster and Percona XtraDB Cluster).
+Route all Ephemra reads and writes to that server or to members of the cluster's primary component.
+
+**Asynchronous replicas are unsupported for Ephemra traffic or failover.** Promoting a replica that
+missed an acknowledged delete can bring back the deleted node and undo its cleanup. See
+[Single server vs Galera](docs/design.md#single-server-vs-galera) for why Galera can tolerate stale reads.
 
 ## Usage
 
@@ -254,13 +264,22 @@ gradle :Ephemra:test
 ```
 
 `MySqlEphemraStoreIT` runs against a real database only when `EPHEMRA_MYSQL_HOST` is set. It creates the
-tables itself and **deletes all rows from them** before each test, so use a scratch database in strict SQL mode,
-the default (one test writes an oversized id and expects it to be rejected):
+tables itself and **deletes all rows from them** before each test, so use a scratch database in strict SQL mode.
 
 ```shell
 EPHEMRA_MYSQL_HOST=127.0.0.1 EPHEMRA_MYSQL_DATABASE=ephemra_test EPHEMRA_MYSQL_USER=ephemra \
 EPHEMRA_MYSQL_PASSWORD=... gradle :Ephemra:test
 ```
+
+With Vert.x 4.5.38 and strict SQL mode, all single-server integration tests passed on Oracle MySQL
+Community Server 8.4.11, MariaDB 11.4.5 and Percona Server for MySQL 8.4.13-13. The full suite,
+including both Galera race tests, passed on a two-member Percona XtraDB Cluster 8.4.13-13.1.
+
+If `upsertMarkReportsWhetherItWrote` fails because no `ExecutionException` was thrown, check
+`SELECT @@SESSION.sql_mode` on a test connection for `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`.
+The test deliberately sends a 65-character marker id to a `VARCHAR(64)` column. On MariaDB 11.4.5 with
+only `NO_ENGINE_SUBSTITUTION` enabled, the server truncated the id. The shortened id matched no node,
+so the store returned `false` for a missing marker and the test never saw the expected length error.
 
 `EPHEMRA_MYSQL_PORT` defaults to 3306. The test user needs all privileges on the scratch database, and the global
 `PROCESS` privilege: the single-server race tests read `information_schema.INNODB_TRX` to see which statement a
