@@ -130,6 +130,17 @@ id. This is the same for voting and non-voting nodes:
 
    If this updates 0 rows, there's no row with the instance's id: it's **lost** (and an anomaly, if the node
    believed itself healthy).
+
+   A heartbeat that fails, e.g. on a refused connection, or is withheld (see
+   [Connections and timeouts](#connections-and-timeouts)) is retried sooner than `H` (EPH-24), so a short outage
+   doesn't cost the instance. The retry delay backs off from `H / 10`, doubling up to `H`, and is at most half
+   the time left to the local loss deadline, so attempts continue right up to it. It's jittered down by up to
+   half, so nodes that failed together don't retry together, and never less than `H / 20`, so there's no tight
+   loop near the deadline: at most one attempt per `H / 20`. With the defaults, an outage whose heartbeats fail
+   at once, on a node scheduled on time, sees 8 to 13 attempts in a whole deadline's worth; failures that take
+   longer, or late scheduling, mean fewer. A successful heartbeat goes back to `H`. Retries don't move the deadline; only a
+   successful heartbeat does, from when it was sent. A heartbeat that hangs is abandoned after at most `H`, and
+   retried at once.
 3. **Local loss deadline**: if no heartbeat completes for `N - safetyMargin` seconds, measured on the node's
    monotonic clock from when it *sent* its last successful heartbeat, the instance is lost, even if the
    database is unreachable. Voting nodes can't start measuring before that heartbeat committed, so this keeps
@@ -1002,7 +1013,7 @@ against a real database when `EPHEMRA_MYSQL_HOST` is set; see the README.
 
 | Setting | `EphemraConfig` field | Meaning | Default |
 |---------|-----------------------|---------|---------|
-| `H` | `heartbeatInterval` | Pause between a node's heartbeats | 3 s |
+| `H` | `heartbeatInterval` | Pause between a node's heartbeats; a failed one is retried sooner (see [Keeping a node alive](#keeping-a-node-alive)) | 3 s |
 | `N` | `expiryThreshold` | Stall time before a voter marks a node, or stops counting a voting node as live | 10 s (≥ 3 × `H`) |
 | `T` | `tickInterval` | Pause between a voting node's Mark/Check/Delete ticks; `T + N / 1000 ≤ safetyMargin` | 2 s (≤ `H`) |
 | | `safetyMargin` | A node gives an instance up this much earlier than `N` | 3 s |
@@ -1048,6 +1059,7 @@ policy keeps it valid longer.
 | A voter's sweep query or delete hook hangs | After `sweepTimeout` the sweep abandons the operation. A hung read blocks new plans until it settles. A hook past `sweepTimeout` fails its transaction: the store closes its connection, which rolls back, so nothing the hook writes afterwards takes effect. |
 | Voters heartbeat, but their sweeps fail | They count in the quorum without voting; past `V - Q` such voters, nothing is deleted. `sweepHealth()` shows it, and each logs a warning; alert on it rather than lowering the quorum. |
 | Queries keep hanging, e.g. a degraded database | At capacity, each category withholds work until an operation settles, e.g. on connection idle timeout. A hung snapshot read blocks new sweep plans. If heartbeats also stall, the node loses its instance at its deadline and new attempts back off. |
+| A node loses the database briefly | Failed heartbeats are retried with backoff and jitter, every `H / 20` to `H`, and more often near the deadline; once one succeeds before the deadline, the instance carries on. |
 | A node can't reach the database | It reports its instance lost at its local deadline, retries establishing new ones with backoff, and succeeds once the database is back. |
 | The last two nodes of an entity are deleted on different Galera members, or a replacement's insert races the last delete | With hooks that keep a status, both transactions write the entity's row: certification commits one and aborts the other, which is retried; the status settles to match the rows. See [Entity membership](#entity-membership). |
 | Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is deleted by voters. |

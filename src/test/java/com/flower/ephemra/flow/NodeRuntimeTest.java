@@ -107,6 +107,39 @@ public class NodeRuntimeTest {
     assertEquals(new AbandonedOperations(limit, limit + 1, 2), voter.abandonedSweepOperations());
   }
 
+  /** EPH-24, with the defaults' H = 3 s, and the jitter at its low end: half the nominal delay. */
+  @Test
+  void aFailedHeartbeatsRetryDelayBacksOffAndStaysWithinTheDeadline() {
+    NodeRuntime node =
+        NodeRuntime.create(
+            "A",
+            false,
+            EphemraConfig.DEFAULTS,
+            new UnusedStore(),
+            StoreInsertHook.none(),
+            StoreDeleteHook.none(),
+            null,
+            Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
+            System::nanoTime,
+            () -> 0,
+            new EphemeralNodeListener() {},
+            anomaly -> {});
+    long far = Duration.ofSeconds(60).toNanos();
+    long ms = 1_000_000L;
+    // H / 10 doubling up to H, halved by the jitter
+    assertEquals(150 * ms, node.heartbeatRetryNanos(1, far));
+    assertEquals(300 * ms, node.heartbeatRetryNanos(2, far));
+    assertEquals(600 * ms, node.heartbeatRetryNanos(3, far));
+    assertEquals(1200 * ms, node.heartbeatRetryNanos(4, far));
+    assertEquals(1500 * ms, node.heartbeatRetryNanos(5, far));
+    assertEquals(1500 * ms, node.heartbeatRetryNanos(1000, far));
+    // At most half the time left, so attempts continue up to the deadline...
+    assertEquals(250 * ms, node.heartbeatRetryNanos(5, 1000 * ms));
+    // ...but never less than H / 20
+    assertEquals(150 * ms, node.heartbeatRetryNanos(5, 100 * ms));
+    assertEquals(150 * ms, node.heartbeatRetryNanos(5, 0));
+  }
+
   @Test
   void lifecycleFuturesCompleteOutsideTheNodesLock() {
     List<String> held = new CopyOnWriteArrayList<>();

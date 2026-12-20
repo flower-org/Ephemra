@@ -6,7 +6,9 @@ import com.flower.ephemra.flow.HeartbeatFlow;
 import com.flower.ephemra.flow.NodeRuntime;
 import com.flower.ephemra.store.EphemraStore;
 import java.time.Clock;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
 import javax.annotation.Nullable;
 
@@ -69,6 +71,7 @@ public final class Ephemra {
     private Consumer<Anomaly> anomalyListener = anomaly -> {};
     private Clock clock = Clock.systemUTC();
     private LongSupplier nanoTime = System::nanoTime;
+    private DoubleSupplier jitter = () -> ThreadLocalRandom.current().nextDouble();
 
     private NodeBuilder(FlowerEngine flower, EphemraStore<TX> store, String ownerEntityId) {
       if (ownerEntityId.isEmpty() || ownerEntityId.length() > 64) {
@@ -143,6 +146,12 @@ public final class Ephemra {
       return this;
     }
 
+    /** Uniform in [0, 1), spreading heartbeat retries; for deterministic tests. */
+    NodeBuilder<TX> jitter(DoubleSupplier value) {
+      jitter = value;
+      return this;
+    }
+
     /**
      * Starts a new node. Returns right away; {@link EphemeralNode#established()} completes once it's established,
      * and establishing is retried until then.
@@ -159,6 +168,7 @@ public final class Ephemra {
               storeLossHook,
               clock,
               nanoTime,
+              jitter,
               listener,
               anomalyListener);
       node.trackFlow(

@@ -7,7 +7,8 @@ import java.util.Set;
  * Protocol timing and quorum settings. See docs/design.md#configuration.
  *
  * <ul>
- *   <li>{@code heartbeatInterval}: {@code H}: how often owners heartbeat each node
+ *   <li>{@code heartbeatInterval}: {@code H}: how often owners heartbeat each node. A failed heartbeat is retried
+ *     sooner, from {@code H / 20} up, with backoff and jitter; see docs/design.md#keeping-a-node-alive
  *   <li>{@code expiryThreshold}: {@code N}: stall time before a voting node marks a node, and after which it stops
  *     counting another voting node as live
  *   <li>{@code tickInterval}: {@code T}: pause between the end of one expiry sweep tick and the start of the next.

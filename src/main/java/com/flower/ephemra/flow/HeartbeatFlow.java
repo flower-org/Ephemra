@@ -67,6 +67,8 @@ public class HeartbeatFlow {
   @State(init = Init.INITIALIZED) CompletableFuture<Void> wrapUp = CompletableFuture.completedFuture(null);
   /** Consecutive failed attempts to establish an instance. */
   @State(init = Init.INITIALIZED) Integer failures = 0;
+  /** The current instance's consecutive failed or withheld heartbeats: PAUSE retries sooner (EPH-24). */
+  @State(init = Init.INITIALIZED) Integer heartbeatFailures = 0;
 
   public HeartbeatFlow(NodeRuntime node) {
     this.node = node;
@@ -123,7 +125,9 @@ public class HeartbeatFlow {
       @In CompletableFuture<Void> insert,
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
-      @InOut InOutPrm<Integer> failures,
+      // Not set on close
+      @InOut(out = Output.OPTIONAL) InOutPrm<Integer> failures,
+      @Out(out = Output.OPTIONAL) OutPrm<Integer> heartbeatFailures,
       @StepRef(note = "inserted, within the loss deadline: established") Transition PAUSE,
       @StepRef(note = "insert failed, withheld, timed out, or handled past the deadline: instance lost, retry")
           Transition BACKOFF,
@@ -133,6 +137,7 @@ public class HeartbeatFlow {
       // The deadline decides, not the wait's timeout: the result may be handled late, e.g. after a freeze
       if (error == null && node.remainingNanos(instance) > 0) {
         failures.setOutValue(0);
+        heartbeatFailures.setOutValue(0);
         if (node.established(instance)) {
           return PAUSE;
         } else {
@@ -183,12 +188,24 @@ public class HeartbeatFlow {
 
   // ---------------------------------------------------------------- PAUSE and HEARTBEAT
 
-  /** Waits {@code H} before the next heartbeat, but never past the local loss deadline. */
-  @StepFunction(transit = "AFTER_PAUSE", note = "Wait min(H, time to deadline); wake on close")
+  /**
+   * Waits {@code H} before the next heartbeat, or, after a failed or withheld one, a shorter jittered retry delay
+   * (EPH-24; see {@link NodeRuntime#heartbeatRetryNanos}); never past the local loss deadline.
+   */
+  @StepFunction(
+      transit = "AFTER_PAUSE",
+      note = "Wait min(H, time to deadline), or a shorter jittered retry delay after a failed heartbeat; wake on close")
   static CompletableFuture<Optional<CompletableFuture<?>>> PAUSE(
-      @In NodeRuntime node, @In EphemeralNodeInstance instance, @EventBus FlowEventBus bus) {
+      @In NodeRuntime node,
+      @In EphemeralNodeInstance instance,
+      @In Integer heartbeatFailures,
+      @EventBus FlowEventBus bus) {
     long remaining = node.remainingNanos(instance);
-    return bus.next(NodeRuntime.nanos(Math.min(node.config.heartbeatInterval().toNanos(), remaining)));
+    long pause =
+        heartbeatFailures == 0
+            ? node.config.heartbeatInterval().toNanos()
+            : node.heartbeatRetryNanos(heartbeatFailures, remaining);
+    return bus.next(NodeRuntime.nanos(Math.min(pause, remaining)));
   }
 
   @TransitFunction
@@ -250,7 +267,8 @@ public class HeartbeatFlow {
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
       @Out(out = Output.OPTIONAL) OutPrm<LossReason> lossReason,
-      @StepRef(note = "heartbeat updated the node, failed, or was withheld: keep going") Transition PAUSE,
+      @InOut(out = Output.OPTIONAL) InOutPrm<Integer> heartbeatFailures,
+      @StepRef(note = "heartbeat updated the node: pause H; failed or withheld: retry sooner") Transition PAUSE,
       @StepRef(note = "attempt didn't complete within H, before the deadline: retry") Transition HEARTBEAT,
       @StepRef(note = "loss deadline passed, node deleted, or close requested: instance lost")
           Transition EPHEMERAL_NODE_LOST) {
@@ -260,6 +278,7 @@ public class HeartbeatFlow {
         // The heartbeat updated the row: the deadline counts from when it was sent, unless the deadline it renews
         // has already passed, e.g. when this is handled late, after a freeze. Expiry is final
         if (node.renew(instance, inFlight.sentNanos())) {
+          heartbeatFailures.setOutValue(0);
           return PAUSE;
         } else {
           lossReason.setOutValue(LossReason.ABANDON);
@@ -279,8 +298,10 @@ public class HeartbeatFlow {
         lossReason.setOutValue(LossReason.RECORD_NOT_FOUND);
         return EPHEMERAL_NODE_LOST;
       }
-      // The heartbeat failed, or was withheld. Not lost yet: the local loss deadline decides
-      node.warn("heartbeat of " + instance.nodeId + " failed", error);
+      // The heartbeat failed, or was withheld. Not lost yet: the local loss deadline decides. A fast failure,
+      // e.g. a refused connection, is retried well before H, so a short outage needn't cost the instance (EPH-24)
+      heartbeatFailures.setOutValue(heartbeatFailures.getInValue() + 1);
+      node.warn("heartbeat of " + instance.nodeId + " failed; retrying", error);
       return PAUSE;
     }
     if (fired.isEmpty()) {

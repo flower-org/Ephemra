@@ -548,6 +548,91 @@ public class EphemraSimulationTest {
     assertEquals("ACTIVE", store.status(recorder.last()));
   }
 
+  // EPH-24: a failed heartbeat is retried well before H, with backoff and jitter; the loss deadline is unchanged.
+  // With the defaults, H = 3 s and the deadline is N - safetyMargin = 7 s after the last successful send.
+
+  /** A non-voting node on the default config, with a fixed jitter, established at 0. */
+  private NodeRuntime defaultNode(SimProcess process, Recorder recorder, double jitter) {
+    NodeRuntime node = (NodeRuntime) process.nodes().jitter(() -> jitter).listener(recorder).start();
+    sim.runReady();
+    assertNotNull(node.currentNodeId());
+    return node;
+  }
+
+  /** Review 4's case: an outage from 2.999 s to 6.001 s cost the instance at 7 s, though the database was back. */
+  @Test
+  void aShortOutageDoesntCostTheInstance() {
+    for (double jitter : new double[] {0, 0.5, 0.999}) {
+      SimProcess a = new SimProcess("A" + jitter, Duration.ZERO, EphemraConfig.DEFAULTS);
+      Recorder recorder = new Recorder();
+      NodeRuntime node = defaultNode(a, recorder, jitter);
+      String first = node.currentNodeId();
+
+      advanceSeconds(2.999);
+      a.connection.connected = false;
+      advanceSeconds(3.002);
+      a.connection.connected = true;
+      advanceSeconds(10);
+
+      assertEquals(List.of("established " + first), recorder.events, "jitter " + jitter);
+      assertEquals(first, node.currentNodeId());
+      a.crash();
+    }
+  }
+
+  @Test
+  void aLongOutageStillLosesTheInstanceAtItsDeadline() {
+    for (double jitter : new double[] {0, 0.999}) {
+      SimProcess a = new SimProcess("A" + jitter, Duration.ZERO, EphemraConfig.DEFAULTS);
+      Recorder recorder = new Recorder();
+      NodeRuntime node = defaultNode(a, recorder, jitter);
+      String first = node.currentNodeId();
+      long start = sim.nanoTime();
+
+      advanceSeconds(2.999);
+      a.connection.connected = false;
+      // Sample finely, to see when each heartbeat is sent
+      List<Long> sent = new ArrayList<>();
+      int count = a.connection.heartbeatsSent.get();
+      for (int i = 0; i < 500 && recorder.events.size() == 1; i++) {
+        advanceSeconds(0.01);
+        int now = a.connection.heartbeatsSent.get();
+        for (; count < now; count++) {
+          sent.add(sim.nanoTime() - start);
+        }
+      }
+
+      // Lost when the deadline passes, 7 s after the last successful send at 0, neither sooner nor later
+      assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events);
+      long lostAt = sim.nanoTime() - start;
+      assertTrue(lostAt > 6_990_000_000L && lostAt <= 7_010_000_000L, "lost at " + lostAt);
+      // Retries kept coming until close to the deadline, never more often than H / 20, and none past it
+      assertTrue(sent.size() >= 5 && sent.size() <= 15, "jitter " + jitter + ": " + sent);
+      assertTrue(sent.get(sent.size() - 1) >= 6_500_000_000L, "a retry in the last 0.5 s: " + sent);
+      assertTrue(sent.get(sent.size() - 1) < 7_000_000_000L);
+      for (int i = 1; i < sent.size(); i++) {
+        assertTrue(sent.get(i) - sent.get(i - 1) >= 140_000_000L, "at least H / 20 apart: " + sent);
+      }
+      a.crash();
+    }
+  }
+
+  @Test
+  void afterRecoveryHeartbeatsReturnToTheirInterval() {
+    SimProcess a = new SimProcess("A", Duration.ZERO, EphemraConfig.DEFAULTS);
+    NodeRuntime node = defaultNode(a, new Recorder(), 0.5);
+    advanceSeconds(2.999);
+    a.connection.connected = false;
+    advanceSeconds(1.5);
+    a.connection.connected = true;
+    advanceSeconds(3);
+    // Recovered by now; the backoff is reset, and heartbeats go back to one per H
+    int before = a.connection.heartbeatsSent.get();
+    advanceSeconds(9);
+    assertEquals(before + 3, a.connection.heartbeatsSent.get());
+    assertNotNull(node.currentNodeId());
+  }
+
   @Test
   void failedAttemptsAreRetriedWithBackoff() {
     SimProcess a = new SimProcess("A");

@@ -30,8 +30,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.logging.Level;
@@ -54,6 +56,8 @@ public final class NodeRuntime implements EphemeralNode {
   final EphemraStore<?> store;
   final Clock clock;
   private final LongSupplier nanoTime;
+  /** Uniform in [0, 1): spreads heartbeat retries (EPH-24). */
+  private final DoubleSupplier jitter;
   /** Runs the conditional delete, with the delete hook. */
   private final Function<InsertedNode, CompletableFuture<Void>> inserter;
   private final Function<DeleteRequest, CompletableFuture<Boolean>> deleter;
@@ -128,6 +132,7 @@ public final class NodeRuntime implements EphemeralNode {
       @Nullable Function<LostNode, CompletableFuture<Void>> storeLossHookRunner,
       Clock clock,
       LongSupplier nanoTime,
+      DoubleSupplier jitter,
       EphemeralNodeListener listener,
       Consumer<Anomaly> anomalyListener) {
     this.ownerEntityId = ownerEntityId;
@@ -142,6 +147,7 @@ public final class NodeRuntime implements EphemeralNode {
     this.storeLossHookRunner = storeLossHookRunner;
     this.clock = clock;
     this.nanoTime = nanoTime;
+    this.jitter = jitter;
     this.sweepTicks = new SweepTicks(ownerEntityId, nanoTime.getAsLong(), config.expiryThreshold().toNanos());
     this.listener = listener;
     this.anomalyListener = anomalyListener;
@@ -157,6 +163,35 @@ public final class NodeRuntime implements EphemeralNode {
       @Nullable StoreLossHook<TX> storeLossHook,
       Clock clock,
       LongSupplier nanoTime,
+      EphemeralNodeListener listener,
+      Consumer<Anomaly> anomalyListener) {
+    return create(
+        ownerEntityId,
+        voting,
+        config,
+        store,
+        storeInsertHook,
+        storeDeleteHook,
+        storeLossHook,
+        clock,
+        nanoTime,
+        () -> ThreadLocalRandom.current().nextDouble(),
+        listener,
+        anomalyListener);
+  }
+
+  /** Like the other {@code create}, with {@code jitter}, uniform in [0, 1), spreading heartbeat retries. */
+  public static <TX> NodeRuntime create(
+      String ownerEntityId,
+      boolean voting,
+      EphemraConfig config,
+      EphemraStore<TX> store,
+      StoreInsertHook<TX> storeInsertHook,
+      StoreDeleteHook<TX> storeDeleteHook,
+      @Nullable StoreLossHook<TX> storeLossHook,
+      Clock clock,
+      LongSupplier nanoTime,
+      DoubleSupplier jitter,
       EphemeralNodeListener listener,
       Consumer<Anomaly> anomalyListener) {
     if (voting && storeDeleteHook == StoreDeleteHook.<TX>none()) {
@@ -184,6 +219,7 @@ public final class NodeRuntime implements EphemeralNode {
             : lostNode -> store.runLossHook(lostNode, storeLossHook, config.wrapUpTimeout()),
         clock,
         nanoTime,
+        jitter,
         listener,
         anomalyListener);
   }
@@ -447,6 +483,23 @@ public final class NodeRuntime implements EphemeralNode {
 
   long remainingNanos(EphemeralNodeInstance instance, long now) {
     return instance.remainingNanos(now, lossTimeoutNanos());
+  }
+
+  /**
+   * How long to wait before retrying after {@code failures} consecutive failed or withheld heartbeats (EPH-24): a
+   * backoff from {@code H / 10}, doubling up to {@code H}, and at most half the {@code remaining} time to the loss
+   * deadline, so that attempts continue right up to it; then jittered down by up to half, and never less than
+   * {@code H / 20}, so there's no tight loop near the deadline. The caller still never waits past the deadline.
+   */
+  long heartbeatRetryNanos(int failures, long remaining) {
+    long interval = config.heartbeatInterval().toNanos();
+    long delay = interval / 10;
+    for (int i = 1; i < failures && delay < interval; i++) {
+      delay *= 2;
+    }
+    delay = Math.min(Math.min(delay, interval), remaining / 2);
+    long jittered = (long) (delay * (0.5 + 0.5 * jitter.getAsDouble()));
+    return Math.max(interval / 20, jittered);
   }
 
   /** A heartbeat sent at {@code sentNanos} succeeded; see {@link EphemeralNodeInstance#renew}. */
