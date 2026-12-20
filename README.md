@@ -224,12 +224,14 @@ So treat write access to these tables as membership of the group:
 
 - **Give Ephemra's connections their own database user, with only what it needs.** Ephemra reads and writes the
   node and mark tables, and nothing else; it never touches the entity table. Your hooks run in Ephemra's
-  transactions, as the same user, so add what they touch, and nothing more:
+  transactions, as the same user, so add what they touch, and nothing more. A statement that reads a column, e.g.
+  in a `WHERE`, needs `SELECT` on it too:
 
   ```sql
   GRANT SELECT, INSERT, UPDATE, DELETE ON app.ephemeral_node      TO 'ephemra'@'10.0.%';
   GRANT SELECT, INSERT, UPDATE, DELETE ON app.ephemeral_node_mark TO 'ephemra'@'10.0.%';
-  GRANT DELETE ON app.job_claim TO 'ephemra'@'10.0.%';   -- what the delete hook above needs
+  -- What the delete hook above needs: DELETE FROM job_claim WHERE node_id = ? reads node_id
+  GRANT DELETE, SELECT (node_id) ON app.job_claim TO 'ephemra'@'10.0.%';
   ```
 
   Create the tables as another user, e.g. at deployment.

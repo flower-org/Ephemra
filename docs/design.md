@@ -1051,8 +1051,10 @@ A late completion of an abandoned operation is harmless to the protocol:
 
 - a heartbeat bumps the version of a live instance, or matches no row, or bumps the version of an instance its
   owner has already given up (EPH-27). That last one restarts every voter's stall timer, so the dead row, and
-  anything claimed on it, stays up to `N` longer before voters delete it. It delays cleanup only: the owner gave
-  the instance up at its own deadline, whatever the row says;
+  anything claimed on it, stays longer before voters delete it: about another detection latency (see
+  [Configuration](#configuration)), with `X` in place of `N` if its policy keeps it valid longer, plus any slow
+  ticks or wait for a quorum. It delays cleanup only: the owner gave the instance up at its own deadline, whatever
+  the row says;
 - an insert adds a row no one heartbeats, which voters delete, running the delete hook;
 - a mark records what its voter observed at a version; it counts only while the node is still at that version;
 - a delete rechecks the version and the quorum in its own transaction.

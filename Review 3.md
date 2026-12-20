@@ -38,29 +38,6 @@ The design is sound, the code is disciplined, and the tests are unusually good.
 
 Nothing checks `sweepTimeout` against `T` or `N`.
 
-### EPH-25 (low): "Listeners run on Flower threads" isn't always true
-
-`onFailed`, and any queued callbacks drained along with it, run on whichever thread completes the wrap-up
-(`NodeRuntime.java:374-380`). When a loss hook's transaction finishes, that's a Vert.x event-loop thread. Either
-fix the docs (`README.md:119`, `design.md:804`) or move these callbacks onto Flower's executor.
-
-### EPH-26 (low): the stated worst-case detection latency is too low
-
-`design.md:853` says about `N + T`. Measured from the last committed heartbeat it's closer to `N + 2T` plus tick
-durations:
-
-- a voter can first see the version up to `T` late,
-- it then needs `ceil(N/T)` more reads,
-- and the other voters' marks show up one read later.
-
-With the defaults that's 14 s or more.
-
-### EPH-27 (low): one claim about late heartbeats is incomplete
-
-`design.md:790` says a late heartbeat "bumps the version of a live instance, or matches no row". It can also bump
-an instance its owner has already given up. That restarts every voter's stall timer and keeps the dead row, and
-its claims, for up to `N` longer. This only affects liveness, not safety.
-
 ## Security findings
 
 Ephemra has no network surface of its own: everything an attacker can do goes through the database. Checked and
@@ -75,24 +52,6 @@ clean:
   (`ConfigJson.java:227`).
 - **Wall clocks:** a forged or skewed timestamp only raises an anomaly; it never triggers a delete.
 - **Secrets:** none in code or logs; tests read the password from the environment.
-
-### EPH-29 (medium): database credentials are the only access control
-
-Nodes don't authenticate each other. Anyone who can write `ephemeral_node` or `ephemeral_node_mark` can:
-
-- insert voting rows plus marks to reach quorum on a live node, deleting it and running its delete hook;
-- keep bumping `heartbeat_version` on fake voting rows, raising the quorum so that nothing expires.
-
-`MySqlTables.withPrefix(...)` separates groups by naming only, not by permissions. The README should say that
-mutually untrusted groups need separate schemas with separate database users, and give the minimal grant:
-`SELECT, INSERT, UPDATE, DELETE` on the node and mark tables only.
-
-### EPH-30 (low): the README connects to MySQL without TLS
-
-The `MySQLConnectOptions` example (`README.md:24`) sets no SSL mode, and README examples get copied into
-production. Heartbeats and marks would then travel in cleartext, so anyone on the network path could watch
-membership or tamper with it. Add `.setSslMode(SslMode.VERIFY_IDENTITY)` to the example, or a note recommending
-TLS.
 
 ### EPH-33 (info): the unbounded snapshot read is a resource-exhaustion vector
 
