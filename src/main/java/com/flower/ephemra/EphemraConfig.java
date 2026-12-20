@@ -1,6 +1,7 @@
 package com.flower.ephemra;
 
 import java.time.Duration;
+import java.util.Set;
 
 /**
  * Protocol timing and quorum settings. See docs/design.md#configuration.
@@ -28,7 +29,18 @@ import java.time.Duration;
  *     accumulate under {@link WrapUpTimeoutPolicy#CONTINUE}: past it, a lost instance's hook isn't run. Abandoning a wait doesn't cancel the query, so this bounds the load a node adds to a degraded
  *     database. At least 1. It relies on the connection idle timeout to fail operations stuck on a dead connection; see
  *     {@link AbandonedOperations}
+ *   <li>{@code deleteHookVersion}: the version of the cleanup contract this node's instances require of the voter
+ *     that deletes them, and that this node's own {@link StoreDeleteHook} fulfils if it votes. Opaque, compared
+ *     exactly; at most 64 characters. Empty, the default, means unversioned: any voter with an empty version may
+ *     delete the instance, including one that left the delete hook out. See docs/design.md#delete-hook-versions
+ *   <li>{@code acceptsDeleteHookVersions}: further versions this node's delete hook can also clean up, e.g. the
+ *     previous one during a migration. Local: only this voter accepts them; a voter of such a version doesn't
+ *     accept this node's. Compared exactly, without patterns
  * </ul>
+ *
+ * <p>{@code expiryThreshold}, {@code safetyMargin}, {@code minQuorum} and {@code deleteHookVersion} are the node's
+ * {@linkplain #policy() group policy}: stored with each instance, they decide how other voting nodes may expire it.
+ * The others are local: they only decide what this node does.
  *
  * <p>Failed attempts to establish a node are retried after {@code H}, doubling up to {@code N}.
  */
@@ -42,7 +54,9 @@ public record EphemraConfig(
     Duration wrapUpTimeout,
     Duration sweepTimeout,
     WrapUpTimeoutPolicy wrapUpTimeoutPolicy,
-    int maxAbandonedOperations) {
+    int maxAbandonedOperations,
+    String deleteHookVersion,
+    Set<String> acceptsDeleteHookVersions) {
 
   public static final EphemraConfig DEFAULTS = builder().build();
 
@@ -78,6 +92,51 @@ public record EphemraConfig(
       // At 0 a Flow would withhold every operation, even the first, and never reach the database
       throw new IllegalArgumentException("maxAbandonedOperations must be at least 1");
     }
+    requireVersion(deleteHookVersion, "deleteHookVersion");
+    if (acceptsDeleteHookVersions == null) {
+      throw new IllegalArgumentException("acceptsDeleteHookVersions must be set");
+    }
+    for (String version : acceptsDeleteHookVersions) {
+      requireVersion(version, "acceptsDeleteHookVersions");
+    }
+    acceptsDeleteHookVersions = Set.copyOf(acceptsDeleteHookVersions);
+  }
+
+  /** The constructor before delete hook versions: unversioned, accepting no other version. */
+  public EphemraConfig(
+      Duration heartbeatInterval,
+      Duration expiryThreshold,
+      Duration tickInterval,
+      Duration safetyMargin,
+      int minQuorum,
+      Duration timestampTolerance,
+      Duration wrapUpTimeout,
+      Duration sweepTimeout,
+      WrapUpTimeoutPolicy wrapUpTimeoutPolicy,
+      int maxAbandonedOperations) {
+    this(
+        heartbeatInterval,
+        expiryThreshold,
+        tickInterval,
+        safetyMargin,
+        minQuorum,
+        timestampTolerance,
+        wrapUpTimeout,
+        sweepTimeout,
+        wrapUpTimeoutPolicy,
+        maxAbandonedOperations,
+        "",
+        Set.of());
+  }
+
+  /** This node's group policy: the settings that decide how other voting nodes may expire its instances. */
+  public NodePolicy policy() {
+    return new NodePolicy(expiryThreshold, safetyMargin, minQuorum, deleteHookVersion);
+  }
+
+  /** Whether this node, voting, may delete an instance that requires {@code version}: its own, or one it accepts. */
+  public boolean acceptsDeleteHookVersion(String version) {
+    return deleteHookVersion.equals(version) || acceptsDeleteHookVersions.contains(version);
   }
 
   /** {@code N - safetyMargin}: how long an owner may go without a successful heartbeat. */
@@ -109,7 +168,9 @@ public record EphemraConfig(
         .wrapUpTimeout(wrapUpTimeout)
         .sweepTimeout(sweepTimeout)
         .wrapUpTimeoutPolicy(wrapUpTimeoutPolicy)
-        .maxAbandonedOperations(maxAbandonedOperations);
+        .maxAbandonedOperations(maxAbandonedOperations)
+        .deleteHookVersion(deleteHookVersion)
+        .acceptsDeleteHookVersions(acceptsDeleteHookVersions);
   }
 
   /**
@@ -124,6 +185,15 @@ public record EphemraConfig(
   private static Duration maxClockDrift(Duration expiryThreshold) {
     Duration drift = expiryThreshold.dividedBy(DRIFT_DIVISOR);
     return drift.multipliedBy(DRIFT_DIVISOR).compareTo(expiryThreshold) < 0 ? drift.plusNanos(1) : drift;
+  }
+
+  private static void requireVersion(String version, String name) {
+    if (version == null) {
+      throw new IllegalArgumentException(name + " must be set");
+    }
+    if (version.length() > 64) {
+      throw new IllegalArgumentException(name + " must be at most 64 characters: " + version);
+    }
   }
 
   private static void requirePositive(Duration value, String name) {
@@ -143,6 +213,8 @@ public record EphemraConfig(
     private Duration sweepTimeout = Duration.ofSeconds(5);
     private WrapUpTimeoutPolicy wrapUpTimeoutPolicy = WrapUpTimeoutPolicy.KEEP_WAITING;
     private int maxAbandonedOperations = 2;
+    private String deleteHookVersion = "";
+    private Set<String> acceptsDeleteHookVersions = Set.of();
 
     private Builder() {}
 
@@ -196,6 +268,16 @@ public record EphemraConfig(
       return this;
     }
 
+    public Builder deleteHookVersion(String value) {
+      deleteHookVersion = value;
+      return this;
+    }
+
+    public Builder acceptsDeleteHookVersions(Set<String> value) {
+      acceptsDeleteHookVersions = value;
+      return this;
+    }
+
     public EphemraConfig build() {
       return new EphemraConfig(
           heartbeatInterval,
@@ -207,7 +289,9 @@ public record EphemraConfig(
           wrapUpTimeout,
           sweepTimeout,
           wrapUpTimeoutPolicy,
-          maxAbandonedOperations);
+          maxAbandonedOperations,
+          deleteHookVersion,
+          acceptsDeleteHookVersions);
     }
   }
 }

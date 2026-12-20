@@ -136,7 +136,7 @@ public class EphemeralNodesObservationStateTest {
   }
 
   /** Mark and Check don't touch the store. */
-  private static final class UnusedStore implements EphemraStore<Object> {
+  static final class UnusedStore implements EphemraStore<Object> {
     @Override
     public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, StoreInsertHook<Object> hook) {
       throw new UnsupportedOperationException();

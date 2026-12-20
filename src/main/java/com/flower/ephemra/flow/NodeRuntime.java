@@ -156,6 +156,18 @@ public final class NodeRuntime implements EphemeralNode {
       LongSupplier nanoTime,
       EphemeralNodeListener listener,
       Consumer<Anomaly> anomalyListener) {
+    if (voting && storeDeleteHook == StoreDeleteHook.<TX>none()) {
+      // The default hook cleans nothing up: it mustn't claim a versioned cleanup contract (EPH-30)
+      if (!config.deleteHookVersion().isEmpty()) {
+        throw new IllegalArgumentException(
+            "a voting node with deleteHookVersion '" + config.deleteHookVersion() + "' needs a storeDeleteHook");
+      }
+      if (config.acceptsDeleteHookVersions().stream().anyMatch(version -> !version.isEmpty())) {
+        throw new IllegalArgumentException(
+            "a voting node accepting delete hook versions " + config.acceptsDeleteHookVersions()
+                + " needs a storeDeleteHook");
+      }
+    }
     return new NodeRuntime(
         ownerEntityId,
         voting,
@@ -398,10 +410,6 @@ public final class NodeRuntime implements EphemeralNode {
 
   CompletableFuture<Boolean> delete(DeleteRequest request) {
     return deleter.apply(request);
-  }
-
-  long expiryNanos() {
-    return config.expiryThreshold().toNanos();
   }
 
   long lossTimeoutNanos() {

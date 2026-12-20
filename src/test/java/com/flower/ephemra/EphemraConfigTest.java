@@ -1,9 +1,12 @@
 package com.flower.ephemra;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 public class EphemraConfigTest {
@@ -21,6 +24,62 @@ public class EphemraConfigTest {
     assertEquals(Duration.ofSeconds(5), config.sweepTimeout());
     assertEquals(WrapUpTimeoutPolicy.KEEP_WAITING, config.wrapUpTimeoutPolicy());
     assertEquals(2, config.maxAbandonedOperations());
+    assertEquals("", config.deleteHookVersion());
+    assertEquals(Set.of(), config.acceptsDeleteHookVersions());
+  }
+
+  @Test
+  void theGroupPolicyIsTheSettingsOthersJudgeTheNodeBy() {
+    EphemraConfig config =
+        EphemraConfig.builder()
+            .expiryThreshold(Duration.ofSeconds(30))
+            .heartbeatInterval(Duration.ofSeconds(15))
+            .minQuorum(2)
+            .deleteHookVersion("claims-v2")
+            .sweepTimeout(Duration.ofSeconds(9))
+            .build();
+    assertEquals(new NodePolicy(Duration.ofSeconds(30), Duration.ofSeconds(3), 2, "claims-v2"), config.policy());
+    assertEquals(Duration.ofSeconds(27), config.policy().lossTimeout());
+  }
+
+  /** The constructor from before EPH-30 still works, unversioned. */
+  @Test
+  void theEarlierConstructorIsUnversioned() {
+    EphemraConfig d = EphemraConfig.DEFAULTS;
+    EphemraConfig config =
+        new EphemraConfig(
+            d.heartbeatInterval(),
+            d.expiryThreshold(),
+            d.tickInterval(),
+            d.safetyMargin(),
+            d.minQuorum(),
+            d.timestampTolerance(),
+            d.wrapUpTimeout(),
+            d.sweepTimeout(),
+            d.wrapUpTimeoutPolicy(),
+            d.maxAbandonedOperations());
+    assertEquals(d, config);
+  }
+
+  @Test
+  void aVoterAcceptsItsOwnDeleteHookVersionAndTheOnesItLists() {
+    EphemraConfig config =
+        EphemraConfig.builder().deleteHookVersion("v2").acceptsDeleteHookVersions(Set.of("v1")).build();
+    assertTrue(config.acceptsDeleteHookVersion("v2"));
+    assertTrue(config.acceptsDeleteHookVersion("v1"));
+    assertFalse(config.acceptsDeleteHookVersion("v3"));
+    assertFalse(config.acceptsDeleteHookVersion(""), "unversioned nodes only if listed");
+    assertFalse(config.acceptsDeleteHookVersion("*"), "no patterns");
+    assertFalse(config.acceptsDeleteHookVersion("V2"), "exactly");
+
+    assertTrue(EphemraConfig.DEFAULTS.acceptsDeleteHookVersion(""));
+    assertFalse(EphemraConfig.DEFAULTS.acceptsDeleteHookVersion("v1"));
+
+    String tooLong = "v".repeat(65);
+    assertThrows(IllegalArgumentException.class, () -> EphemraConfig.builder().deleteHookVersion(tooLong).build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> EphemraConfig.builder().acceptsDeleteHookVersions(Set.of(tooLong)).build());
   }
 
   @Test

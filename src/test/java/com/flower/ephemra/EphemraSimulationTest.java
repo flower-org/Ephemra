@@ -338,7 +338,7 @@ public class EphemraSimulationTest {
     NodeRuntime vb = b.voter();
     String bVoter = vb.currentNodeId();
     // A node that never heartbeats
-    store.insertNode("x", "client", false, sim.realNow()).join();
+    store.insertNode("x", "client", false, CONFIG, sim.realNow()).join();
 
     advanceSeconds(2.2);
     b.connection.connected = false;
@@ -363,6 +363,49 @@ public class EphemraSimulationTest {
     assertNotEquals(bVoter, vb.currentNodeId());
     assertEquals("ACTIVE", store.status(vb.currentNodeId()));
     assertTrue(anomalies.isEmpty(), anomalies.toString());
+  }
+
+  /**
+   * EPH-30, Review 4's reproduction: voters with a 10 s expiry deleted, at 14.5 s, an owner valid for 27 s after each
+   * heartbeat, every 15 s. Voters now wait for the owner's own validity.
+   */
+  @Test
+  void votersWaitForAnOwnersLongerValidity() {
+    EphemraConfig voters = EphemraConfig.DEFAULTS.toBuilder().minQuorum(2).build();
+    EphemraConfig longer =
+        EphemraConfig.DEFAULTS.toBuilder()
+            .expiryThreshold(Duration.ofSeconds(30))
+            .heartbeatInterval(Duration.ofSeconds(15))
+            .build();
+    SimProcess a = new SimProcess("A", Duration.ZERO, voters);
+    SimProcess b = new SimProcess("B", Duration.ZERO, voters);
+    SimProcess o = new SimProcess("O", Duration.ZERO, longer);
+    a.voter();
+    b.voter();
+    NodeRuntime owner = o.node(new Recorder());
+    String ownerId = owner.currentNodeId();
+
+    advanceSeconds(60);
+    assertEquals(ownerId, owner.currentNodeId());
+    assertTrue(owner.isCurrent(ownerId));
+    assertEquals("ACTIVE", store.status(ownerId));
+    assertTrue(deleted.isEmpty(), deleted.toString());
+    // Each voter reports the different policy once
+    assertEquals(2, anomalies(Anomaly.Type.POLICY_MISMATCH).size(), anomalies.toString());
+    assertEquals(anomalies(Anomaly.Type.POLICY_MISMATCH), anomalies);
+
+    // Once it stops, it's deleted only after its validity ran out
+    Duration validity = owner.remainingValidity();
+    o.crash();
+    double waited = 0;
+    while (!"DELETED".equals(store.status(ownerId))) {
+      assertTrue(waited < 45, "not deleted within 45 s");
+      advanceSeconds(0.1);
+      waited += 0.1;
+    }
+    assertTrue(
+        Duration.ofMillis(Math.round(waited * 1000)).compareTo(validity) >= 0,
+        "deleted after " + waited + " s, valid for " + validity);
   }
 
   @Test

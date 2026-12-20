@@ -36,7 +36,12 @@ import java.util.concurrent.CompletableFuture;
 public interface StoreDeleteHook<TX> {
   CompletableFuture<Void> onDelete(TX tx, DeletedNode node);
 
+  /**
+   * No cleanup: the default. A voting node with it may only delete unversioned instances: it can't have a
+   * {@link EphemraConfig#deleteHookVersion()} or accept one, since it fulfils no cleanup contract.
+   */
+  @SuppressWarnings("unchecked")
   static <TX> StoreDeleteHook<TX> none() {
-    return (tx, node) -> CompletableFuture.completedFuture(null);
+    return (StoreDeleteHook<TX>) NoStoreDeleteHook.INSTANCE;
   }
 }

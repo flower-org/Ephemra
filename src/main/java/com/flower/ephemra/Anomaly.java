@@ -25,6 +25,17 @@ public record Anomaly(Type type, String nodeId, @Nullable String suspectNodeId, 
     /** "Someone marked me expired, but I'm OK": a mark on a voting node, seen by itself while it heartbeats fine. */
     MARKED_WHILE_HEALTHY,
     /** A node's heartbeat matched no row while its own local loss deadline hadn't passed yet. */
-    EXPIRED_WHILE_HEALTHY
+    EXPIRED_WHILE_HEALTHY,
+    /**
+     * A node's stored group policy differs from the observing voter's. Supported, e.g. during a rolling change:
+     * the voter waits for the node's own validity, and uses the higher {@code minQuorum}; it won't delete the node
+     * if it doesn't accept the node's delete hook version. See docs/design.md#group-policy.
+     */
+    POLICY_MISMATCH,
+    /**
+     * A node's stored group policy is missing, malformed or in an unsupported format: the observing voter can't tell
+     * when the node stops being valid, so it never marks or deletes it, and counts it as live if it votes.
+     */
+    UNKNOWN_POLICY
   }
 }

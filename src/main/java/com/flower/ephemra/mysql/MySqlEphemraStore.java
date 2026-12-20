@@ -246,6 +246,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
               for (Row row : rows) {
                 String nodeId = row.getString("ephemeral_node_id");
                 if (!records.containsKey(nodeId)) {
+                  String config = row.getString("config");
                   records.put(
                       nodeId,
                       new EphemeralNodeRecord(
@@ -254,7 +255,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                           row.getInteger("voting") != 0,
                           row.getLong("heartbeat_version"),
                           fromDb(row.getLocalDateTime("last_heartbeat_at")),
-                          ConfigJson.read(row.getString("config"))));
+                          ConfigJson.read(config),
+                          ConfigJson.policy(config)));
                 }
                 String markedNodeId = row.getString("marked_node_id");
                 if (markedNodeId != null) {

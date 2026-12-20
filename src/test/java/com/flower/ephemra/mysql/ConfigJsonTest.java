@@ -4,9 +4,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 import com.flower.ephemra.EphemraConfig;
+import com.flower.ephemra.NodePolicy;
 import com.flower.ephemra.WrapUpTimeoutPolicy;
+import com.flower.ephemra.store.StoredPolicy;
+import io.vertx.core.json.JsonObject;
 import java.time.Duration;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 
 public class ConfigJsonTest {
@@ -22,6 +27,8 @@ public class ConfigJsonTest {
           .sweepTimeout(Duration.ofSeconds(6))
           .wrapUpTimeoutPolicy(WrapUpTimeoutPolicy.CONTINUE)
           .maxAbandonedOperations(4)
+          .deleteHookVersion("claims-v2")
+          .acceptsDeleteHookVersions(Set.of("claims-v1", ""))
           .build();
 
   @Test
@@ -64,5 +71,86 @@ public class ConfigJsonTest {
     assertNull(ConfigJson.read(json.replace("\"minQuorum\":3", "\"minQuorum\":4294967297")), "out of int range");
     assertNull(ConfigJson.read(json.replace("\"PT1S\"", "1000")), "a duration that isn't a string");
     assertNull(ConfigJson.read(json.replace("\"PT1S\"", "\"1 second\"")), "a duration that isn't ISO-8601");
+  }
+
+  /** EPH-30: a voter reads only the policy's fields, and tells why it can't. */
+  @Test
+  void aPolicyIsReadFromTheCurrentFormat() {
+    assertEquals(
+        StoredPolicy.known(new NodePolicy(Duration.ofSeconds(20), Duration.ofSeconds(4), 3, "claims-v2")),
+        ConfigJson.policy(ConfigJson.write(CUSTOM)));
+  }
+
+  /** Written from EPH-12 until EPH-30: no format, no delete hook versions. */
+  @Test
+  void anOlderFormatHasAnUnversionedPolicy() {
+    String older = olderFormat(CUSTOM, object -> {});
+    assertEquals(
+        StoredPolicy.known(new NodePolicy(Duration.ofSeconds(20), Duration.ofSeconds(4), 3, "")),
+        ConfigJson.policy(older));
+    assertEquals(
+        CUSTOM.toBuilder().deleteHookVersion("").acceptsDeleteHookVersions(Set.of()).build(),
+        ConfigJson.read(older));
+
+    // Its policy is known even if the rest is now rejected, e.g. a tick EPH-23 rejects
+    String olderTick = olderFormat(CUSTOM, object -> object.put("tickInterval", "PT5S"));
+    assertNull(ConfigJson.read(olderTick));
+    assertEquals(StoredPolicy.Status.KNOWN, ConfigJson.policy(olderTick).status());
+  }
+
+  @Test
+  void aPolicyThatCantBeReadIsMissingMalformedOrUnsupported() {
+    assertEquals(StoredPolicy.missing(), ConfigJson.policy(null));
+
+    String json = ConfigJson.write(CUSTOM);
+    List<String> malformed =
+        List.of(
+            "not json",
+            "[]",
+            json.replace("\"expiryThreshold\":\"PT20S\",", ""),
+            json.replace("\"safetyMargin\":\"PT4S\"", "\"safetyMargin\":\"PT20S\""),
+            json.replace("\"minQuorum\":3", "\"minQuorum\":0"),
+            json.replace("\"minQuorum\":3", "\"minQuorum\":1.9"),
+            json.replace("\"safetyMargin\":\"PT4S\"", "\"safetyMargin\":4"),
+            json.replace("\"deleteHookVersion\":\"claims-v2\",", ""),
+            json.replace("\"policyFormat\":1", "\"policyFormat\":\"1\""),
+            olderFormat(CUSTOM, object -> object.remove("minQuorum")));
+    for (String bad : malformed) {
+      assertEquals(StoredPolicy.Status.MALFORMED, ConfigJson.policy(bad).status(), bad);
+    }
+
+    // Without a format but with a field added with it, it isn't the older format: read as that, a versioned
+    // policy would become unversioned, and deletable without its cleanup
+    List<Consumer<JsonObject>> partlyOlder =
+        List.of(
+            object -> object.remove("policyFormat"),
+            object -> {
+              object.remove("policyFormat");
+              object.remove("deleteHookVersion");
+            },
+            object -> {
+              object.remove("policyFormat");
+              object.remove("acceptsDeleteHookVersions");
+            });
+    for (Consumer<JsonObject> change : partlyOlder) {
+      JsonObject object = new JsonObject(json);
+      change.accept(object);
+      String bad = object.encode();
+      assertEquals(StoredPolicy.Status.MALFORMED, ConfigJson.policy(bad).status(), bad);
+      assertNull(ConfigJson.read(bad), bad);
+    }
+
+    String later = json.replace("\"policyFormat\":1", "\"policyFormat\":2");
+    assertEquals(StoredPolicy.Status.UNSUPPORTED, ConfigJson.policy(later).status());
+    assertNull(ConfigJson.read(later));
+  }
+
+  private static String olderFormat(EphemraConfig config, Consumer<JsonObject> change) {
+    JsonObject object = new JsonObject(ConfigJson.write(config));
+    object.remove("policyFormat");
+    object.remove("deleteHookVersion");
+    object.remove("acceptsDeleteHookVersions");
+    change.accept(object);
+    return object.encode();
   }
 }

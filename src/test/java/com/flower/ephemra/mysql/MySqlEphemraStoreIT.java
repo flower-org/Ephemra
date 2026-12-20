@@ -26,6 +26,7 @@ import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.NodeMark;
+import com.flower.ephemra.store.StoredPolicy;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -1735,16 +1736,21 @@ public class MySqlEphemraStoreIT {
             .expiryThreshold(Duration.ofSeconds(20))
             .minQuorum(3)
             .wrapUpTimeoutPolicy(WrapUpTimeoutPolicy.CONTINUE)
+            .deleteHookVersion("claims-v2")
             .build();
     await(store.insertNode(new InsertedNode("n1", "A", false, custom), T0, StoreInsertHook.none()));
     assertEquals(custom, record("n1").config());
+    // EPH-30: voters judge it by the group policy in it
+    assertEquals(StoredPolicy.known(custom.policy()), record("n1").policy());
 
     // One the store can't read, e.g. written by an incompatible version, is null; it doesn't fail the read
     sql("UPDATE ephemeral_node SET config = 'not json' WHERE ephemeral_node_id = 'n1'");
     assertNull(record("n1").config());
+    assertEquals(StoredPolicy.Status.MALFORMED, record("n1").policy().status());
     // So is none, from a writer that predates the column
     sql("UPDATE ephemeral_node SET config = NULL WHERE ephemeral_node_id = 'n1'");
     assertNull(record("n1").config());
+    assertEquals(StoredPolicy.missing(), record("n1").policy());
   }
 
   /** A new instance, with the default config. */

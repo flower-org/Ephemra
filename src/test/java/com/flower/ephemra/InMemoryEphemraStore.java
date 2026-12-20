@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import javax.annotation.Nullable;
 
 /**
  * In-memory {@link EphemraStore} with the same conditional and transactional semantics as
@@ -25,11 +26,12 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     final String nodeId;
     final String ownerEntityId;
     final boolean voting;
-    final EphemraConfig config;
+    @Nullable final EphemraConfig config;
     long version;
     Instant lastHeartbeatAt;
 
-    NodeRow(String nodeId, String ownerEntityId, boolean voting, EphemraConfig config, Instant lastHeartbeatAt) {
+    NodeRow(
+        String nodeId, String ownerEntityId, boolean voting, @Nullable EphemraConfig config, Instant lastHeartbeatAt) {
       this.nodeId = nodeId;
       this.ownerEntityId = ownerEntityId;
       this.voting = voting;
@@ -98,10 +100,21 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
         });
   }
 
-  /** Inserts a node without a hook. */
+  /** Inserts a node with the default config, without a hook. */
   CompletableFuture<Void> insertNode(String nodeId, String ownerEntityId, boolean voting, Instant now) {
-    return insertNode(
-        new InsertedNode(nodeId, ownerEntityId, voting, EphemraConfig.DEFAULTS), now, StoreInsertHook.none());
+    return insertNode(nodeId, ownerEntityId, voting, EphemraConfig.DEFAULTS, now);
+  }
+
+  /** Inserts a node without a hook; {@code config} null stores none, as writers before EPH-12 did. */
+  CompletableFuture<Void> insertNode(
+      String nodeId, String ownerEntityId, boolean voting, @Nullable EphemraConfig config, Instant now) {
+    synchronized (this) {
+      if (config == null) {
+        nodes.put(nodeId, new NodeRow(nodeId, ownerEntityId, voting, null, now));
+        return CompletableFuture.completedFuture(null);
+      }
+    }
+    return insertNode(new InsertedNode(nodeId, ownerEntityId, voting, config), now, StoreInsertHook.none());
   }
 
   @Override

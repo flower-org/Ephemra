@@ -77,8 +77,8 @@ public interface EphemeralNode {
 
   /**
    * Voting nodes: the config of every instance in the last snapshot the sweep read, this node's own included, in
-   * the snapshot's order; empty before the first read, and for a non-voting node, which reads none. For visibility
-   * only: Ephemra assumes nodes of one store share a config, and neither compares nor enforces them.
+   * the snapshot's order; empty before the first read, and for a non-voting node, which reads none. Voters judge
+   * each node by the group policy stored with it, not by its whole config; see {@link EphemraConfig#policy()}.
    */
   List<NodeConfig> lastSeenConfigs();
 

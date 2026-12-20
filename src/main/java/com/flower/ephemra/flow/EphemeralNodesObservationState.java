@@ -1,9 +1,13 @@
 package com.flower.ephemra.flow;
 
 import com.flower.ephemra.Anomaly;
+import com.flower.ephemra.EphemraConfig;
+import com.flower.ephemra.NodePolicy;
 import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.NodeMark;
+import com.flower.ephemra.store.StoredPolicy;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -71,22 +75,53 @@ final class EphemeralNodesObservationState {
   private static final class ObservedEphemeralNodeState {
     final long version;
     final long sinceNanos;
-    int reads = 1;
+    /** {@code X}: see {@link #thresholdNanos}. */
+    final long thresholdNanos;
+    /** {@code ceil(X / T)}. */
+    final long minReads;
+    long reads = 1;
 
-    ObservedEphemeralNodeState(long version, long sinceNanos) {
+    ObservedEphemeralNodeState(long version, long sinceNanos, long thresholdNanos, long tickNanos) {
       this.version = version;
       this.sinceNanos = sinceNanos;
+      this.thresholdNanos = thresholdNanos;
+      this.minReads = 1 + (thresholdNanos - 1) / tickNanos;
     }
 
     /**
-     * Stalled: the version stayed the same for {@code N} on this voter's monotonic clock, and through at least
-     * {@code ceil(N / T)} further reads. Reads are a tick apart in real time, so a jump of the clock can't fake a
+     * Stalled: the version stayed the same for {@code X} on this voter's monotonic clock, and through at least
+     * {@code ceil(X / T)} further reads. Reads are a tick apart in real time, so a jump of the clock can't fake a
      * stall on its own.
      */
-    boolean stalled(long now, NodeRuntime env) {
-      long n = env.expiryNanos();
-      long minReads = 1 + (n - 1) / env.config.tickInterval().toNanos();
-      return now - sinceNanos >= n && reads - 1 >= minReads;
+    boolean stalled(long now) {
+      return now - sinceNanos >= thresholdNanos && reads - 1 >= minReads;
+    }
+  }
+
+  /**
+   * {@code X}: how long a voter must see a node's version unchanged before it counts as stalled, so that the node
+   * has given its instance up by then: {@code max(N, ceil((L + T) * 1000 / 999))}, with the voter's {@code N} and
+   * {@code T}, and the node's loss timeout {@code L}. With {@code ceil(X / T)} reads, one of which may come early
+   * after a clock jump, and up to {@code X / 1000} drift, the real observation is at least {@code L}. See
+   * docs/design.md#group-policy. {@link Long#MAX_VALUE}, never, if the node's policy isn't known, or {@code X} doesn't
+   * fit in a long: rounding never makes it shorter.
+   */
+  static long thresholdNanos(EphemraConfig voter, StoredPolicy target) {
+    NodePolicy policy = target.policy();
+    if (policy == null) {
+      return Long.MAX_VALUE;
+    }
+    try {
+      Duration a = policy.lossTimeout().plus(voter.tickInterval());
+      // a * 1000 / 999 = a + a / 999, rounded up
+      Duration drift = a.dividedBy(999);
+      if (drift.multipliedBy(999).compareTo(a) < 0) {
+        drift = drift.plusNanos(1);
+      }
+      Duration x = a.plus(drift);
+      return (x.compareTo(voter.expiryThreshold()) > 0 ? x : voter.expiryThreshold()).toNanos();
+    } catch (ArithmeticException e) {
+      return Long.MAX_VALUE;
     }
   }
 
@@ -127,10 +162,17 @@ final class EphemeralNodesObservationState {
       }
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());
       if (seen == null || seen.version != node.heartbeatVersion()) {
-        observed.put(node.nodeId(), new ObservedEphemeralNodeState(node.heartbeatVersion(), now));
+        observed.put(
+            node.nodeId(),
+            new ObservedEphemeralNodeState(
+                node.heartbeatVersion(),
+                now,
+                thresholdNanos(env.config, node.policy()),
+                env.config.tickInterval().toNanos()));
       } else {
         seen.reads++;
       }
+      checkPolicy(env, node);
       if (isFuture(env, node.lastHeartbeatAt(), wallNow)) {
         report(
             env,
@@ -156,7 +198,7 @@ final class EphemeralNodesObservationState {
     }
     checkSelf(env, voter, recordsById, marksByNode);
 
-    Set<String> liveVoters = liveVoters(env, self, nodes, now);
+    Set<String> liveVoters = liveVoters(self, nodes, now);
     env.liveVoters(liveVoters);
 
     // 1. Mark
@@ -164,7 +206,7 @@ final class EphemeralNodesObservationState {
     List<EphemeralNodeRecord> stalled = new ArrayList<>();
     for (EphemeralNodeRecord node : nodes) {
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());
-      if (seen == null || !seen.stalled(now, env)) {
+      if (seen == null || !seen.stalled(now)) {
         continue;
       }
       long stallNanos = now - seen.sinceNanos;
@@ -206,10 +248,16 @@ final class EphemeralNodesObservationState {
       EphemeralNodeRecord node,
       List<NodeMark> nodeMarks,
       Set<String> liveVoters) {
+    NodePolicy policy = node.policy().policy();
+    // Only a node with a known policy can stall, but the voter must also accept its delete hook version: it marks
+    // the node regardless, as evidence for voters that do
+    if (policy == null || !env.config.acceptsDeleteHookVersion(policy.deleteHookVersion())) {
+      return null;
+    }
     // A node doesn't vote on itself
     List<String> live = new ArrayList<>(liveVoters);
     live.remove(node.nodeId());
-    int quorum = Math.max(env.config.minQuorum(), live.size() / 2 + 1);
+    int quorum = Math.max(Math.max(env.config.minQuorum(), policy.minQuorum()), live.size() / 2 + 1);
     if (quorum > live.size()) {
       return null;
     }
@@ -272,19 +320,59 @@ final class EphemeralNodesObservationState {
   }
 
   /** This voter plus every other voting node that isn't stalled in this voter's view. */
-  private Set<String> liveVoters(NodeRuntime env, String self, List<EphemeralNodeRecord> nodes, long now) {
+  private Set<String> liveVoters(String self, List<EphemeralNodeRecord> nodes, long now) {
     Set<String> live = new TreeSet<>();
     live.add(self);
     for (EphemeralNodeRecord node : nodes) {
       if (!node.voting()) {
         continue;
       }
+      // A voter with an unknown policy never stalls, so it always counts: it can't shrink the quorum
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());
-      if (seen != null && !seen.stalled(now, env)) {
+      if (seen != null && !seen.stalled(now)) {
         live.add(node.nodeId());
       }
     }
     return live;
+  }
+
+  /**
+   * Reports, once per node, a policy this voter doesn't know, so it never deletes the node; or one that differs from
+   * its own, which it judges the node by.
+   */
+  private void checkPolicy(NodeRuntime env, EphemeralNodeRecord node) {
+    NodePolicy policy = node.policy().policy();
+    if (policy == null) {
+      report(
+          env,
+          new Anomaly(
+              Anomaly.Type.UNKNOWN_POLICY,
+              node.nodeId(),
+              node.nodeId(),
+              node.policy().status()
+                  + ": "
+                  + node.policy().detail()
+                  + "; this voter won't mark or delete it"
+                  + (node.voting() ? ", and counts it as a live voter" : "")),
+          "policy");
+      return;
+    }
+    NodePolicy own = env.config.policy();
+    if (policy.equals(own)) {
+      return;
+    }
+    String detail =
+        "policy "
+            + policy
+            + " differs from this voter's "
+            + own
+            + "; it's stalled after "
+            + NodeRuntime.nanos(thresholdNanos(env.config, node.policy()));
+    if (!env.config.acceptsDeleteHookVersion(policy.deleteHookVersion())) {
+      detail +=
+          "; this voter doesn't accept delete hook version '" + policy.deleteHookVersion() + "', so won't delete it";
+    }
+    report(env, new Anomaly(Anomaly.Type.POLICY_MISMATCH, node.nodeId(), node.nodeId(), detail), "policy");
   }
 
   private static boolean isFuture(NodeRuntime env, Instant timestamp, Instant wallNow) {

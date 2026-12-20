@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS ephemeral_node (
   ephemeral_node_id  VARCHAR(64) NOT NULL PRIMARY KEY,
   owner_entity_id    VARCHAR(64) NOT NULL,
   voting             BOOLEAN     NOT NULL,
-  -- The owner's EphemraConfig as JSON, written with the instance; other nodes only read it, for visibility.
+  -- The owner's EphemraConfig as JSON, written with the instance. Voters judge the instance by the group policy in
+  -- it, and never delete an instance whose policy they can't read (docs/design.md#group-policy).
   -- Nullable: rows of writers that predate it have none. Added to an existing table by
   -- ALTER TABLE ephemeral_node ADD COLUMN config TEXT NULL AFTER voting
   config             TEXT        NULL,

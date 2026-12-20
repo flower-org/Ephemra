@@ -110,8 +110,9 @@ public final class Ephemra {
 
     /**
      * Runs in the transaction that deletes a node judged dead, when this node is a voter deleting it, before the
-     * node's row is deleted; it may be invoked more than once per node, see {@link StoreDeleteHook}. Voting nodes of
-     * one store should use the same hook.
+     * node's row is deleted; it may be invoked more than once per node, see {@link StoreDeleteHook}. It deletes only
+     * nodes whose {@link EphemraConfig#deleteHookVersion()} it accepts; a voting node left with the default
+     * {@link StoreDeleteHook#none()} can't claim a version. See docs/design.md#delete-hook-versions.
      */
     public NodeBuilder<TX> storeDeleteHook(StoreDeleteHook<TX> value) {
       storeDeleteHook = value;
