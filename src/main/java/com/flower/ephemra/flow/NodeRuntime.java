@@ -103,6 +103,11 @@ public final class NodeRuntime implements EphemeralNode {
   final AbandonedWork heartbeatWork;
   /** The ExpirySweepFlow's abandoned database operations: reads, marks and deletes. */
   final AbandonedWork sweepWork;
+  /**
+   * Running loss hook transactions, bounded so that under {@link WrapUpTimeoutPolicy#CONTINUE} they can't pile up
+   * (EPH-34). {@link WrapUpTimeoutPolicy#KEEP_WAITING} waits for each one, so it runs one at a time.
+   */
+  private final LossHookWork lossWork;
   /** The ExpirySweepFlow's tick outcomes. */
   final SweepTicks sweepTicks;
   private volatile Set<String> lastLiveVoters = Set.of();
@@ -125,6 +130,7 @@ public final class NodeRuntime implements EphemeralNode {
     this.config = config;
     this.heartbeatWork = new AbandonedWork(config.maxAbandonedOperations());
     this.sweepWork = new AbandonedWork(config.maxAbandonedOperations());
+    this.lossWork = new LossHookWork(config.maxAbandonedOperations());
     this.store = store;
     this.inserter = inserter;
     this.deleter = deleter;
@@ -254,6 +260,11 @@ public final class NodeRuntime implements EphemeralNode {
   @Override
   public AbandonedOperations abandonedSweepOperations() {
     return sweepWork.snapshot();
+  }
+
+  @Override
+  public AbandonedOperations abandonedLossOperations() {
+    return lossWork.snapshot();
   }
 
   @Override
@@ -497,9 +508,31 @@ public final class NodeRuntime implements EphemeralNode {
     drainNotifications();
     Function<LostNode, CompletableFuture<Void>> runner = storeLossHookRunner;
     if (runner != null) {
-      CompletableFuture<?> unused =
-          runStoreLossHook(runner, new LostNode(instance.nodeId, ownerEntityId, voting, lossReason))
-              .thenRun(() -> storeLossHookDone.complete(null));
+      LostNode lostNode = new LostNode(instance.nodeId, ownerEntityId, voting, lossReason);
+      // A slot is held from before the transaction starts until it settles, whichever timeout ends the wait for it.
+      // At the limit, the hook isn't run: it's best effort, and must not pile up behind a stuck pool (EPH-34)
+      if (lossWork.tryReserve()) {
+        CompletableFuture<Void> transaction = startStoreLossHook(runner, lostNode);
+        // For continuedPastWrapUp, which counts it as abandoned if it's still running then
+        instance.lossHookTransaction = transaction;
+        CompletableFuture<?> unused =
+            transaction.handle(
+                (v, error) -> {
+                  // Released before the wrap-up completes: under KEEP_WAITING, the next loss finds the slot free
+                  lossWork.release();
+                  if (error != null) {
+                    warn("loss hook of " + lostNode.nodeId() + " failed; not retried", error);
+                  }
+                  storeLossHookDone.complete(null);
+                  return null;
+                });
+      } else {
+        warn(
+            "loss hook of " + lostNode.nodeId() + " not run: " + config.maxAbandonedOperations()
+                + " earlier loss hook transactions still running",
+            null);
+        storeLossHookDone.complete(null);
+      }
     } else {
       storeLossHookDone.complete(null);
     }
@@ -532,21 +565,26 @@ public final class NodeRuntime implements EphemeralNode {
             });
   }
 
-  private CompletableFuture<Void> runStoreLossHook(
-      Function<LostNode, CompletableFuture<Void>> runner, LostNode lostNode) {
-    CompletableFuture<Void> transaction;
-    try {
-      transaction = runner.apply(lostNode);
-    } catch (RuntimeException e) {
-      transaction = CompletableFuture.failedFuture(e);
+  /**
+   * The HeartbeatFlow stopped waiting for {@code instance}'s wrap-up, under {@link WrapUpTimeoutPolicy#CONTINUE}:
+   * its loss hook transaction, if still running, is abandoned. Only counted, for metrics: its slot is held until it
+   * settles anyway. Called from the flow's own decision, so the count doesn't depend on any other timer.
+   */
+  void continuedPastWrapUp(EphemeralNodeInstance instance) {
+    CompletableFuture<Void> transaction = instance.lossHookTransaction;
+    if (transaction != null) {
+      lossWork.abandoned(transaction);
     }
-    return transaction.handle(
-        (v, error) -> {
-          if (error != null) {
-            warn("loss hook of " + lostNode.nodeId() + " failed; not retried", error);
-          }
-          return null;
-        });
+  }
+
+  /** The loss hook's transaction, as the store reports it: settled once the transaction is over. */
+  private static CompletableFuture<Void> startStoreLossHook(
+      Function<LostNode, CompletableFuture<Void>> runner, LostNode lostNode) {
+    try {
+      return runner.apply(lostNode);
+    } catch (RuntimeException e) {
+      return CompletableFuture.failedFuture(e);
+    }
   }
 
   void attemptFailed(Throwable error) {

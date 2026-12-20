@@ -10,7 +10,11 @@ import java.util.concurrent.CompletableFuture;
  * go through {@code tx}. If the future fails, the transaction rolls back; the failure is logged and not retried.
  * Ephemra waits for the hook together with the listener's {@link EphemeralNodeListener#onLost wrap-up} before
  * establishing a new instance. The hook is bounded by {@link EphemraConfig#wrapUpTimeout()}: one that takes longer
- * fails, and its transaction rolls back; nothing it writes through {@code tx} afterwards takes effect.
+ * fails, and its transaction rolls back; nothing it writes through {@code tx} afterwards takes effect. A node runs at
+ * most {@link EphemraConfig#maxAbandonedOperations()} hook transactions at a time; under
+ * {@link WrapUpTimeoutPolicy#CONTINUE}, ones left running past {@code wrapUpTimeout}, e.g. waiting for a
+ * connection, count until they settle. At that limit, a lost instance's hook isn't run, and is counted in
+ * {@link EphemeralNode#abandonedLossOperations()}.
  *
  * <p>Best effort: an instance is often lost because the database is unreachable ({@link LossReason#ABANDON}), and
  * then the hook fails or times out. Cleanup that must happen belongs in a {@link StoreDeleteHook}, which voting nodes

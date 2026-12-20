@@ -13,11 +13,14 @@ import com.flower.ephemra.LostNode;
 import com.flower.ephemra.StoreDeleteHook;
 import com.flower.ephemra.StoreInsertHook;
 import com.flower.ephemra.StoreLossHook;
+import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.NodeMark;
+import com.flower.ephemra.AbandonedOperations;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -26,6 +29,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.junit.jupiter.api.Test;
 
 /** The node's lifecycle when one of its Flows fails: what's published, and what the listener is told. */
@@ -40,14 +44,23 @@ public class NodeRuntimeTest {
   }
 
   private NodeRuntime newNode(String ownerEntityId, boolean voting) {
+    return newNode(ownerEntityId, voting, EphemraConfig.DEFAULTS, new UnusedStore(), null);
+  }
+
+  private NodeRuntime newNode(
+      String ownerEntityId,
+      boolean voting,
+      EphemraConfig config,
+      EphemraStore<Object> store,
+      @Nullable StoreLossHook<Object> storeLossHook) {
     return NodeRuntime.create(
         ownerEntityId,
         voting,
-        EphemraConfig.DEFAULTS,
-        new UnusedStore(),
+        config,
+        store,
         StoreInsertHook.none(),
         StoreDeleteHook.none(),
-        null,
+        storeLossHook,
         Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
         System::nanoTime,
         new EphemeralNodeListener() {
@@ -263,6 +276,140 @@ public class NodeRuntimeTest {
     assertTrue(closed.isCompletedExceptionally());
     assertEquals(failure, NodeRuntime.failure(closed));
     assertEquals(List.of("failed"), events);
+  }
+
+  private static final Duration WRAP_UP_TIMEOUT = Duration.ofMillis(100);
+
+  /**
+   * EPH-34: under CONTINUE, loss hook transactions that can't settle, e.g. queued for a stuck sweep pool, are
+   * abandoned past wrapUpTimeout. At maxAbandonedOperations outstanding, a lost instance's hook isn't run at all,
+   * not even later; once the transactions settle, the next loss's hook runs again.
+   */
+  @Test
+  void continueBoundsTheLossHooksLeftRunning() throws Exception {
+    LossHookStore store = new LossHookStore();
+    NodeRuntime continuing =
+        newNode(
+            "A",
+            false,
+            EphemraConfig.DEFAULTS.toBuilder()
+                .wrapUpTimeoutPolicy(WrapUpTimeoutPolicy.CONTINUE)
+                .wrapUpTimeout(WRAP_UP_TIMEOUT)
+                .maxAbandonedOperations(1)
+                .build(),
+            store,
+            (tx, lost) -> CompletableFuture.completedFuture(null));
+
+    // The first loss's hook runs, and holds its slot; once the flow continues past it, it's counted as abandoned
+    EphemeralNodeInstance first = started("a1");
+    assertTrue(continuing.established(first));
+    CompletableFuture<Void> unused = continuing.lost(first, LossReason.ABANDON);
+    assertEquals(new AbandonedOperations(1, 0, 0), continuing.abandonedLossOperations());
+    continuing.continuedPastWrapUp(first);
+    // At the limit: the next losses' hooks aren't run
+    for (int i = 2; i <= 5; i++) {
+      establishAndLose(continuing, "a" + i);
+    }
+    assertEquals(List.of("a1"), store.lost());
+    assertEquals(new AbandonedOperations(1, 1, 4), continuing.abandonedLossOperations());
+
+    // The stuck transaction settles: capacity is back, and withheld hooks stay unrun
+    store.transactions.get(0).complete(null);
+    assertEquals(new AbandonedOperations(0, 1, 4), continuing.abandonedLossOperations());
+    establishAndLose(continuing, "a6");
+    store.transactions.get(1).complete(null);
+    assertEquals(List.of("a1", "a6"), store.lost());
+    Thread.sleep(WRAP_UP_TIMEOUT.toMillis() * 2);
+    assertEquals(new AbandonedOperations(0, 1, 4), continuing.abandonedLossOperations());
+    assertEquals(List.of("a1", "a6"), store.lost(), "a withheld hook ran later");
+  }
+
+  /**
+   * EPH-34: KEEP_WAITING waits for each loss hook, so it abandons none, and withholds none: the slot is free again
+   * by the time the wrap-up completes, and so before the next loss.
+   */
+  @Test
+  void keepWaitingAbandonsNoLossHooks() throws Exception {
+    LossHookStore store = new LossHookStore();
+    NodeRuntime waiting =
+        newNode(
+            "A",
+            false,
+            EphemraConfig.DEFAULTS.toBuilder()
+                .wrapUpTimeout(WRAP_UP_TIMEOUT)
+                .maxAbandonedOperations(1)
+                .build(),
+            store,
+            (tx, lost) -> CompletableFuture.completedFuture(null));
+
+    CompletableFuture<Void> wrapUp = establishAndLoseWrapUp(waiting, "a1");
+    Thread.sleep(WRAP_UP_TIMEOUT.toMillis() * 3);
+    assertFalse(wrapUp.isDone(), "the wrap-up waits for the loss hook");
+    assertEquals(new AbandonedOperations(1, 0, 0), waiting.abandonedLossOperations());
+
+    // The flow establishes a new instance only once the wrap-up is done; its loss runs its hook too
+    CompletableFuture<Void> released =
+        wrapUp.thenRun(() -> assertEquals(0, waiting.abandonedLossOperations().outstanding()));
+    store.transactions.get(0).complete(null);
+    assertTrue(released.isDone() && !released.isCompletedExceptionally(), "the slot outlived the wrap-up");
+    establishAndLose(waiting, "a2");
+    assertEquals(List.of("a1", "a2"), store.lost());
+    store.transactions.get(1).complete(null);
+    assertEquals(new AbandonedOperations(0, 0, 0), waiting.abandonedLossOperations());
+  }
+
+  private static void establishAndLose(NodeRuntime runtime, String nodeId) {
+    CompletableFuture<Void> unused = establishAndLoseWrapUp(runtime, nodeId);
+  }
+
+  /** Returns the lost instance's wrap-up. */
+  private static CompletableFuture<Void> establishAndLoseWrapUp(NodeRuntime runtime, String nodeId) {
+    EphemeralNodeInstance instance = started(nodeId);
+    assertTrue(runtime.established(instance));
+    return runtime.lost(instance, LossReason.ABANDON);
+  }
+
+  /** Loss hook transactions that settle only when the test completes them, like ones queued for a stuck pool. */
+  private static final class LossHookStore implements EphemraStore<Object> {
+    final List<CompletableFuture<Void>> transactions = new CopyOnWriteArrayList<>();
+    private final List<String> lost = new CopyOnWriteArrayList<>();
+
+    List<String> lost() {
+      return List.copyOf(lost);
+    }
+
+    @Override
+    public CompletableFuture<Void> runLossHook(LostNode node, StoreLossHook<Object> hook) {
+      lost.add(node.nodeId());
+      CompletableFuture<Void> transaction = new CompletableFuture<>();
+      transactions.add(transaction);
+      return transaction;
+    }
+
+    @Override
+    public CompletableFuture<Void> insertNode(InsertedNode node, Instant now, StoreInsertHook<Object> hook) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public CompletableFuture<Boolean> heartbeat(String nodeId, Instant now) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public CompletableFuture<EphemeralNodesSnapshot> readEphemeralNodesSnapshot() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public CompletableFuture<Boolean> upsertMark(NodeMark mark) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public CompletableFuture<Boolean> delete(DeleteRequest request, StoreDeleteHook<Object> hook) {
+      throw new UnsupportedOperationException();
+    }
   }
 
   /** The lifecycle doesn't touch the store. */

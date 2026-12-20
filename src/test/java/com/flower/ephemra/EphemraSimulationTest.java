@@ -1360,6 +1360,38 @@ public class EphemraSimulationTest {
     assertNull(workerStatus.get("A"));
   }
 
+  /**
+   * EPH-34, through the real HeartbeatFlow: with CONTINUE, hung loss hooks (e.g. queued for a stuck sweep pool) pile
+   * up no further than maxAbandonedOperations. The flow's own wrap-up timeout, on the simulated clock, decides to
+   * continue, so the limit can't depend on any other timer having fired first.
+   */
+  @Test
+  void withContinueHungStoreLossHooksAreBoundedByMaxAbandonedOperations() {
+    AtomicInteger hooksRun = new AtomicInteger();
+    storeLossHook =
+        (tx, node) -> {
+          hooksRun.incrementAndGet();
+          return new CompletableFuture<>();
+        };
+    SimProcess a =
+        new SimProcess(
+            "A", Duration.ZERO, CONTINUE_AFTER_WRAP_UP_TIMEOUT.toBuilder().maxAbandonedOperations(1).build());
+    Recorder recorder = new Recorder();
+    NodeRuntime node = a.node(recorder);
+
+    for (int loss = 1; loss <= 5; loss++) {
+      advanceSeconds(1.2);
+      store.forceDelete(recorder.last());
+      // The next heartbeat finds it deleted; past wrapUpTimeout (3s), a new instance is established
+      advanceSeconds(5);
+      assertEquals(loss + 1, recorder.established.size(), "after loss " + loss);
+    }
+
+    assertEquals(1, hooksRun.get(), "loss hooks run");
+    AbandonedOperations losses = node.abandonedLossOperations();
+    assertEquals(new AbandonedOperations(1, 1, 4), losses);
+  }
+
   @Test
   void withContinueAHungStoreLossHookIsBoundedByWrapUpTimeout() {
     storeLossHook = (tx, node) -> new CompletableFuture<>();

@@ -772,9 +772,14 @@ until one completes: an attempt to establish an instance fails at once (`onAttem
 and the sweep ends its tick. So during a long outage a node adds at most `1 + maxAbandonedOperations` operations
 per Flow to the database, and backs off rather than piling up. Each node reports its counts:
 `abandonedHeartbeatOperations()` and `abandonedSweepOperations()` (outstanding, abandoned, withheld), for metrics.
-Loss hooks aren't counted: with `KEEP_WAITING`, a node waits for each one, rollback included, before it
-establishes a new instance, so it runs at most one at a time; with `CONTINUE`, a hook still running past
-`wrapUpTimeout` is left behind, one per lost instance at most.
+Loss hooks are bounded too. With `KEEP_WAITING`, a node waits for each one, rollback included, before it
+establishes a new instance, so it runs at most one at a time. With `CONTINUE`, a hook transaction still running
+past `wrapUpTimeout`, e.g. waiting for a connection of a stuck sweep pool, is left behind, and more could pile up.
+So a node runs at most `maxAbandonedOperations` loss hook transactions: a slot is reserved before each starts, and
+released when it settles, independently of which timeout ended the wait for it. With none free, a lost instance's
+hook isn't run, and counts as withheld: loss hooks are best effort, and cleanup that runs minutes late, after later
+instances were established, is a hazard of its own (EPH-34). `abandonedLossOperations()` reports the counts:
+running, abandoned past `wrapUpTimeout`, and withheld.
 
 An abandoned operation is outstanding until it completes; nothing else frees its place. So every operation must
 complete, which the client and the server enforce, not Ephemra:

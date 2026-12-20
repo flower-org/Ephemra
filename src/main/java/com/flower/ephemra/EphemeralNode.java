@@ -61,6 +61,15 @@ public interface EphemeralNode {
   AbandonedOperations abandonedSweepOperations();
 
   /**
+   * This node's {@link StoreLossHook} transactions. {@code outstanding}: running now, at most
+   * {@link EphemraConfig#maxAbandonedOperations()}; at that limit, a lost instance's hook isn't run, and counts as
+   * withheld, since it's best effort. {@code abandoned}: those still running when the wrap-up stopped waiting for
+   * them, under {@link WrapUpTimeoutPolicy#CONTINUE}. {@link WrapUpTimeoutPolicy#KEEP_WAITING} waits for each one,
+   * so it runs at most one at a time, and abandons and withholds none.
+   */
+  AbandonedOperations abandonedLossOperations();
+
+  /**
    * Voting nodes: whether the expiry sweep actually contributes votes, not only heartbeats; see
    * {@link SweepHealth}.
    */

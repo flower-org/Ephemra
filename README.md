@@ -97,8 +97,8 @@ leadership.close();
   holds back new ones until they complete. So the connection idle timeout above is required: it ends queries stuck
   on a dead connection. Also bound the pool's wait queue, and set a server-side statement timeout. To keep
   heartbeats off connections a slow sweep or hook holds, give them their own pool:
-  `new MySqlEphemraStore(heartbeatPool, sweepPool, tables)`. `abandonedHeartbeatOperations()` and
-  `abandonedSweepOperations()` report the counts, for metrics. See
+  `new MySqlEphemraStore(heartbeatPool, sweepPool, tables)`. `abandonedHeartbeatOperations()`,
+  `abandonedSweepOperations()` and `abandonedLossOperations()` report the counts, for metrics. See
   [Connections and timeouts](docs/design.md#connections-and-timeouts).
 - Use the **listener** to start local work in `onEstablished` and wrap it up in `onLost`.
   Use **store hooks** to change persisted data. They run in a transaction on its Vert.x context and must

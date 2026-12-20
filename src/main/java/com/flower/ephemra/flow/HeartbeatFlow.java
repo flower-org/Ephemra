@@ -382,6 +382,7 @@ public class HeartbeatFlow {
       } else {
         // The wrap-up may still be running while the new instance's logic starts
         bus.unregister(wrapUp);
+        node.continuedPastWrapUp(instance);
         node.warn(
             "wrap-up of " + instance + " (listener, loss hook) didn't complete within "
                 + node.config.wrapUpTimeout()

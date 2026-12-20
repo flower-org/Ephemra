@@ -18,6 +18,8 @@ final class EphemeralNodeInstance {
   final CompletableFuture<LossReason> ended = new CompletableFuture<>();
   /** Its wrap-up once it's lost: one per instance, however often the loss is reported. Guarded by the NodeRuntime. */
   @Nullable CompletableFuture<Void> wrapUp;
+  /** Its loss hook's transaction once it's lost, if one was started. */
+  @Nullable volatile CompletableFuture<Void> lossHookTransaction;
 
   /** Monotonic send time of the last heartbeat (or insert) that succeeded. */
   private long lastSuccessSentNanos;

@@ -23,7 +23,8 @@ import java.time.Duration;
  *     {@link StoreDeleteHook}) may take before the sweep abandons it and goes on
  *   <li>{@code maxAbandonedOperations}: how many database operations each of a node's Flows (its heartbeats, its
  *     expiry sweep) may have abandoned and still running; past that, it issues no new one until one of them
- *     completes. Abandoning a wait doesn't cancel the query, so this bounds the load a node adds to a degraded
+ *     completes. Also bounds a node's running {@link StoreLossHook} transactions, which can
+ *     accumulate under {@link WrapUpTimeoutPolicy#CONTINUE}: past it, a lost instance's hook isn't run. Abandoning a wait doesn't cancel the query, so this bounds the load a node adds to a degraded
  *     database. At least 1. It relies on the connection idle timeout to fail operations stuck on a dead connection; see
  *     {@link AbandonedOperations}
  * </ul>
