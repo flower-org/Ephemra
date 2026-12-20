@@ -395,8 +395,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     Context context = Vertx.currentContext();
     Promise<Void> closed = Promise.promise();
     if (timeout != null && context != null) {
-      // Before the hook runs, so a close at any time is seen
-      connection.closeHandler(v -> closed.tryComplete());
+      // Before the hook runs, so a close at any time is seen. Vert.x calls the close handler before it removes the
+      // connection from the pool: completing inline would fail the transaction, and free a borrower to be handed the
+      // closed connection. On the next turn, the removal is already submitted to the pool, which handles requests
+      // in order, so no borrow made after this completes can get it
+      connection.closeHandler(v -> context.runOnContext(ignored -> closed.tryComplete()));
     }
     CompletableFuture<Void> hookFuture;
     try {
