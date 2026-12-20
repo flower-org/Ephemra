@@ -42,7 +42,7 @@ depending on exclusive ownership.
 |---|---:|---|
 | Correctness | 8/10 | Expiry is final, close wins before publication, and membership changes write a common entity row. |
 | Public API | 9/10 | Validity checks, `onFailed`, transactional insert hooks and `SweepHealth` make the lifecycle easier to use. |
-| Operational practicality | 8.5/10 | Independent pools, bounded abandoned work and sweep metrics make outages easier to manage. Group compatibility remains manual. |
+| Operational practicality | 8.5/10 | Independent pools, bounded abandoned work and sweep metrics make outages easier to manage. |
 | Production readiness | 7.5/10 | Suitable for a controlled membership pilot. Recovery under load still needs testing. |
 
 The two-member Galera test confirmed that concurrent membership changes conflict on the
@@ -250,14 +250,6 @@ I don't see a reason for a substantial architectural rewrite.
 
 ---
 
-# 3. Configuration compatibility
-
-Voters can inspect each instance's configuration through `lastSeenConfigs()`. Operators
-still need to check that expiry thresholds and quorum settings agree across the group.
-Automatic compatibility checks remain deferred to phase 3.
-
----
-
 # 4. Galera-specific assessment
 
 I think you have paid substantially more attention to Galera semantics than most initial implementations would.
@@ -322,9 +314,6 @@ Alternatively, derive online status directly from the existence of nodes instead
 `onGaleraConcurrentMembershipChangesConflictAndSettle` passed on two distinct MariaDB 11.8.9
 Galera members. Both races produced a brute-force abort on the expected losing member.
 The test also accepts a certification failure. It checks both members before and after retry.
-
-Fencing still needs separate verification. A matched `fence()` update alone cannot prove
-that the acquisition committed.
 
 The following distinction matters:
 
@@ -896,27 +885,6 @@ A compact representation would reduce:
 
 For early development, I would probably keep string IDs.
 
-But I would explicitly specify the identifier collation.
-
-### Identifier equality
-
-The schema inherits its database's default character set and collation.
-
-That means identifiers that Java considers different can be equal in MySQL.
-
-For example:
-
-```text
-Worker-A
-worker-a
-```
-
-Depending on the collation, these may refer to the same database entity but different Java strings.
-
-This matters particularly for user-provided entity identities.
-
-Either define a case-insensitive identity policy intentionally or specify a compatible binary/case-sensitive collation and normalization rules.
-
 ## Entity foreign key
 
 The node table has an owner index but no foreign key to `ephemeral_entity`.
@@ -1002,10 +970,8 @@ That's a strong foundation.
 
 | Priority | Suggested test |
 |---|---|
-| P0 | `galeraConcurrentFenceAndDeleteLeaveNoOrphanClaim` |
 | P1 | `oneEarlySchedulerTickPreservesOwnerLossOrderingWithDefaultMargin` |
 | P0 | `pausedVoterCannotDeleteBeforeProcessingItsOwnLoss` |
-| P0 | `timedOutDeleteHookRollsBackAndReleasesOnlyPooledConnection` |
 | P0 | `singleFaultyVoterCannotExpireHealthyNodesUnderStrictPolicy` |
 | P1 | `manySimultaneousFailuresEventuallyConverge` |
 
@@ -1200,11 +1166,9 @@ A small amount of bounded jitter can improve database load distribution without 
 
 I would do these before adding new features.
 
-1. Surface the `tickInterval ≤ safetyMargin` recommendation in configuration guidance and simulate an early scheduler tick.
-2. Document the `fence_count` migration and the distinction between a matched fence and a committed claim.
-3. Verify transaction rollback and pool recovery after timeouts.
-4. Correct exactly-once guarantees.
-5. Add regression simulations for those behaviors.
+1. Document the `fence_count` migration.
+2. Correct exactly-once guarantees.
+3. Add regression simulations for those behaviors.
 
 ## Phase 2 — Galera verification
 
@@ -1220,11 +1184,9 @@ I would do these before adding new features.
 1. Extend public sweep diagnostics with lifecycle state and effective quorum.
 2. Metrics integration points.
 3. Group-level configuration.
-4. Decide whether to enforce configuration compatibility. If mismatched expiry thresholds
-   should block startup, add `differentExpiryConfigurationsAreRejected`.
-5. Measure shared-pool pressure with per-Flow limits and slow insert hooks.
-6. Measured mass-expiration performance.
-7. Deployment and configuration guidance.
+4. Measure shared-pool pressure with per-Flow limits and slow insert hooks.
+5. Measured mass-expiration performance.
+6. Deployment and configuration guidance.
 
 ## Phase 4 — Higher-level coordination primitives
 

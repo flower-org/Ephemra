@@ -4,11 +4,7 @@ Reviewed: 2026-12-16, at commit `13bb43b`.
 
 ## Verdict
 
-The design is sound, the code is disciplined, and the tests are unusually good. One real correctness bug
-remains (EPH-22): it breaks the "hook changes commit only with the delete" guarantee, which is the project's
-main selling point. With it fixed and `T ≤ safetyMargin` enforced (EPH-23), Ephemra is ready for a controlled
-production pilot for membership and transactional cleanup. Locks and leader election still need the
-cross-member fence test.
+The design is sound, the code is disciplined, and the tests are unusually good.
 
 ## Scope
 
@@ -38,54 +34,9 @@ cross-member fence test.
 
 ## Correctness findings
 
-### EPH-22 (high): a hook that times out can commit writes outside its transaction
+### EPH-23 (low, remainder): `sweepTimeout` isn't checked against `T` or `N`
 
-`NodeRuntime.bounded()` (`NodeRuntime.java:171-187`) times a hook out with `orTimeout` but doesn't stop it. In
-Vert.x 4.5.10, ending a transaction works like this:
-
-1. `TransactionImpl.checkEnd()` runs the end handler, which sets the connection's `tx` to null.
-2. Only then does it pass the result of the statement that was running to the hook.
-3. Now `tx == null`, so `SqlConnectionBase.schedule` sends the hook's next statement straight to the physical
-   connection. Neither layer checks whether the connection was already given back to the pool.
-
-**What goes wrong:** say a delete hook releases claims, then inserts an outbox row. If the first statement waits
-on a lock for longer than `sweepTimeout`, Ephemra rolls back, but the outbox `INSERT` then runs in autocommit and
-commits. That's an outbox event for a delete that never happened. Lock waits are likely here: the README's own
-pattern puts every membership change on the same entity row, and `innodb_lock_wait_timeout` defaults to 50 s,
-against a 5 s `sweepTimeout`.
-
-If a hook waits on something other than `tx` (another pool, an HTTP call), its late statement can even run
-inside whatever transaction the next borrower of that connection has opened. The same applies to insert hooks
-and loss hooks.
-
-- **Fix direction:** give hooks a guarded `SqlConnection` (a `java.lang.reflect.Proxy` is enough) that rejects
-  every call once Ephemra's transaction function has finished or the time limit has fired.
-- **Reproduction:** set `sweepTimeout` to 1 s and use a hook that runs `SELECT SLEEP(2)` and then inserts into a
-  probe table. Wrap it the way `bounded()` does. Today the probe row will be there afterwards; it shouldn't be.
-
-### EPH-23 (medium): the `T ≤ safetyMargin` safety assumption isn't enforced
-
-The safety argument in `design.md` (the "1. Mark" section) depends on this inequality, but `EphemraConfig`
-(`EphemraConfig.java:281-307`) doesn't check it. Setting `tickInterval(5s)` with the default 3 s margin is
-accepted without complaint. Reject it at build time, or at least log a warning. Nothing checks `sweepTimeout`
-against `T` or `N` either.
-
-### EPH-24 (medium): a fast heartbeat failure waits a full `H` before retrying
-
-A heartbeat that times out is retried at once. One that fails quickly goes to `PAUSE` for `min(H, remaining)`
-(`HeartbeatFlow.java:282-284`).
-
-With the defaults:
-
-- t=0: last successful heartbeat
-- t=3: heartbeat fails quickly
-- t=6: heartbeat fails quickly
-- t=7: the deadline passes and the instance is lost
-
-So a database blip of about 4 s, such as a Galera member failover or a pool reconnect, costs every node in the
-fleet its instance. All of them then wrap up and insert again at the same time. Retrying after about
-`remaining / 2` (still capped by `maxAbandonedOperations`) would ride out short blips. Voters can't delete before
-`N`, so this doesn't weaken safety.
+Nothing checks `sweepTimeout` against `T` or `N`.
 
 ### EPH-25 (low): "Listeners run on Flower threads" isn't always true
 
@@ -110,14 +61,6 @@ With the defaults that's 14 s or more.
 an instance its owner has already given up. That restarts every voter's stall timer and keeps the dead row, and
 its claims, for up to `N` longer. This only affects liveness, not safety.
 
-### EPH-28 (nit): the sweep doesn't unregister its old wait on a timeout
-
-When `AWAIT_INSTANCE` times out (`ExpirySweepFlow.java:109-111`), it registers a new wait without unregistering
-the old `awaited` future. If `nextEstablished` were ever replaced before the old future completed, that future
-would fire into a transit that expects the close signal. The transit would throw and fail the node. This doesn't
-seem reachable today, because the completion is queued before the replacement. A one-line `unregister` makes it
-impossible.
-
 ## Security findings
 
 Ephemra has no network surface of its own: everything an attacker can do goes through the database. Checked and
@@ -132,10 +75,6 @@ clean:
   (`ConfigJson.java:227`).
 - **Wall clocks:** a forged or skewed timestamp only raises an anomaly; it never triggers a delete.
 - **Secrets:** none in code or logs; tests read the password from the environment.
-
-EPH-22 is also the main security finding: a timed-out hook's later statements run in autocommit, or inside the
-next borrower's transaction on that connection. With a shared pool, one component's writes can land in another's
-transaction.
 
 ### EPH-29 (medium): database credentials are the only access control
 
@@ -162,13 +101,6 @@ reachable with TLS, which EPH-30 recommends. This comes from memory and wasn't c
 Netty's 2025 HTTP and HTTP/2 CVEs don't reach Ephemra, which doesn't use those codecs. Upgrade to the latest
 Vert.x 4.5.x.
 
-### EPH-32 (info): id comparisons differ in case sensitivity between SQL and Java
-
-Under MySQL's default collation, `marker_node_id IN (...)` in the delete lock ignores case, while
-`live.contains(...)` in the check is case-sensitive. Ephemra's lowercase UUIDs can't hit this; only rows written
-by someone else can make the two quorum counts disagree. A binary collation (e.g. `ascii_bin`) on the id columns
-removes the mismatch. This is the same schema gap as the collation item under production readiness.
-
 ### EPH-33 (info): the unbounded snapshot read is a resource-exhaustion vector
 
 Every voter reads all nodes, joined with all their marks, on every tick, with no limit. Anyone who can write the
@@ -183,8 +115,7 @@ attack.
 - **Still open from the previous review:**
     - no lifecycle `state()` and no quorum diagnostics;
     - no group-level config, so voters can run different hooks;
-    - no membership read API;
-    - config compatibility is visible through `lastSeenConfigs()` but never checked.
+    - no membership read API.
 - **Scale is unchanged.** Every voter reads all nodes and marks every tick. Marks are written one at a time, so a
   mass failure converges slowly. Stale marks pile up. `check()` still searches a `List` (`live.contains`). This is
   fine for a few hundred nodes and 3–5 voters; the README should say so.
@@ -196,13 +127,10 @@ attack.
 - **Packaging:** there's no group, version or `maven-publish`. The module can only be used as a Gradle
   subproject.
 - **Schema:**
-    - Migrations are ALTER statements in comments. `design.md` mentions the `config` column but not `fence_count`.
+    - Migrations are ALTER statements in comments.
     - There's no schema version marker.
-    - The collation isn't set, so owner ids compare case-insensitively under MySQL's default.
 - **Logging and metrics:** it uses `java.util.logging` only. Heartbeat latency and per-reason loss counters
   aren't exposed.
-- **Galera:** fence vs. delete on separate members is still untested. It's what locks and leadership would rely
-  on.
 - **Toolchain:** Error Prone 2.10.0 with `errorproneJavac` 9+181 is from 2021. The upsert uses `VALUES()`, which
   MySQL 8.0.20+ flags with a deprecation warning on every statement.
 - **Repo hygiene:** `Review.md` and the 1.3 MB protocol PDF sit in the module root. Fine for now; move or drop
