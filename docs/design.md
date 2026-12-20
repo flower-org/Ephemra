@@ -425,7 +425,8 @@ A voter reports a node whose policy differs from its own once, as `POLICY_MISMAT
 least `X` before it could delete the node. That's expected during a policy change, and worth checking
 otherwise. `lastSeenConfigs()` shows every node's config.
 
-Detection latency for a node is about `X + T`, plus the time to collect `Q` marks.
+Detection latency for such a node is as for any other (see [Configuration](#configuration)), with `X` in place of
+`N`.
 
 #### Unknown policies
 
@@ -1036,7 +1037,10 @@ hooks, and loss hooks. Stuck sweeps or slow hooks then can't take the connection
 
 A late completion of an abandoned operation is harmless to the protocol:
 
-- a heartbeat bumps the version of a live instance, or matches no row;
+- a heartbeat bumps the version of a live instance, or matches no row, or bumps the version of an instance its
+  owner has already given up (EPH-27). That last one restarts every voter's stall timer, so the dead row, and
+  anything claimed on it, stays up to `N` longer before voters delete it. It delays cleanup only: the owner gave
+  the instance up at its own deadline, whatever the row says;
 - an insert adds a row no one heartbeats, which voters delete, running the delete hook;
 - a mark records what its voter observed at a version; it counts only while the node is still at that version;
 - a delete rechecks the version and the quorum in its own transaction.
@@ -1050,7 +1054,12 @@ A late completion of an abandoned operation is harmless to the protocol:
   [Delete hooks](#delete-hooks) and [Loss hooks](#loss-hooks)). With `MySqlEphemraStore` they run on the
   transaction's Vert.x context. Blocking or long-running work must not run inside a hook; start it after the
   commit or queue it.
-- Anomaly and `EphemeralNodeListener` callbacks run on a Flower thread and must not block.
+- Anomaly callbacks run on a Flower thread, and must not block (EPH-25).
+- `EphemeralNodeListener` callbacks must not block either. They're queued in the order of the state changes they
+  report and run one at a time, by whichever thread gets to them: usually a Flower thread, but also whoever
+  completes a wrap-up, as `onFailed` waits for one. That may be the listener's own `onLost` future's thread, the
+  Vert.x event loop of a loss hook's transaction, or the JDK's timer for `wrapUpTimeout`; callbacks queued behind
+  it run there too.
 
 ### Code layout
 
@@ -1109,8 +1118,12 @@ upgrade one with `ALTER TABLE ephemeral_node ADD COLUMN config TEXT CHARACTER SE
 before starting nodes of this version, which write it. Nodes of earlier versions keep working against the upgraded
 table.
 
-Worst-case detection latency is about `N + T` plus the time to collect `Q` marks, or `X + T` for a node whose
-policy keeps it valid longer.
+Worst-case detection latency, from a node's last committed heartbeat to its row's deletion, is about
+`(ceil(N / T) + 2) × T`, plus the ticks' own durations (EPH-26): 14 s or more with the defaults. A voter's first
+read of the last version can come up to `T` after it; it marks after `ceil(N / T)` further reads, `T` apart; and
+the marks of voters that marked in the same tick show up to each other one read later. For a node whose
+[group policy](#group-policy) keeps it valid longer, `X` replaces `N`. Slow ticks, a delete abandoned at
+`sweepTimeout`, or too few live voters to make `Q` delay it further.
 
 ## Failure scenarios
 

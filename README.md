@@ -123,7 +123,10 @@ leadership.close();
   underneath the pool, so nothing the hook writes afterwards takes effect, and the pool replaces the connection. A
   failed insert hook fails the attempt, which is retried with a new instance.
 
-  Listeners run on Flower threads. None of them may block.
+  None of the listeners may block. Anomaly listeners run on Flower threads. `EphemeralNodeListener` callbacks
+  run one at a time and in order, but on whichever thread gets to them: usually a Flower thread, but also the
+  thread that completes a wrap-up, which may be your own `onLost` future's, a loss hook transaction's Vert.x
+  event loop, or the JDK's timer for `wrapUpTimeout`.
 
 ## Owner entities
 

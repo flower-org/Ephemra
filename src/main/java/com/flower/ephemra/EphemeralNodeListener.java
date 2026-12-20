@@ -10,8 +10,9 @@ import java.util.concurrent.CompletableFuture;
  * wrap-up work to the lost instance's id anyway, so it can't touch what the next instance does.
  *
  * <p>Callbacks are made one at a time, in the order of the node's state changes, e.g. never {@code onLost} before
- * the {@code onEstablished} it ends, though not always on the same thread. Methods must not block; they may return
- * before the work is done.
+ * the {@code onEstablished} it ends, though not always on the same thread: usually a Flower thread, but also
+ * whichever completes a wrap-up, e.g. the Vert.x event loop of a loss hook's transaction. Methods must not block;
+ * they may return before the work is done.
  *
  * <p>The listener is for local work, and runs outside any transaction. To change persisted data, use the store
  * hooks: {@link StoreInsertHook} and {@link StoreDeleteHook} run in the transactions that insert and delete the
