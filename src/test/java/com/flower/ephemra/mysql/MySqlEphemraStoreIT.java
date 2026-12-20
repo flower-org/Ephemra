@@ -604,35 +604,41 @@ public class MySqlEphemraStoreIT {
   }
 
   /**
-   * EPH-22: if the session survives the attempt to end it, a timed-out hook's connection must not go back to the
-   * pool, and nothing the hook writes may commit. Here {@code DO} stands in for {@code KILL CONNECTION}: it succeeds,
-   * and ends nothing. The operation completes only once something else ends the session, as the idle timeout would.
+   * EPH-22: if a timed-out hook's connection can't be closed, e.g. after a Vert.x upgrade changed the internals
+   * {@link PhysicalConnections} relies on, it must not go back to the pool, and nothing the hook writes may commit.
+   * Nothing else is tried: a {@code KILL CONNECTION} on itself would commit on Galera. The operation completes only
+   * once something else closes the connection, as the idle timeout would.
    */
   @Test
-  void aSessionThatSurvivesItsEndKeepsItsConnectionOutOfThePool() throws Exception {
+  void aConnectionThatCantBeClosedStaysOutOfThePool() throws Exception {
     for (HookKind kind : HookKind.values()) {
       wipe();
       Pool single = singleConnectionPool();
       try {
-        MySqlEphemraStore keeping = new MySqlEphemraStore(single, single, MySqlTables.DEFAULT, id -> "DO " + id);
-        CompletableFuture<Long> sessionId = new CompletableFuture<>();
+        MySqlEphemraStore keeping =
+            new MySqlEphemraStore(
+                single,
+                single,
+                MySqlTables.DEFAULT,
+                connection -> {
+                  throw new IllegalStateException("can't close the physical connection");
+                });
+        CompletableFuture<SqlConnection> hookConnection = new CompletableFuture<>();
         CompletableFuture<Void> gate = new CompletableFuture<>();
         CompletableFuture<Void> lateWrite = new CompletableFuture<>();
         CompletableFuture<?> result =
             runTimedHook(
                 keeping,
                 kind,
-                tx ->
-                    completable(
-                            tx.query("SELECT CONNECTION_ID()")
-                                .execute()
-                                .map(rows -> sessionId.complete(rows.iterator().next().getLong(0))))
-                        .thenCompose(v -> outbox(tx, "early"))
-                        .thenCompose(v -> gate)
-                        .thenCompose(
-                            v -> outbox(tx, "late").whenComplete((ok, err) -> lateWrite.complete(null))));
+                tx -> {
+                  hookConnection.complete(tx);
+                  return outbox(tx, "early")
+                      .thenCompose(v -> gate)
+                      .thenCompose(
+                          v -> outbox(tx, "late").whenComplete((ok, err) -> lateWrite.complete(null)));
+                });
         Thread.sleep(HOOK_TIMEOUT.toMillis() * 3);
-        assertFalse(result.isDone(), kind + ": the operation completed while its session lives");
+        assertFalse(result.isDone(), kind + ": the operation completed while its connection is open");
         CompletableFuture<SqlConnection> borrowed = single.getConnection().toCompletionStage().toCompletableFuture();
         Thread.sleep(300);
         assertFalse(borrowed.isDone(), kind + ": the live connection went back to the pool");
@@ -642,8 +648,8 @@ public class MySqlEphemraStoreIT {
         await(lateWrite);
         assertEquals(0, one("SELECT COUNT(*) FROM " + OUTBOX).getLong(0), kind + ": a hook write committed");
 
-        // Something else ends the session
-        sql("KILL CONNECTION " + await(sessionId));
+        // Something else closes the connection
+        await(PhysicalConnections.close(await(hookConnection)));
         assertTimedOut(kind, result);
         SqlConnection next = await(borrowed);
         try {

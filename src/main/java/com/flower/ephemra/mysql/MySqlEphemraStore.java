@@ -33,8 +33,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.LongFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import javax.annotation.Nullable;
 
 /**
@@ -66,16 +68,18 @@ import javax.annotation.Nullable;
  *     reads) and {@code innodb_lock_wait_timeout}, e.g. set in the pool's connect handler.
  * </ul>
  *
- * <p>A hook that outlasts its timeout ends its connection's database session ({@code KILL CONNECTION}, sent on the
- * connection itself): the server rolls the transaction back, and the pool replaces the connection. The hook may
- * still be running and hold the connection, so rolling back and reusing the connection would let its later
- * statements commit on their own, or run in the next borrower's transaction (EPH-22). Ending the session also fails
- * the hook's statements, prepared queries included. The transaction fails only once the connection is closed, which
- * is the proof the session is gone: until then it stays open, never commits, and keeps the connection out of the
- * pool, however the {@code KILL} went. If the session survived it, the operation stays outstanding until the
- * connection closes otherwise, e.g. by {@code setIdleTimeout}. A statement the hook is running when it times out is
- * waited for first, as a rollback would be: bound those with the server-side timeouts below. A hook given a timeout
- * must not set the connection's {@code closeHandler}: the store uses it.
+ * <p>A hook that outlasts its timeout has its connection closed: the physical connection underneath the pool, which
+ * rejects every later statement, so nothing the hook sends afterwards reaches the server, and quits; the server rolls
+ * the transaction back, and the pool replaces the connection. The hook may still be running and hold the connection,
+ * so rolling back and reusing the connection would let its later statements commit on their own, or run in the next
+ * borrower's transaction (EPH-22). The session isn't ended with {@code KILL CONNECTION}: on Galera, a session that
+ * kills itself commits its transaction. The transaction fails only once the connection is closed, which is the proof
+ * the session is gone: until then it stays open, never commits, and keeps the connection out of the pool. If the
+ * connection can't be closed, e.g. after a Vert.x upgrade changed the internals this relies on, a warning is logged,
+ * and the operation stays outstanding until the connection closes otherwise, e.g. by {@code setIdleTimeout}. A
+ * statement the hook is running when it times out is waited for first, as a rollback would be: bound those with the
+ * server-side timeouts below. A hook given a timeout must not set the connection's {@code closeHandler}: the store
+ * uses it.
  *
  * <p>Heartbeats can have a pool of their own, so that a slow sweep or hook can't take the connections they need:
  * {@link #MySqlEphemraStore(Pool, Pool, MySqlTables)}.
@@ -139,8 +143,10 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private final String deleteNodeMarksSql;
   private final String deleteNodeSql;
   private final String fenceSql;
-  /** The statement ending the session with the given id; replaceable only by tests. */
-  private final LongFunction<String> endSessionSql;
+  private static final Logger LOGGER = Logger.getLogger(MySqlEphemraStore.class.getName());
+
+  /** Closes a timed-out hook's connection, so the pool can't reuse it; replaceable only by tests. */
+  private final Function<SqlConnection, Future<Void>> closeConnection;
 
   /** A store on the {@linkplain MySqlTables#DEFAULT default} tables. */
   public MySqlEphemraStore(Pool pool) {
@@ -158,12 +164,16 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
    * hooks then can't starve heartbeats of connections.
    */
   public MySqlEphemraStore(Pool heartbeatPool, Pool sweepPool, MySqlTables tables) {
-    this(heartbeatPool, sweepPool, tables, id -> "KILL CONNECTION " + id);
+    this(heartbeatPool, sweepPool, tables, PhysicalConnections::close);
   }
 
-  /** For tests: {@code endSessionSql} stands in for {@code KILL CONNECTION}, e.g. to keep the session alive. */
-  MySqlEphemraStore(Pool heartbeatPool, Pool sweepPool, MySqlTables tables, LongFunction<String> endSessionSql) {
-    this.endSessionSql = endSessionSql;
+  /** For tests: {@code closeConnection} stands in for closing the physical connection, e.g. to keep it open. */
+  MySqlEphemraStore(
+      Pool heartbeatPool,
+      Pool sweepPool,
+      MySqlTables tables,
+      Function<SqlConnection, Future<Void>> closeConnection) {
+    this.closeConnection = closeConnection;
     this.heartbeatPool = heartbeatPool;
     this.sweepPool = sweepPool;
     this.tables = tables;
@@ -387,7 +397,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   /**
    * Runs a hook, on the transaction's Vert.x context, on {@code connection}; a hook that throws fails the
-   * transaction. One that outlasts {@code timeout}, if given, has its session ended, and the transaction fails with
+   * transaction. One that outlasts {@code timeout}, if given, has its connection closed, and the transaction fails with
    * a {@link TimeoutException} only once the connection is closed: see the class documentation.
    */
   private Future<Void> runHook(
@@ -424,15 +434,15 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                 Math.max(1, timeout.toMillis()),
                 id -> {
                   if (settled.compareAndSet(false, true)) {
-                    // Its outcome proves nothing: only the close does. Until then the transaction stays open
-                    endSession(connection);
+                    // Only the close handler proves the connection closed. Until then the transaction stays open
+                    close(connection, timeout);
                     closed
                         .future()
                         .onComplete(
                             v ->
                                 outcome.fail(
                                     new TimeoutException(
-                                        "hook took longer than " + timeout + "; its session was ended")));
+                                        "hook took longer than " + timeout + "; its connection was closed")));
                   }
                 });
     result.onComplete(
@@ -447,16 +457,20 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   /**
-   * Asks the server to end {@code connection}'s session, which rolls back its open transaction, so a statement
-   * queued after it can't commit on its own, or run in the next borrower's transaction. Sent on the connection itself,
-   * so it reaches the same server behind a proxy or load balancer, and needs no other connection. Success isn't
-   * reported: a statement's result can't tell whether the session ended, only the connection's close can.
+   * Closes {@code connection} so that nothing queued on it afterwards reaches the server, and the server rolls back its
+   * open transaction. If it can't be closed, nothing else is tried: a {@code KILL CONNECTION} on itself would commit
+   * the transaction on Galera. The caller then keeps waiting for the close, so the connection stays out of the pool
+   * until it closes otherwise.
    */
-  private void endSession(SqlConnection connection) {
-    connection
-        .query("SELECT CONNECTION_ID()")
-        .execute()
-        .compose(rows -> connection.query(endSessionSql.apply(rows.iterator().next().getLong(0))).execute());
+  private void close(SqlConnection connection, Duration timeout) {
+    String failed =
+        "a hook outlasted " + timeout + ", and its connection couldn't be closed: the operation is outstanding, and "
+            + "the connection out of the pool, until it closes otherwise, e.g. by the idle timeout";
+    try {
+      closeConnection.apply(connection).onFailure(error -> LOGGER.log(Level.WARNING, failed, error));
+    } catch (RuntimeException e) {
+      LOGGER.log(Level.WARNING, failed, e);
+    }
   }
 
   /**
