@@ -21,7 +21,10 @@ flower.initialize();
 
 Pool pool = MySQLBuilder.pool()
     .connectingTo(new MySQLConnectOptions()
-        .setHost("db").setDatabase("app").setUser("app").setPassword(password)
+        .setHost("db").setDatabase("app").setUser("ephemra").setPassword(password)
+        // TLS, checking the server's certificate and name; see "Security" below
+        .setSslMode(SslMode.VERIFY_IDENTITY).setHostnameVerificationAlgorithm("HTTPS")
+        .setPemTrustOptions(new PemTrustOptions().addCertPath("/etc/ssl/certs/db-ca.pem"))
         .setCachePreparedStatements(true)
         // Required: closes a connection stuck without traffic, so its query fails and its transaction rolls back
         .setIdleTimeout(30).setIdleTimeoutUnit(TimeUnit.SECONDS))
@@ -197,6 +200,35 @@ hooks, which run in the transactions that change the worker's nodes, and have bo
 - Don't change the status anywhere else, e.g. in `onEstablished`, which isn't in the insert's transaction. The
   insert hook runs when the row is inserted, not when the instance is established. Nodes of one store should use
   matching hooks. See [Entity membership](docs/design.md#entity-membership).
+
+## Security
+
+Ephemra has no network surface of its own: everything goes through the database, and nodes don't authenticate
+each other. Whoever can write a group's node and mark tables can take part in it (EPH-29):
+
+- insert voting rows and marks that make a quorum on a live node, which voters then delete, running its delete
+  hook;
+- heartbeat fake voting rows, raising the quorum so that no node expires.
+
+So treat write access to these tables as membership of the group:
+
+- **Give Ephemra's connections their own database user, with only what it needs.** Ephemra reads and writes the
+  node and mark tables, and nothing else; it never touches the entity table. Your hooks run in Ephemra's
+  transactions, as the same user, so add what they touch, and nothing more:
+
+  ```sql
+  GRANT SELECT, INSERT, UPDATE, DELETE ON app.ephemeral_node      TO 'ephemra'@'10.0.%';
+  GRANT SELECT, INSERT, UPDATE, DELETE ON app.ephemeral_node_mark TO 'ephemra'@'10.0.%';
+  GRANT DELETE ON app.job_claim TO 'ephemra'@'10.0.%';   -- what the delete hook above needs
+  ```
+
+  Create the tables as another user, e.g. at deployment.
+- **Groups that don't trust each other need separate schemas and separate users.** Table prefixes
+  ([below](#several-groups-in-one-database)) separate groups by name only: a user granted one group's tables by
+  pattern, or on the whole schema, can write another's.
+- **Use TLS** (`SslMode.VERIFY_IDENTITY`, as in the example above). Without it, anyone on the network path can
+  read the group's membership, or change heartbeats and marks in flight. Without your own CA, leave out
+  `setPemTrustOptions`, and the JVM's default trust store is used.
 
 ## Several groups in one database
 
