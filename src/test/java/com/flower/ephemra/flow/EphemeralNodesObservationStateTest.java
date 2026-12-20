@@ -87,16 +87,25 @@ public class EphemeralNodesObservationStateTest {
 
   @Test
   void stallsNeedCeilingOfNOverTReads() {
-    // N / T = 10 / 6 isn't whole: 2 further reads are needed, not 1
-    env = runtime(EphemraConfig.DEFAULTS.toBuilder().tickInterval(Duration.ofSeconds(6)).build());
+    // N / T = 10 / 3 isn't whole: 4 further reads are needed, not 3
+    env =
+        runtime(
+            EphemraConfig.DEFAULTS.toBuilder()
+                .tickInterval(Duration.ofSeconds(3))
+                .safetyMargin(Duration.ofSeconds(4))
+                .build());
     read();
-    // The clock jumps 5 s ahead just before the next read, 6 s later in real time: it measures 11 s
-    advance(Duration.ofSeconds(11));
+    // Two reads 3 s apart, then the clock jumps 1 s ahead just before the third: it measures 10 s
+    advance(Duration.ofSeconds(3));
+    read();
+    advance(Duration.ofSeconds(3));
+    read();
+    advance(Duration.ofSeconds(4));
     EphemeralNodesObservationState.TickPlan plan = read();
     assertTrue(plan.newMarks.isEmpty(), plan.newMarks.toString());
     assertEquals(Set.of("a", "b", "c"), env.lastLiveVoters());
 
-    advance(Duration.ofSeconds(6));
+    advance(Duration.ofSeconds(3));
     plan = read();
     assertEquals(
         Set.of("b", "c", "d"), plan.newMarks.stream().map(NodeMark::markedNodeId).collect(Collectors.toSet()));

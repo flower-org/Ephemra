@@ -58,4 +58,38 @@ public class EphemraConfigTest {
         IllegalArgumentException.class,
         () -> EphemraConfig.builder().sweepTimeout(Duration.ZERO).build());
   }
+
+  /** EPH-23: a tick firing early after a clock jump, plus drift (N / 1000), must fit in the safety margin. */
+  @Test
+  void theTickAndDriftMustFitInTheSafetyMargin() {
+    // Review 4's example: a 5 s tick with the default 3 s margin and 10 s expiry
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> EphemraConfig.builder().tickInterval(Duration.ofSeconds(5)).build());
+    // T = safetyMargin leaves nothing for drift
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> EphemraConfig.builder().tickInterval(Duration.ofSeconds(3)).build());
+    // Drift over N = 10 s is 10 ms
+    Duration limit = Duration.ofSeconds(3).minusMillis(10);
+    assertEquals(limit, EphemraConfig.builder().tickInterval(limit).build().tickInterval());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> EphemraConfig.builder().tickInterval(limit.plusNanos(1)).build());
+    // Drift grows with N
+    EphemraConfig.Builder longExpiry =
+        EphemraConfig.builder().expiryThreshold(Duration.ofSeconds(100)).safetyMargin(Duration.ofSeconds(3));
+    assertEquals(
+        Duration.ofMillis(2900), longExpiry.tickInterval(Duration.ofMillis(2900)).build().tickInterval());
+    assertThrows(
+        IllegalArgumentException.class, () -> longExpiry.tickInterval(Duration.ofMillis(2901)).build());
+    // Drift is rounded up: (10 s + 1 ns) / 1000 is just over 10 ms, so a 2.010 s margin is too small for a 2 s tick
+    EphemraConfig.Builder fractional =
+        EphemraConfig.builder().expiryThreshold(Duration.ofSeconds(10).plusNanos(1)).tickInterval(Duration.ofSeconds(2));
+    assertThrows(
+        IllegalArgumentException.class, () -> fractional.safetyMargin(Duration.ofMillis(2010)).build());
+    assertEquals(
+        Duration.ofMillis(2010).plusNanos(1),
+        fractional.safetyMargin(Duration.ofMillis(2010).plusNanos(1)).build().safetyMargin());
+  }
 }

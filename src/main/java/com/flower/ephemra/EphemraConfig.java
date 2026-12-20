@@ -9,7 +9,8 @@ import java.time.Duration;
  *   <li>{@code heartbeatInterval}: {@code H}: how often owners heartbeat each node
  *   <li>{@code expiryThreshold}: {@code N}: stall time before a voting node marks a node, and after which it stops
  *     counting another voting node as live
- *   <li>{@code tickInterval}: {@code T}: pause between the end of one expiry sweep tick and the start of the next
+ *   <li>{@code tickInterval}: {@code T}: pause between the end of one expiry sweep tick and the start of the next.
+ *     With {@code N / 1000} for clock drift, at most {@code safetyMargin}: see docs/design.md#1-mark
  *   <li>{@code safetyMargin}: an owner gives up a node after {@code N - safetyMargin} without a successful heartbeat
  *   <li>{@code minQuorum}: lower bound on the quorum, however few voting nodes are live. The quorum is a majority of
  *     the voters the deleting voter sees as live, so with 1, a single erroneous voter can delete nodes alone; 2 or
@@ -64,6 +65,12 @@ public record EphemraConfig(
           "heartbeatInterval must be less than expiryThreshold - safetyMargin, "
               + "or owners give up their nodes between heartbeats");
     }
+    if (tickInterval.plus(maxClockDrift(expiryThreshold)).compareTo(safetyMargin) > 0) {
+      throw new IllegalArgumentException(
+          "tickInterval + expiryThreshold / " + DRIFT_DIVISOR + " must be at most safetyMargin: a sweep tick "
+              + "firing early after a clock jump, plus clock drift, must not use up the margin by which "
+              + "owners give their nodes up before voters can delete them");
+    }
     if (minQuorum < 1) {
       throw new IllegalArgumentException("minQuorum must be at least 1");
     }
@@ -103,6 +110,20 @@ public record EphemraConfig(
         .sweepTimeout(sweepTimeout)
         .wrapUpTimeoutPolicy(wrapUpTimeoutPolicy)
         .maxAbandonedOperations(maxAbandonedOperations);
+  }
+
+  /**
+   * {@code N / 1000}: the drift between two nodes' monotonic clocks over {@code N} that the margin allows for,
+   * i.e. their rates may differ by at most 1000 ppm. This is a requirement on the environment, not something
+   * Ephemra can check or that every clock discipline guarantees: e.g. chrony slews a clock by up to 83,333 ppm by
+   * default. See docs/design.md#1-mark.
+   */
+  private static final long DRIFT_DIVISOR = 1000;
+
+  /** {@code N / 1000}, rounded up: a safety bound mustn't come out smaller than the inequality it stands for. */
+  private static Duration maxClockDrift(Duration expiryThreshold) {
+    Duration drift = expiryThreshold.dividedBy(DRIFT_DIVISOR);
+    return drift.multipliedBy(DRIFT_DIVISOR).compareTo(expiryThreshold) < 0 ? drift.plusNanos(1) : drift;
   }
 
   private static void requirePositive(Duration value, String name) {

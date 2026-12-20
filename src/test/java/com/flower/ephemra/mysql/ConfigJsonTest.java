@@ -57,6 +57,9 @@ public class ConfigJsonTest {
     assertNull(ConfigJson.read(json.replace("CONTINUE", "RETRY")), "an unknown policy");
     assertNull(ConfigJson.read(json.replace("\"minQuorum\":3", "\"minQuorum\":\"three\"")), "a wrong type");
     assertNull(ConfigJson.read(json.replace("\"minQuorum\":3", "\"minQuorum\":0")), "an invalid config");
+    assertNull(
+        ConfigJson.read(json.replace("\"tickInterval\":\"PT1S\"", "\"tickInterval\":\"PT5S\"")),
+        "a tick longer than the safety margin, which earlier versions accepted (EPH-23)");
     assertNull(ConfigJson.read(json.replace("\"minQuorum\":3", "\"minQuorum\":1.9")), "a fraction");
     assertNull(ConfigJson.read(json.replace("\"minQuorum\":3", "\"minQuorum\":4294967297")), "out of int range");
     assertNull(ConfigJson.read(json.replace("\"PT1S\"", "1000")), "a duration that isn't a string");

@@ -217,8 +217,16 @@ Mark ephemeral nodes that have gone `N` seconds without activity.
   stall. Normally both hold at the same time; slow ticks only delay marking.
 
   This assumes the scheduler spaces reads by `T`. The scheduler runs on the same monotonic clock, so if it jumps,
-  a pending tick fires early, once: the real observation can then fall short of `N` by up to about `T`. Keep `T`
-  at most `safetyMargin` (the defaults are 2 s and 3 s), so that an owner still gives its instance up first.
+  a pending tick fires early, once: the real observation can then fall short of `N` by up to about `T`. The
+  margin must cover that and clock drift (below), so construction fails unless `T + N / 1000 ≤ safetyMargin`
+  (the defaults are 2 s and 3 s): an owner still gives its instance up first. `N / 1000`, rounded up, is the
+  drift allowed between two nodes' monotonic clocks over `N`.
+
+  **Clock requirement**: nodes' monotonic clocks must run within 1000 ppm of each other. Ephemra can't check
+  this, and not every clock discipline ensures it: Linux monotonic clocks follow NTP frequency adjustments, and
+  chrony, for one, slews a clock by up to 83,333 ppm by default (its `maxslewrate`). Configure clock
+  discipline so that it stays within the bound, e.g. by lowering `maxslewrate`, or widen `safetyMargin` for the
+  drift your environment can have.
 
 The same stall map gives the voter its view of which voting nodes are live (see [Voting nodes](#voting-nodes)).
 
@@ -243,7 +251,8 @@ only **reported**, never block a delete:
 Wall clocks never decide whether a node is deleted, so Ephemra doesn't need them synchronized. A skewed clock
 can't keep a dead node alive: blocking on these timestamps would, for good, since a dead node's
 `last_heartbeat_at` and its marks never change again. The protocol relies only on local monotonic clocks running
-at about the same rate: their drift over `N` must stay within `safetyMargin`.
+at about the same rate: their drift over `N`, together with a tick that fires early (see [Mark](#1-mark)),
+must stay within `safetyMargin`.
 
 **Quorum**: a majority of the voting nodes the checking voter currently sees as live, itself included and the
 node being checked excluded, but never below `minQuorum`:
@@ -488,8 +497,9 @@ What Ephemra guarantees:
   voter sees as live (see [Quorum](#2-check): an adaptive majority, at least `minQuorum`), at most once. Its delete
   hook's changes commit atomically with the delete, so at most once per node instance; the hook itself may be
   invoked more than once (see [Delete hooks](#delete-hooks)).
-- A node gives an instance up locally, at its loss deadline, at least `safetyMargin` before any voting node can
-  delete it, as long as the node's process keeps running.
+- A node gives an instance up locally, at its loss deadline, before any voting node can delete it, as long as
+  the node's process keeps running. `safetyMargin` covers the voters' clock drift and a sweep tick that fires
+  early after a clock jump; see [Mark](#1-mark).
 - A heartbeat can't revive a deleted instance, and Ephemra never reports an instance established past its
   deadline.
 
@@ -854,7 +864,7 @@ against a real database when `EPHEMRA_MYSQL_HOST` is set; see the README.
 |---------|-----------------------|---------|---------|
 | `H` | `heartbeatInterval` | Pause between a node's heartbeats | 3 s |
 | `N` | `expiryThreshold` | Stall time before a voter marks a node, or stops counting a voting node as live | 10 s (≥ 3 × `H`) |
-| `T` | `tickInterval` | Pause between a voting node's Mark/Check/Delete ticks | 2 s (≤ `H`) |
+| `T` | `tickInterval` | Pause between a voting node's Mark/Check/Delete ticks; `T + N / 1000 ≤ safetyMargin` | 2 s (≤ `H`) |
 | | `safetyMargin` | A node gives an instance up this much earlier than `N` | 3 s |
 | | `minQuorum` | Lower bound on `Q`; 2 or more recommended in production (see [Check](#2-check)) | 1 |
 | | `timestampTolerance` | Allowed timestamp disagreement before an anomaly | 30 s |
@@ -866,8 +876,11 @@ against a real database when `EPHEMRA_MYSQL_HOST` is set; see the README.
 Failed attempts to establish an instance are retried after `H`, doubling up to `N`
 (`EphemraConfig.retryDelay`).
 
-Construction fails unless `safetyMargin < N` and `H < N - safetyMargin`; otherwise nodes would give up their
-instances between heartbeats. Config is per node; nodes of one store should use the same. Ephemra doesn't check
+Construction fails unless `safetyMargin < N` and `H < N - safetyMargin`, or nodes would give up their
+instances between heartbeats; and unless `T + N / 1000 ≤ safetyMargin`, or a tick firing early after a clock
+jump could let voters delete an instance its owner still holds (see [Mark](#1-mark)). Earlier versions accepted
+a longer `T`: such a node's config reads as `null` in `lastSeenConfigs()`, and it fails to start after an
+upgrade until its `T` is shortened. Config is per node; nodes of one store should use the same. Ephemra doesn't check
 that they do, but makes it visible: each instance's row stores its owner's config (`ephemeral_node.config`, as
 JSON), and a voting node's `lastSeenConfigs()` lists the configs of the instances its last snapshot read. A
 config that can't be read, e.g. from a writer that predates the column, or of an incompatible version, is `null`.
@@ -893,7 +906,7 @@ Worst-case detection latency is about `N + T` plus the time to collect `Q` marks
 | Creating an instance fails or hangs | The attempt counts as failed after at most `N - safetyMargin`, and is retried with a new instance. A row that was inserted anyway is deleted by voters. |
 | A node heartbeats while being deleted | Either the heartbeat commits first (version changes, the delete matches no row) or the delete commits first (the heartbeat matches no row). Never both. |
 | A process's wall clock is skewed | Its timestamps are reported (`FUTURE_TIMESTAMP`, `MARK_TIME_MISMATCH`); its nodes' liveness and deletes are unaffected. |
-| One voter has a fast clock or a bug | If it still sees the other voters as live, it can't reach `Q` alone. A jump of its monotonic clock can't make them look stalled (marks need `ceil(N / T)` reads too, and `T ≤ safetyMargin` covers a tick that fires early). But a voter that does see the others as stalled can delete alone when `minQuorum` is 1: use `minQuorum(2)` or more to guard against it. Timestamp disagreements are reported. |
+| One voter has a fast clock or a bug | If it still sees the other voters as live, it can't reach `Q` alone. A jump of its monotonic clock can't make them look stalled (marks need `ceil(N / T)` reads too, and `T + N / 1000 ≤ safetyMargin` covers a tick that fires early). But a voter that does see the others as stalled can delete alone when `minQuorum` is 1: use `minQuorum(2)` or more to guard against it. Timestamp disagreements are reported. |
 | Two voters delete the same node | One commits; the other matches no row or gets a Galera certification conflict, after its hook may have run. The hook's changes commit once. |
 | A voter's instance is lost | Its sweep stops marking and deleting, also in a step chosen before the loss, which rechecks right before sending; one sent just before, or between that check and submission, may still complete, safely (see [Voting nodes](#voting-nodes)). It clears its stall map, and votes as the new instance once established. |
 | One of a node's Flows ends unexpectedly | The node fails closed: its instance is lost (`FAILED`), it stops, a voter stops voting; `established()` and `close()` fail, and `onFailed` is called. |
