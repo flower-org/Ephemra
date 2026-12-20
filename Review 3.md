@@ -94,13 +94,6 @@ production. Heartbeats and marks would then travel in cleartext, so anyone on th
 membership or tamper with it. Add `.setSslMode(SslMode.VERIFY_IDENTITY)` to the example, or a note recommending
 TLS.
 
-### EPH-31 (low): Vert.x 4.5.10 brings in Netty 4.1.111
-
-Netty 4.1.111 is likely affected by CVE-2025-24970, a crash in `SslHandler` fixed in 4.1.118. It's only
-reachable with TLS, which EPH-30 recommends. This comes from memory and wasn't checked against a CVE database.
-Netty's 2025 HTTP and HTTP/2 CVEs don't reach Ephemra, which doesn't use those codecs. Upgrade to the latest
-Vert.x 4.5.x.
-
 ### EPH-33 (info): the unbounded snapshot read is a resource-exhaustion vector
 
 Every voter reads all nodes, joined with all their marks, on every tick, with no limit. Anyone who can write the
