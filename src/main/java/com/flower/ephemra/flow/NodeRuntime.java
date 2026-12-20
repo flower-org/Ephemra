@@ -66,9 +66,10 @@ public final class NodeRuntime implements EphemeralNode {
   @Nullable private volatile Throwable failure;
   /**
    * Set by {@link #close()} under this object's lock, before the close signal: decides close against publication.
-   * Once set, no instance is published.
+   * Once set, no instance is published, and the established one is withdrawn from callers at once (EPH-32): see
+   * {@link #withdrawn()}.
    */
-  private boolean closeRequested;
+  private volatile boolean closeRequested;
   /** Completes once a failed node's wrap-up is done and the listener is told; see {@link #failed}. */
   @Nullable private volatile CompletableFuture<Void> failureHandled;
   /**
@@ -215,7 +216,7 @@ public final class NodeRuntime implements EphemeralNode {
   public String currentNodeId() {
     EphemeralNodeInstance instance = current;
     // The deadline decides: the loss may not have been handled yet, e.g. right after the process was frozen
-    return instance != null && remainingNanos(instance) > 0 ? instance.nodeId : null;
+    return instance != null && !withdrawn() && remainingNanos(instance) > 0 ? instance.nodeId : null;
   }
 
   @Override
@@ -226,12 +227,19 @@ public final class NodeRuntime implements EphemeralNode {
   @Override
   public Duration remainingValidity() {
     EphemeralNodeInstance instance = current;
-    long remaining = instance == null ? 0 : remainingNanos(instance);
+    long remaining = instance == null || withdrawn() ? 0 : remainingNanos(instance);
     return remaining > 0 ? Duration.ofNanos(remaining) : Duration.ZERO;
   }
 
   @Override
   public CompletableFuture<String> established() {
+    Throwable failed = failure;
+    if (failed != null) {
+      return CompletableFuture.failedFuture(failed);
+    }
+    if (closeRequested) {
+      return CompletableFuture.failedFuture(new IllegalStateException("ephemeral node closed"));
+    }
     CompletableFuture<EphemeralNodeInstance> next = nextEstablished;
     EphemeralNodeInstance instance = next.isDone() && !next.isCompletedExceptionally() ? next.getNow(null) : null;
     if (instance == null || remainingNanos(instance) > 0) {
@@ -382,6 +390,15 @@ public final class NodeRuntime implements EphemeralNode {
               notifyListener("onFailed", () -> listener.onFailed(cause));
               handled.complete(null);
             });
+  }
+
+  /**
+   * Whether close was requested or the node failed: from then on, callers see no current instance, though the Flows
+   * still hold it until its loss is processed, and its wrap-up runs as {@link LossReason#CLOSED} or
+   * {@link LossReason#FAILED} (EPH-32).
+   */
+  private boolean withdrawn() {
+    return closeRequested || failure != null;
   }
 
   // ---------------------------------------------------------------- for the Flows

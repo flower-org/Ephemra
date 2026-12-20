@@ -861,6 +861,74 @@ public class EphemraSimulationTest {
     assertEquals(1, recorder.established.size(), "a closed node isn't re-established");
   }
 
+  /**
+   * EPH-32: withdrawal starts at the request. Right after {@code close()}, before the Flows have run to process it,
+   * no validity API vouches for the instance; the listener's wrap-up still gets its id.
+   */
+  @Test
+  void closeWithdrawsTheInstanceBeforeShutdownCompletes() {
+    SimProcess a = new SimProcess("A");
+    Recorder recorder = new Recorder();
+    CompletableFuture<Void> wrapUp = new CompletableFuture<>();
+    recorder.wrapUp = id -> wrapUp;
+    NodeRuntime node = a.node(recorder);
+    String first = node.currentNodeId();
+    assertNotNull(first);
+    CompletableFuture<String> before = node.established();
+    advanceSeconds(1.5);
+    assertTrue(node.isCurrent(first));
+
+    CompletableFuture<Void> closed = node.close();
+    // Pending: the Flows haven't processed the close, and the instance's loss isn't reported yet
+    assertFalse(closed.isDone());
+    assertEquals(List.of("established " + first), recorder.events);
+    assertNull(node.currentNodeId());
+    assertFalse(node.isCurrent(first));
+    assertEquals(Duration.ZERO, node.remainingValidity());
+    CompletableFuture<String> after = node.established();
+    assertTrue(after.isCompletedExceptionally(), "a new caller isn't given the old id");
+    assertEquals(first, before.join(), "an earlier event stays what it was");
+
+    // The wrap-up gets the id, and shutdown waits for it; the instance stays withdrawn meanwhile
+    sim.runReady();
+    assertEquals(List.of("established " + first, "lost " + first + " CLOSED"), recorder.events);
+    assertFalse(closed.isDone());
+    assertNull(node.currentNodeId());
+    assertTrue(node.established().isCompletedExceptionally());
+    wrapUp.complete(null);
+    sim.runReady();
+    assertTrue(closed.isDone() && !closed.isCompletedExceptionally());
+    advanceSeconds(10);
+    assertEquals(1, recorder.established.size(), "a closed node isn't re-established");
+  }
+
+  /**
+   * EPH-32, with no instance established: once close is requested while an insert is in flight, no validity API
+   * vouches for a node, and the insert, when it completes, isn't published.
+   */
+  @Test
+  void establishedFailsAtOnceAfterCloseWhileEstablishing() {
+    SimProcess a = new SimProcess("A");
+    a.connection.holdInserts = true;
+    Recorder recorder = new Recorder();
+    NodeRuntime node = (NodeRuntime) a.nodes().listener(recorder).start();
+    sim.runReady();
+    CompletableFuture<String> before = node.established();
+    assertFalse(before.isDone());
+
+    CompletableFuture<Void> closed = node.close();
+    assertTrue(node.established().isCompletedExceptionally());
+    assertNull(node.currentNodeId());
+    assertEquals(Duration.ZERO, node.remainingValidity());
+
+    a.connection.holdInserts = false;
+    a.connection.releaseHeld();
+    sim.runReady();
+    assertTrue(before.isCompletedExceptionally(), "an earlier wait fails once the node has stopped");
+    assertTrue(closed.isDone() && !closed.isCompletedExceptionally());
+    assertEquals(List.of(), recorder.events);
+  }
+
   @Test
   void nodeExpiredWhileHealthyIsReportedLostAndReplaced() {
     SimProcess a = new SimProcess("A");

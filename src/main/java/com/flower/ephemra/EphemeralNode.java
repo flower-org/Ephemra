@@ -27,28 +27,30 @@ public interface EphemeralNode {
   boolean voting();
 
   /**
-   * The id of the currently established instance; null while (re-)establishing, after close, or once its local
-   * loss deadline has passed. From then on voting nodes may delete it at any time, even if the loss hasn't been
+   * The id of the currently established instance; null while (re-)establishing, from the moment {@link #close()} is
+   * called or the node fails, or once its local loss deadline has passed. From then on voting nodes may delete it at any time, even if the loss hasn't been
    * reported yet, e.g. right after the process was frozen.
    */
   @Nullable
   String currentNodeId();
 
   /**
-   * Whether {@code nodeId} is the currently established instance, within its local loss deadline. Check it right
-   * before acting as that instance; it doesn't replace fencing, since the process may be paused right after.
+   * Whether {@code nodeId} is the currently established instance, within its local loss deadline, and close hasn't
+   * been requested. Check it right before acting as that instance; it doesn't replace fencing, since the process may be paused right after.
    */
   boolean isCurrent(String nodeId);
 
   /**
    * How long the current instance stays valid locally if no further heartbeat succeeds: the time left to its
-   * local loss deadline. Zero while no instance is established, or once the deadline has passed.
+   * local loss deadline. Zero while no instance is established, from the moment {@link #close()} is called or the
+   * node fails, or once the deadline has passed.
    */
   Duration remainingValidity();
 
   /**
    * Completes with the id of the currently established instance, if it's within its local loss deadline, or else of
-   * the next one to be established. Fails if the node is closed first. It's an event: the instance can expire
+   * the next one to be established. Fails at once if close was already requested or the node failed, and otherwise
+   * if the node is closed or fails first. It's an event: the instance can expire
    * right after; check {@link #isCurrent} before acting as it. It's completed outside Ephemra's locks, so a non-async
    * continuation may call into any node, e.g. close it.
    */
@@ -84,6 +86,9 @@ public interface EphemeralNode {
 
   /**
    * Stops this node: if an instance is established, the listener is told it's {@link LossReason#CLOSED lost}. The
+   * instance is withdrawn as soon as close is called: from then on {@link #currentNodeId()} is null,
+   * {@link #isCurrent} false, {@link #remainingValidity()} zero, and {@link #established()} fails, though the
+   * listener's wrap-up still gets the id, and an {@code onEstablished} queued just before may still arrive. The
    * row is left in the database for voting nodes to delete. Close wins over an instance not yet published, even if
    * its insert has already succeeded: it's never established, {@code onEstablished} isn't called for it, and
    * {@link #established()} fails.
