@@ -12,6 +12,7 @@ import com.flower.engine.Flower;
 import com.flower.ephemra.flow.NodeRuntime;
 import com.flower.ephemra.store.NodeMark;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -1171,7 +1172,7 @@ public class EphemraSimulationTest {
   }
 
   @Test
-  void aHungSweepReadIsAbandonedAndTheNextTickReadsAgain() {
+  void aHungSweepReadBlocksFreshPlansUntilItSettles() {
     SimProcess a = new SimProcess("A");
     a.voter();
     SimProcess c = new SimProcess("C");
@@ -1181,6 +1182,9 @@ public class EphemraSimulationTest {
     // A's next read hangs, like on a stuck connection, while its heartbeats go through
     a.connection.readsToHang.set(1);
     c.crash();
+    advanceSeconds(10);
+    assertEquals("ACTIVE", store.status(cNode));
+    a.connection.closeIdleConnections();
     advanceSeconds(10);
 
     assertEquals("DELETED", store.status(cNode));
@@ -1201,11 +1205,11 @@ public class EphemraSimulationTest {
     c.crash();
     advanceSeconds(12);
 
-    // 2 reads are abandoned and still running; the next ones are withheld, so nothing is deleted. A's own
+    // One read is abandoned and still running; the next ones are withheld, so nothing is deleted. A's own
     // heartbeats have a budget of their own, and go on
-    assertEquals(reads + 2, a.connection.readsSent.get());
+    assertEquals(reads + 1, a.connection.readsSent.get());
     AbandonedOperations abandoned = voter.abandonedSweepOperations();
-    assertEquals(2, abandoned.outstanding());
+    assertEquals(1, abandoned.outstanding());
     assertTrue(abandoned.withheld() > 0);
     assertEquals("ACTIVE", store.status(cNode));
     assertEquals(aNode, voter.currentNodeId());
@@ -1239,8 +1243,7 @@ public class EphemraSimulationTest {
     logger.addHandler(handler);
     try {
       SimProcess a = new SimProcess("A");
-      // Room for all of B's hung reads, so none is withheld: every read of B's hangs
-      SimProcess b = new SimProcess("B", Duration.ZERO, CONFIG.toBuilder().maxAbandonedOperations(100).build());
+      SimProcess b = new SimProcess("B");
       SimProcess c = new SimProcess("C");
       NodeRuntime va = a.voter();
       NodeRuntime vb = b.voter();
@@ -1250,7 +1253,7 @@ public class EphemraSimulationTest {
       String worker = d.node();
 
       advanceSeconds(1);
-      // A's snapshot reads fail at once; B's hang until sweepTimeout. Their heartbeats go on
+      // A's snapshot reads fail at once; B's first hangs and subsequent reads are withheld. Their heartbeats go on
       a.connection.readsFail = true;
       b.connection.readsToHang.set(1000);
       d.crash();
@@ -1299,7 +1302,104 @@ public class EphemraSimulationTest {
     }
   }
 
-  // EPH-31: the sweep has maxAbandonedOperations (2) slots for operations it stopped waiting for. A target whose
+  // EPH-35: writes waiting on locks must leave room for fresh observations.
+  @Test
+  void fullWriteSlotsStillAllowDetectionOfANewStall() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    SimProcess slow = new SimProcess("slow");
+    a.connection.lockWait = Duration.ofHours(1);
+    a.connection.lockedDeletes.addAll(List.of(slow.node(), slow.node()));
+    advanceSeconds(1);
+    slow.crash();
+    advanceSeconds(11);
+    assertEquals(2, voter.abandonedSweepOperations().outstanding());
+
+    SimProcess c = new SimProcess("C");
+    String target = c.node();
+    advanceSeconds(1);
+    assertEquals(0, voter.sweepHealth().failedMarks());
+    c.crash();
+    advanceSeconds(6.5);
+
+    // Only C needs a mark. With both deletes still running, its first attempted mark is withheld.
+    assertEquals(0, voter.sweepHealth().failedReads());
+    assertTrue(voter.sweepHealth().failedMarks() > 0);
+    assertFalse(a.connection.marksSentFor.contains(target));
+    assertEquals(2, voter.abandonedSweepOperations().outstanding());
+  }
+
+  @Test
+  void snapshotsContinueWhileTwoSlowDeletesAreRepeatedlyRetried() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    SimProcess slow = new SimProcess("slow");
+    a.connection.lockedDeletes.addAll(List.of(slow.node(), slow.node()));
+    advanceSeconds(1);
+    slow.crash();
+    Duration longest = longestSnapshotGap(voter);
+    assertTrue(a.connection.deletesSentFor.size() >= 6);
+    assertEquals(Duration.ofMillis(4500), longest, "two 2 s waits and a 500 ms tick interval");
+  }
+
+  @Test
+  void aSlotCanBeReusedWithinOneTick() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    SimProcess slow = new SimProcess("slow");
+    // The first delete settles while the second is awaited, leaving room for the third.
+    a.connection.lockWait = Duration.ofSeconds(3);
+    a.connection.lockedDeletes.addAll(List.of(slow.node(), slow.node(), slow.node()));
+    advanceSeconds(1);
+    slow.crash();
+    assertEquals(Duration.ofMillis(6500), longestSnapshotGap(voter));
+  }
+
+  private Duration longestSnapshotGap(NodeRuntime voter) {
+    // Sample faster than T so we see every successful snapshot. Reads complete immediately here.
+    Instant last = sim.realNow().minus(voter.sweepHealth().sinceLastSnapshot());
+    Duration longest = Duration.ZERO;
+    for (int i = 0; i < 400; i++) {
+      advanceSeconds(0.1);
+      Instant snapshot = sim.realNow().minus(voter.sweepHealth().sinceLastSnapshot());
+      Duration gap = Duration.between(last, snapshot);
+      if (gap.compareTo(longest) > 0) {
+        longest = gap;
+      }
+      last = snapshot;
+    }
+    assertEquals(0, voter.sweepHealth().failedReads());
+    return longest;
+  }
+
+  @Test
+  void abandonedReadAndWritesHaveIndependentLimitsAndCombinedCounts() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    SimProcess slow = new SimProcess("slow");
+    a.connection.lockWait = Duration.ofHours(1);
+    a.connection.lockedDeletes.addAll(List.of(slow.node(), slow.node()));
+    advanceSeconds(1);
+    slow.crash();
+    advanceSeconds(11);
+    assertEquals(new AbandonedOperations(2, 2, 0), voter.abandonedSweepOperations());
+
+    int reads = a.connection.readsSent.get();
+    a.connection.readsToHang.set(1);
+    advanceSeconds(5);
+    assertEquals(reads + 1, a.connection.readsSent.get());
+    AbandonedOperations totals = voter.abandonedSweepOperations();
+    assertEquals(3, totals.outstanding());
+    assertEquals(3, totals.abandoned());
+    assertTrue(totals.withheld() > 0);
+
+    a.connection.closeIdleConnections();
+    advanceSeconds(1);
+    assertEquals(2, voter.abandonedSweepOperations().outstanding());
+    assertTrue(a.connection.readsSent.get() > reads + 1);
+  }
+
+  // EPH-31: the sweep has maxAbandonedOperations (2) slots for writes it stopped waiting for. A target whose
   // mark or delete waits on a row lock (lockWait, 7 s) is abandoned after sweepTimeout (2 s), and holds its slot until
   // the lock wait times out. Slow targets must not keep the slots from the healthy ones for good.
 

@@ -150,7 +150,7 @@ public class ExpirySweepFlow {
       @Out OutPrm<CompletableFuture<EphemeralNodesSnapshot>> reading) {
     node.sweepTicks.tickStarted();
     CompletableFuture<EphemeralNodesSnapshot> read =
-        node.sweepWork.issue("tick read", node.store::readEphemeralNodesSnapshot);
+        node.sweepReads.issue("tick read", node.store::readEphemeralNodesSnapshot);
     reading.setOutValue(read);
     bus.register(read);
     return bus.next(node.config.sweepTimeout());
@@ -194,13 +194,13 @@ public class ExpirySweepFlow {
       return WAIT;
     }
     if (fired.isEmpty()) {
-      // A read that hangs, e.g. on a stuck connection, is abandoned: the next tick reads again
-      NodeRuntime.abandon(bus, node.sweepWork, reading);
+      // The next read must wait for this one to settle, even after we abandon the wait.
+      NodeRuntime.abandon(bus, node.sweepReads, reading);
       node.sweepTicks.readFailed();
       node.warn("tick read didn't complete within " + node.config.sweepTimeout(), null);
       return WAIT;
     }
-    NodeRuntime.abandon(bus, node.sweepWork, reading);
+    NodeRuntime.abandon(bus, node.sweepReads, reading);
     return onLostOrClose(node, observedNodes, voter, fired.get(), AWAIT_INSTANCE, END);
   }
 
@@ -224,7 +224,7 @@ public class ExpirySweepFlow {
     marking.setOutValue(mark.markedNodeId());
     CompletableFuture<Boolean> write =
         node.sweepQueue.issue(
-            node.sweepWork, mark.markedNodeId(), "marking " + mark.markedNodeId(), () -> node.store.upsertMark(mark));
+            node.sweepWrites, mark.markedNodeId(), "marking " + mark.markedNodeId(), () -> node.store.upsertMark(mark));
     markWrite.setOutValue(write);
     bus.register(write);
     return bus.next(node.config.sweepTimeout());
@@ -268,13 +268,13 @@ public class ExpirySweepFlow {
     if (fired.isEmpty()) {
       // A write that hangs is abandoned, and the tick goes on: the next tick writes the mark again, once this one
       // settled. The node's delete waits for that too: it would likely wait on the same lock
-      NodeRuntime.abandon(bus, node.sweepWork, markWrite);
+      NodeRuntime.abandon(bus, node.sweepWrites, markWrite);
       plan.toDelete.removeIf(request -> request.node().nodeId().equals(marking));
       node.sweepTicks.markFailed();
       node.warn("marking " + marking + " didn't complete within " + node.config.sweepTimeout(), null);
       return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
     }
-    NodeRuntime.abandon(bus, node.sweepWork, markWrite);
+    NodeRuntime.abandon(bus, node.sweepWrites, markWrite);
     return onLostOrClose(node, observedNodes, voter, fired.get(), AWAIT_INSTANCE, END);
   }
 
@@ -302,7 +302,7 @@ public class ExpirySweepFlow {
     deleting.setOutValue(request.node().nodeId());
     String nodeId = request.node().nodeId();
     CompletableFuture<Boolean> delete =
-        node.sweepQueue.issue(node.sweepWork, nodeId, "delete of " + nodeId, () -> node.delete(request));
+        node.sweepQueue.issue(node.sweepWrites, nodeId, "delete of " + nodeId, () -> node.delete(request));
     nodeDelete.setOutValue(delete);
     bus.register(delete);
     return bus.next(node.config.sweepTimeout());
@@ -349,12 +349,12 @@ public class ExpirySweepFlow {
     if (fired.isEmpty()) {
       // A delete that hangs is abandoned, and the tick goes on. Its hook is bounded by sweepTimeout too, so its
       // transaction rolls back rather than holding the connection and the node's lock
-      NodeRuntime.abandon(bus, node.sweepWork, nodeDelete);
+      NodeRuntime.abandon(bus, node.sweepWrites, nodeDelete);
       node.sweepTicks.deleteFailed();
       node.warn("delete of " + deleting + " didn't complete within " + node.config.sweepTimeout(), null);
       return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
     }
-    NodeRuntime.abandon(bus, node.sweepWork, nodeDelete);
+    NodeRuntime.abandon(bus, node.sweepWrites, nodeDelete);
     return onLostOrClose(node, observedNodes, voter, fired.get(), AWAIT_INSTANCE, END);
   }
 

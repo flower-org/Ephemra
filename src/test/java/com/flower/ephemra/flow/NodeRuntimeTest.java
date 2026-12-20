@@ -90,6 +90,24 @@ public class NodeRuntimeTest {
   }
 
   @Test
+  void anAbandonedSnapshotOccupiesOnlyTheReadSlot() {
+    NodeRuntime voter = newNode("V", true);
+    CompletableFuture<Void> read = voter.sweepReads.issue("read", CompletableFuture::new);
+    voter.sweepReads.abandon(read);
+    assertTrue(voter.sweepReads.issue("second read", CompletableFuture::new).isCompletedExceptionally());
+    int limit = EphemraConfig.DEFAULTS.maxAbandonedOperations();
+    for (int i = 0; i < limit; i++) {
+      CompletableFuture<Void> write = voter.sweepWrites.issue("write", CompletableFuture::new);
+      assertFalse(write.isDone());
+      voter.sweepWrites.abandon(write);
+    }
+    assertTrue(voter.sweepWrites.issue("extra write", CompletableFuture::new).isCompletedExceptionally());
+    assertEquals(new AbandonedOperations(limit + 1, limit + 1, 2), voter.abandonedSweepOperations());
+    read.complete(null);
+    assertEquals(new AbandonedOperations(limit, limit + 1, 2), voter.abandonedSweepOperations());
+  }
+
+  @Test
   void lifecycleFuturesCompleteOutsideTheNodesLock() {
     List<String> held = new CopyOnWriteArrayList<>();
     EphemeralNodeInstance instance = started("a");

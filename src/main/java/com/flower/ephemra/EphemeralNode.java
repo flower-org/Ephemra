@@ -59,7 +59,10 @@ public interface EphemeralNode {
   /** Database operations this node's heartbeats abandoned: inserts and heartbeats; see {@link AbandonedOperations}. */
   AbandonedOperations abandonedHeartbeatOperations();
 
-  /** Database operations this node's expiry sweep abandoned: reads, marks and deletes; empty if it doesn't vote. */
+  /**
+   * Combined counts for snapshot reads, marks and deletes. At most one read and
+   * {@link EphemraConfig#maxAbandonedOperations()} writes can be outstanding. Empty for a non-voter.
+   */
   AbandonedOperations abandonedSweepOperations();
 
   /**

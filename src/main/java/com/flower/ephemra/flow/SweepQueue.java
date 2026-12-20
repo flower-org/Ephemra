@@ -18,7 +18,7 @@ import java.util.function.Supplier;
 /**
  * The order in which a voter's sweep works on its targets, so that slow targets can't starve the others (EPH-31).
  *
- * <p>The sweep has at most {@code maxAbandonedOperations} abandoned operations, and a tick ends at the first one
+ * <p>The sweep has at most {@code maxAbandonedOperations} abandoned writes, and a tick ends at the first one
  * withheld. Worked in snapshot order, the same slow targets would come first on every tick, and take every slot
  * again as soon as one frees up; a healthy target behind them would wait forever. So each stalled node has a place
  * in a queue: it joins at the back when first seen stalled, and goes to the back again each time an operation on

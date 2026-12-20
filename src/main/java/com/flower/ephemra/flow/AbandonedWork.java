@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
- * One Flow's abandoned database operations: issues new ones only while fewer than the limit are outstanding.
+ * One category of abandoned database operations: issues new ones only while fewer than the limit are outstanding.
  * Thread-safe: abandoned operations complete on any thread.
  */
 final class AbandonedWork {

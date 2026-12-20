@@ -102,8 +102,10 @@ public final class NodeRuntime implements EphemeralNode {
   private volatile boolean votingNow;
   /** The HeartbeatFlow's abandoned database operations: inserts and heartbeats. */
   final AbandonedWork heartbeatWork;
-  /** The ExpirySweepFlow's abandoned database operations: reads, marks and deletes. */
-  final AbandonedWork sweepWork;
+  /** One outstanding snapshot read, independent of the write limit (EPH-35). */
+  final AbandonedWork sweepReads = new AbandonedWork(1);
+  /** Marks and deletes share the configured limit. */
+  final AbandonedWork sweepWrites;
   /** The order the ExpirySweepFlow works on its targets in, and their running operations (EPH-31). */
   final SweepQueue sweepQueue = new SweepQueue();
   /**
@@ -132,7 +134,7 @@ public final class NodeRuntime implements EphemeralNode {
     this.voting = voting;
     this.config = config;
     this.heartbeatWork = new AbandonedWork(config.maxAbandonedOperations());
-    this.sweepWork = new AbandonedWork(config.maxAbandonedOperations());
+    this.sweepWrites = new AbandonedWork(config.maxAbandonedOperations());
     this.lossWork = new LossHookWork(config.maxAbandonedOperations());
     this.store = store;
     this.inserter = inserter;
@@ -281,7 +283,12 @@ public final class NodeRuntime implements EphemeralNode {
 
   @Override
   public AbandonedOperations abandonedSweepOperations() {
-    return sweepWork.snapshot();
+    AbandonedOperations reads = sweepReads.snapshot();
+    AbandonedOperations writes = sweepWrites.snapshot();
+    return new AbandonedOperations(
+        reads.outstanding() + writes.outstanding(),
+        reads.abandoned() + writes.abandoned(),
+        reads.withheld() + writes.withheld());
   }
 
   @Override

@@ -23,11 +23,12 @@ import java.util.Set;
  *     a new instance anyway; see {@link WrapUpTimeoutPolicy}
  *   <li>{@code sweepTimeout}: how long one expiry sweep operation (the read, one mark, one delete with its
  *     {@link StoreDeleteHook}) may take before the sweep abandons it and goes on
- *   <li>{@code maxAbandonedOperations}: how many database operations each of a node's Flows (its heartbeats, its
- *     expiry sweep) may have abandoned and still running; past that, it issues no new one until one of them
- *     completes. Also bounds a node's running {@link StoreLossHook} transactions, which can
- *     accumulate under {@link WrapUpTimeoutPolicy#CONTINUE}: past it, a lost instance's hook isn't run. Abandoning a wait doesn't cancel the query, so this bounds the load a node adds to a degraded
- *     database. At least 1. It relies on the connection idle timeout to fail operations stuck on a dead connection; see
+ *   <li>{@code maxAbandonedOperations}: the limit on abandoned inserts and heartbeats still running. The same limit
+ *     applies separately to marks and deletes together. Snapshot reads have their own fixed limit of one. Also
+ *     bounds a node's running {@link StoreLossHook} transactions, which can accumulate under
+ *     {@link WrapUpTimeoutPolicy#CONTINUE}: past it, a lost instance's hook isn't run. Abandoning a wait doesn't
+ *     cancel the query, so this bounds the load a node adds to a degraded database. At least 1.
+ *     It relies on the connection idle timeout to fail operations stuck on a dead connection; see
  *     {@link AbandonedOperations}
  *   <li>{@code deleteHookVersion}: the version of the cleanup contract this node's instances require of the voter
  *     that deletes them, and that this node's own {@link StoreDeleteHook} fulfils if it votes. Opaque, compared

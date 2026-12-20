@@ -93,9 +93,11 @@ leadership.close();
 - Ephemra doesn't create tables. `MySqlTables.DEFAULT.createStatements()` returns the `CREATE TABLE IF NOT
   EXISTS` statements, if you'd rather run them from code than from the SQL file.
 - Ephemra stops waiting for a query that takes too long, but the query runs on: it keeps its connection until it
-  completes. Each of a node's Flows lets at most `maxAbandonedOperations` (default 2) such queries run, then
-  holds back new ones until they complete. So the connection idle timeout above is required: it ends queries stuck
-  on a dead connection. Also bound the pool's wait queue, and set a server-side statement timeout. To keep
+  completes. Inserts and heartbeats share a limit of `maxAbandonedOperations` (default 2) abandoned
+  queries per node. Marks and deletes share a separate limit of the same size. A voter can also have one
+  abandoned snapshot read. Until it settles, the voter cannot read again or plan new writes. The required connection
+  idle timeout ends queries stuck on a dead connection. Also bound the pool's wait queue and set a
+  server-side statement timeout. To keep
   heartbeats off connections a slow sweep or hook holds, give them their own pool:
   `new MySqlEphemraStore(heartbeatPool, sweepPool, tables)`. `abandonedHeartbeatOperations()`,
   `abandonedSweepOperations()` and `abandonedLossOperations()` report the counts, for metrics. See

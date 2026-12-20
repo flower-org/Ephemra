@@ -60,8 +60,8 @@ import javax.annotation.Nullable;
  *
  * <ul>
  *   <li>{@code MySQLConnectOptions.setIdleTimeout}: closes a connection stuck without traffic, failing its query.
- *     Required: an operation stuck on a dead connection is outstanding until then, and counts against
- *     {@code maxAbandonedOperations};
+ *     Required: an operation stuck on a dead connection is outstanding until then, and occupies
+ *     its slot for snapshot reads, sweep writes or heartbeat work;
  *   <li>{@code PoolOptions.setMaxWaitQueueSize} and {@code setConnectionTimeout}: bound how many operations wait
  *     for a connection, and how long;
  *   <li>a server-side statement timeout (MariaDB {@code max_statement_time}, MySQL {@code max_execution_time} for
