@@ -17,7 +17,7 @@ public record StoredPolicy(Status status, @Nullable NodePolicy policy, String de
   public enum Status {
     /** Read, from the current format or an older one whose policy fields are readable. */
     KNOWN,
-    /** None stored, e.g. by a writer that predates stored configs. */
+    /** The row has no stored config. */
     MISSING,
     /** Stored, but corrupt, or with a policy field missing, of the wrong type or out of range. */
     MALFORMED,

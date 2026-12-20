@@ -78,9 +78,6 @@ attack.
 
 - **Packaging:** there's no group, version or `maven-publish`. The module can only be used as a Gradle
   subproject.
-- **Schema:**
-    - Migrations are ALTER statements in comments.
-    - There's no schema version marker.
 - **Logging and metrics:** it uses `java.util.logging` only. Heartbeat latency and per-reason loss counters
   aren't exposed.
 - **Toolchain:** Error Prone 2.10.0 with `errorproneJavac` 9+181 is from 2021. The upsert uses `VALUES()`, which

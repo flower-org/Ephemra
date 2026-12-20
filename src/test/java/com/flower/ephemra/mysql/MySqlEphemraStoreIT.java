@@ -1820,7 +1820,7 @@ public class MySqlEphemraStoreIT {
         .toList();
   }
 
-  /** EPH-12: each instance is stored with its owner's config, and read back with it, for visibility only. */
+  /** EPH-12: each instance is stored with its owner's config, and read back with its group policy. */
   @Test
   void aNodesConfigIsStoredAndReadBack() throws Exception {
     EphemraConfig custom =
@@ -1840,7 +1840,7 @@ public class MySqlEphemraStoreIT {
     sql("UPDATE ephemeral_node SET config = 'not json' WHERE ephemeral_node_id = 'n1'");
     assertNull(record("n1").config());
     assertEquals(StoredPolicy.Status.MALFORMED, record("n1").policy().status());
-    // So is none, from a writer that predates the column
+    // A NULL config reports a missing policy, distinct from malformed JSON.
     sql("UPDATE ephemeral_node SET config = NULL WHERE ephemeral_node_id = 'n1'");
     assertNull(record("n1").config());
     assertEquals(StoredPolicy.missing(), record("n1").policy());

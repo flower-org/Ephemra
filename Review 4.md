@@ -32,7 +32,7 @@ Both members ran on one host. The results cover actual database conflicts, not a
 
 **Usability.** The reusable builder and separate local listeners and SQL hooks are approachable. The README's first example starts one voter with the default floor and discards the shutdown future. Lead with a complete deployment example, including identical hooks, bounded pools, startup failure reporting and awaiting shutdown before closing resources. Explain that row existence includes closed, abandoned and unacknowledged instances. A membership query reports retained rows, not proof of present availability. Default `KEEP_WAITING` can stall restart indefinitely. Reserve `CONTINUE` for id-scoped work that can overlap.
 
-**Schema and releases.** Ship a migration and readiness check for `config`, `fence_count`, keys and indexes. Fresh-table creation cannot upgrade an existing deployment. Publish compatible Flower and Ephemra revisions together. The current Gradle subproject works in this tree. Independent consumption needs a documented build or versioned artifacts.
+**Releases.** Publish compatible Flower and Ephemra revisions together. The current Gradle subproject works in this tree. Independent consumption needs a documented build or versioned artifacts.
 
 ## Capacity evidence
 
@@ -49,7 +49,7 @@ These short runs measure one read path. The p95 variation is too noisy to rank t
 
 ## Release decision
 
-1. **Before a controlled membership pilot**, exercise upgrade and rollback against a populated schema. Run the database tests in CI with explicit checks that the required cases ran. The integration suite drops tables and belongs on isolated databases.
+1. **Before a controlled membership pilot**, run the database tests in CI with explicit checks that the required cases ran. The integration suite drops tables and belongs on isolated databases.
 2. **Before critical claims or leadership**, test protected use versus release, commit acknowledgement loss, member lag and failover, and verify the application's resource fencing. Test Oracle MySQL independently if advertised. Establish cleanup and recovery targets under load.
 
 The strongest first use is coarse membership and recovery of database-owned work that can tolerate delayed cleanup. Immediate presence, hard expiry deadlines and unfenced external side effects require guarantees beyond this design.

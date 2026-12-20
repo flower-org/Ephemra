@@ -50,7 +50,8 @@ and talks to the database through the Vert.x reactive MySQL client; see
 
 ## Data model
 
-The notes define three tables. The columns beyond the ids are proposals needed by the protocol below.
+The [schema file](../src/main/resources/com/flower/ephemra/mysql/ephemra-schema.sql) defines the initial
+release's three tables. Create them before starting any nodes.
 
 ```
 EphemeralEntity 1 ──── * EphemeralNode
@@ -139,18 +140,8 @@ delete hook's references, need the same character set and collation:
 - the same rules hold for the ids you insert into them: not ending in a space, well-formed, and as exact as you
   want them matched.
 
-**Existing tables aren't converted.** This schema is for fresh installations. Ephemra ships no migration from
-tables created with another collation, and converting them isn't a matter of changing column types:
-
-- MariaDB refuses to change a column used in a foreign key, even with `foreign_key_checks` off (error 1832), so
-  the foreign keys must be dropped, every referencing and referenced column converted, and the keys recreated.
-- References that matched only under the old collation, e.g. `X` referring to `x`, stop matching: recreating a
-  foreign key then fails, and a column without one, such as a claim's owner, silently points at nothing.
-- Ids that were distinct under a `NO PAD` collation, such as `E` and `E `, collide under `utf8mb4_bin`.
-
-So before using tables Ephemra didn't create, check that every id column has the collation above. The
-`information_schema.COLUMNS` query in `MySqlEphemraStoreIT.everyIdColumnIsBinaryCollated` does it for Ephemra's
-tables. A tested migration is future work.
+To verify the collation of your application's id columns, adapt the `information_schema.COLUMNS` query in
+`MySqlEphemraStoreIT.everyIdColumnIsBinaryCollated` to your tables.
 
 ## Protocol
 
@@ -436,23 +427,13 @@ deletes it**:
 | Stored policy | Behaviour |
 |---------------|-----------|
 | The current format | Applied |
-| The format written from EPH-12 until EPH-30: no `policyFormat`, and neither delete hook version field | Its policy fields are applied, with an unversioned delete hook version; also if the rest of the config is now rejected, e.g. by a stricter rule |
-| None, from a writer before EPH-12 | `UNKNOWN_POLICY` (`MISSING`), withheld |
+| No `policyFormat` and neither delete hook version field | Voters apply the policy fields and treat the delete hook as unversioned |
+| No stored config (`config IS NULL`) | `UNKNOWN_POLICY` (`MISSING`), withheld |
 | Corrupt, or a policy field missing, of the wrong type or out of range; or a delete hook version field without `policyFormat`, which mustn't be read as the older, unversioned format | `UNKNOWN_POLICY` (`MALFORMED`), withheld |
 | A `policyFormat` this version doesn't know | `UNKNOWN_POLICY` (`UNSUPPORTED`), withheld |
 
 A voting node with an unknown policy never stalls in a voter's view, so it always counts as live: it can't
 shrink a quorum, only keep it larger. Its marks count like any live voter's: timing doesn't depend on them.
-
-Rows without a policy come only from writers before EPH-12, which never shipped. Ephemra doesn't delete them:
-once their writers are stopped, an operator removes the rows that remain, with the cleanup the delete hook
-would have done, in one transaction:
-
-```sql
--- after running your cleanup for :id
-DELETE FROM ephemeral_node_mark WHERE marked_node_id = :id OR marker_node_id = :id;
-DELETE FROM ephemeral_node WHERE ephemeral_node_id = :id AND config IS NULL;
-```
 
 #### Delete hook versions
 
@@ -484,24 +465,6 @@ To change the contract, e.g. from `v1` to `v2`:
 2. Move the other nodes to `v2`.
 3. Once no `v1` row remains, drop `v1` from `acceptsDeleteHookVersions`.
 
-#### Rolling upgrades and rollback
-
-Voters of versions before EPH-30 judge every node by their own config, ignore other nodes' `minQuorum`, and
-don't check delete hook versions. Mixed policies are supported only once **every voting node** runs EPH-30 or
-later; until then, keep one group policy everywhere, as before.
-
-To change timings while earlier voters remain, change them in two phases, so that no voter's observation,
-`N - T - N / 1000`, falls short of any node's `L`:
-
-1. Raise `expiryThreshold` and `safetyMargin` by the same amount on every node. `L` stays the same, while
-   voters observe for longer.
-2. Then lower `safetyMargin` to lengthen `L`, within what phase 1's `N` covers.
-
-**Rollback** reintroduces voters that judge nodes by their own config. Before rolling back the binaries, return
-every node to one group policy, undoing any timing change in the reverse order of the phases above, and any
-delete hook version change; only then roll back. A pre-EPH-30 voter among nodes with a longer `L` deletes them
-while they're still valid: the hazard of EPH-30.
-
 ## Anomaly reporting
 
 The notes list three anomalies. Each is reported through a callback and logged; none is silently corrected.
@@ -513,7 +476,7 @@ The notes list three anomalies. Each is reported through a callback and logged; 
 | "Someone marked me expired, but I'm OK" | `MARKED_WHILE_HEALTHY` | A voting node: marks exist at its own current version while it heartbeats fine | A slow or faulty marker |
 | ... and its heartbeat matches no row | `EXPIRED_WHILE_HEALTHY` | Any node: heartbeat updates 0 rows before its local loss deadline | False expiry: monotonic clock drift, a voter bug, or someone else deleting rows |
 | A node's group policy differs from the voter's | `POLICY_MISMATCH` | A voter, on first reading the node | A policy change in progress, or a misconfigured node; see [Group policy](#group-policy) |
-| A node's group policy can't be read | `UNKNOWN_POLICY` | A voter, on first reading the node; it never marks or deletes the node | A writer before EPH-12, a later version's format, or a corrupt row; see [Unknown policies](#unknown-policies) |
+| A node's group policy can't be read | `UNKNOWN_POLICY` | A voter, on first reading the node; it never marks or deletes the node | Missing config, an unsupported format or a corrupt row; see [Unknown policies](#unknown-policies) |
 
 `Anomaly.suspectNodeId` names the node whose clock or behaviour is suspect. Each anomaly is reported once per
 node, anomaly type and suspect, not on every tick.
@@ -679,9 +642,9 @@ What Ephemra guarantees:
   invoked more than once (see [Delete hooks](#delete-hooks)).
 - A node gives an instance up locally, at its loss deadline, before any voting node can delete it, as long as
   the node's process keeps running. `safetyMargin` covers the voters' clock drift and a sweep tick that fires
-  early after a clock jump; see [Mark](#1-mark). This holds across different group policies once every voter
-  runs EPH-30 or later: each waits for the node's own validity (see [Group policy](#group-policy)), and never
-  deletes a node whose policy it can't read.
+  early after a clock jump (see [Mark](#1-mark)). This holds even when nodes have different policies.
+  Each voter accounts for the target's own validity period and never deletes a node whose policy it can't
+  read (see [Group policy](#group-policy)).
 - A heartbeat can't revive a deleted instance, and Ephemra never reports an instance established past its
   deadline.
 
@@ -1116,21 +1079,13 @@ Failed attempts to establish an instance are retried after `H`, doubling up to `
 
 Construction fails unless `safetyMargin < N` and `H < N - safetyMargin`, or nodes would give up their
 instances between heartbeats; and unless `T + N / 1000 ≤ safetyMargin`, or a tick firing early after a clock
-jump could let voters delete an instance its owner still holds (see [Mark](#1-mark)). Earlier versions accepted
-a longer `T`: such a node's config reads as `null` in `lastSeenConfigs()`, and it fails to start after an
-upgrade until its `T` is shortened; its group policy is still read and applied.
+jump could let voters delete an instance its owner still holds (see [Mark](#1-mark)).
 
-Config is per node. `N`, `safetyMargin`, `minQuorum` and `deleteHookVersion` are its
-[group policy](#group-policy): voters judge each node by its own, so nodes of one store may differ in them once
-every voter runs EPH-30 or later. Each instance's row stores its owner's config (`ephemeral_node.config`, as
-JSON), and a voting node's `lastSeenConfigs()` lists the configs of the instances its last snapshot read. A
-config that can't be read in full, e.g. from a writer that predates the column, or of an incompatible version,
-is `null` there.
-
-The column was added after the first schema. `CREATE TABLE IF NOT EXISTS` doesn't add it to an existing table:
-upgrade one with `ALTER TABLE ephemeral_node ADD COLUMN config TEXT CHARACTER SET utf8mb4 NULL AFTER voting`
-before starting nodes of this version, which write it. Nodes of earlier versions keep working against the upgraded
-table.
+Nodes in the same group can have different settings. Voters use each node's own
+[group policy](#group-policy), which includes `N`, `safetyMargin`, `minQuorum` and `deleteHookVersion`.
+Each instance stores its owner's config as JSON in `ephemeral_node.config`.
+A voting node's `lastSeenConfigs()` lists the configs from its last snapshot. A missing or unreadable config
+appears as `null`. See [Unknown policies](#unknown-policies) for how voters handle it.
 
 Worst-case detection latency, from a node's last committed heartbeat to its row's deletion, is about
 `(ceil(N / T) + 2) × T`, plus the ticks' own durations (EPH-26): 14 s or more with the defaults. A voter's first
@@ -1156,7 +1111,7 @@ the marks of voters that marked in the same tick show up to each other one read 
 | A node heartbeats while being deleted | Either the heartbeat commits first (version changes, the delete matches no row) or the delete commits first (the heartbeat matches no row). Never both. |
 | A process's wall clock is skewed | Its timestamps are reported (`FUTURE_TIMESTAMP`, `MARK_TIME_MISMATCH`); its nodes' liveness and deletes are unaffected. |
 | One voter has a fast clock or a bug | If it still sees the other voters as live, it can't reach `Q` alone. A jump of its monotonic clock can't make them look stalled (marks need `ceil(N / T)` reads too, and `T + N / 1000 ≤ safetyMargin` covers a tick that fires early). But a voter that does see the others as stalled can delete alone when `minQuorum` is 1: use `minQuorum(2)` or more to guard against it. Timestamp disagreements are reported. |
-| Nodes have different group policies | Each voter waits for each node's own validity, and uses the higher `minQuorum`; it reports the difference (`POLICY_MISMATCH`), and doesn't delete a node whose delete hook version it doesn't accept. A node whose policy it can't read is never deleted (`UNKNOWN_POLICY`). Voters before EPH-30 don't do this: see [Rolling upgrades and rollback](#rolling-upgrades-and-rollback). |
+| Nodes have different group policies | Each voter waits for each node's own validity, and uses the higher `minQuorum`; it reports the difference (`POLICY_MISMATCH`), and doesn't delete a node whose delete hook version it doesn't accept. A node whose policy it can't read is never deleted (`UNKNOWN_POLICY`). |
 | Two voters delete the same node | One commits; the other matches no row or gets a Galera certification conflict, after its hook may have run. The hook's changes commit once. |
 | A voter's instance is lost | Its sweep stops marking and deleting, also in a step chosen before the loss, which rechecks right before sending; one sent just before, or between that check and submission, may still complete, safely (see [Voting nodes](#voting-nodes)). It clears its stall map, and votes as the new instance once established. |
 | One of a node's Flows ends unexpectedly | The node fails closed: its instance is lost (`FAILED`), it stops, a voter stops voting; `established()` and `close()` fail, and `onFailed` is called. |

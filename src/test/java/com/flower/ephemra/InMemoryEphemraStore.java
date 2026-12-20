@@ -105,7 +105,7 @@ final class InMemoryEphemraStore implements EphemraStore<InMemoryEphemraStore.Tx
     return insertNode(nodeId, ownerEntityId, voting, EphemraConfig.DEFAULTS, now);
   }
 
-  /** Inserts a node without a hook; {@code config} null stores none, as writers before EPH-12 did. */
+  /** Inserts a node without a hook; {@code config} null simulates a missing config. */
   CompletableFuture<Void> insertNode(
       String nodeId, String ownerEntityId, boolean voting, @Nullable EphemraConfig config, Instant now) {
     synchronized (this) {

@@ -1109,9 +1109,7 @@ The current design already largely supports this.
 # 12. Operational recommendations
 
 - **Fencing:** `MySqlEphemraStore.fence()` writes the instance during acquisition. Publish
-  ownership only after commit: a matched update is not a cluster-wide lock. Existing groups
-  need `fence_count BIGINT NOT NULL DEFAULT 0` on each node table; `CREATE TABLE IF NOT EXISTS`
-  does not migrate an existing table.
+  ownership only after commit: a matched update is not a cluster-wide lock.
 - **Lifecycle:** `KEEP_WAITING` can delay shutdown indefinitely. `CONTINUE` permits overlap.
   Scope cleanup to the lost ID. `onFailed` can run on the thread completing a wrap-up, so
   listeners should not depend on Flower thread affinity.
@@ -1166,9 +1164,8 @@ A small amount of bounded jitter can improve database load distribution without 
 
 I would do these before adding new features.
 
-1. Document the `fence_count` migration.
-2. Correct exactly-once guarantees.
-3. Add regression simulations for those behaviors.
+1. Correct exactly-once guarantees.
+2. Add regression simulations for those behaviors.
 
 ## Phase 2 — Galera verification
 
