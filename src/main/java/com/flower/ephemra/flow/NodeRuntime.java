@@ -103,6 +103,8 @@ public final class NodeRuntime implements EphemeralNode {
   final AbandonedWork heartbeatWork;
   /** The ExpirySweepFlow's abandoned database operations: reads, marks and deletes. */
   final AbandonedWork sweepWork;
+  /** The order the ExpirySweepFlow works on its targets in, and their running operations (EPH-31). */
+  final SweepQueue sweepQueue = new SweepQueue();
   /**
    * Running loss hook transactions, bounded so that under {@link WrapUpTimeoutPolicy#CONTINUE} they can't pile up
    * (EPH-34). {@link WrapUpTimeoutPolicy#KEEP_WAITING} waits for each one, so it runs one at a time.

@@ -667,16 +667,26 @@ future is a bug, and fails the Flow.
 - `WAIT` is `FlowEventBus.next(T)` on the Flow's `@EventBus`, with two futures registered: the instance's
   loss, and the close signal. So the sweep pauses for `T` between ticks, but wakes immediately when the
   instance is lost (stop voting, clear the stall map, back to `AWAIT_INSTANCE`) or on close.
-- `READ`'s Transit Function runs Mark and Check on the stall map. `WRITE_MARK` then loops over the voter's new
-  marks, one upsert per iteration, and `DELETE` over the candidates, one conditional delete transaction per
-  iteration. Each item's result is handled in its transit, and both loops stop early if the instance is lost
-  meanwhile. A tick with nothing to mark or delete goes straight from `READ` to `WAIT`.
+- `READ`'s Transit Function runs Mark and Check on the stall map. `WRITE_MARK` then writes the voter's new marks,
+  one upsert per step, and `DELETE` deletes the candidates, one conditional delete transaction per step, in the
+  order of the node's sweep queue (below). Each item's result is handled in its transit, and the tick stops early
+  if the instance is lost meanwhile. A tick with nothing to mark or delete goes straight from `READ` to `WAIT`.
 - Like `HeartbeatFlow`'s waits, `READ`, `WRITE_MARK` and `DELETE` wait on the event bus, at most `sweepTimeout`,
   next to the instance's loss and the close signal. An operation that hangs, e.g. on a stuck connection, is
   abandoned: a read ends the tick, a mark or a delete moves on to the next one, and the next tick tries again,
   likely on another connection. So one stuck query can't stop a voter from voting for good while its heartbeats
   keep it counted in everyone's quorum, and close never waits for one. The sweep has its own
   `maxAbandonedOperations` budget, so stuck sweep queries can't withhold the node's heartbeats.
+- The sweep queue keeps slow targets from starving the others (EPH-31). Within the budget, a tick ends at its
+  first withheld operation. Worked in snapshot order, the same slow targets, e.g. ones waiting on a row lock, would
+  come first on every tick and take each slot back as soon as it freed up, while a healthy target behind them
+  waited forever. Instead, a node joins the queue at the back when it's first seen stalled, and goes to the back
+  again each time a mark or delete on it is issued; a withheld one wasn't issued, so its node keeps its place.
+  Each tick works on its marks and deletes in queue order, a node's mark before its delete, so a waiting target
+  gets a slot after at most the targets ahead of it, and targets stalling later queue behind it. A node with an
+  operation still running gets no other until it settles: it would likely wait on the same lock, and take a slot
+  from another target. A node no longer stalled leaves the queue. The queue only orders: each tick still plans
+  from a fresh snapshot, and the delete still checks the version and the marks in the database.
 
 `Ephemra.registerFlows(engine)` registers both Flows before `engine.initialize()`, which validates them
 along with your own Flows.
@@ -822,7 +832,7 @@ A late completion of an abandoned operation is harmless to the protocol:
 | `com.flower.ephemra` | The API: `Ephemra` (`registerFlows`, and the `node(...)` builder), `EphemeralNode`, `EphemeralNodeListener`, `LossReason`, `EphemraConfig`, `WrapUpTimeoutPolicy`, `AbandonedOperations`, `SweepHealth`, `StoreInsertHook`, `InsertedNode`, `StoreDeleteHook`, `DeletedNode`, `StoreLossHook`, `LostNode`, `Anomaly`. |
 | `com.flower.ephemra.store` | The storage SPI: `EphemraStore`, and the rows and requests it exchanges (`EphemeralNodeRecord`, `EphemeralNodesSnapshot`, `NodeMark`, `DeleteRequest`). |
 | `com.flower.ephemra.mysql` | `MySqlEphemraStore`, the SQL from this doc, `MySqlTables` (configurable, validated table names, and the schema's `CREATE TABLE` statements for them), and `ephemra-schema.sql`. The only package that uses Vert.x. Ephemra doesn't create tables itself. |
-| `com.flower.ephemra.flow` | Internals: `HeartbeatFlow`, `ExpirySweepFlow`, `EphemeralNodesObservationState` (stall map, Mark/Check logic without I/O), `NodeRuntime` (one node: the `EphemeralNode` implementation and the state its Flows share), `EphemeralNodeInstance`, `AbandonedWork` (a Flow's bound on abandoned operations) and `SweepTicks` (tick outcomes, for `SweepHealth`). Some are public so that `Ephemra` can run them; they aren't API. |
+| `com.flower.ephemra.flow` | Internals: `HeartbeatFlow`, `ExpirySweepFlow`, `EphemeralNodesObservationState` (stall map, Mark/Check logic without I/O), `NodeRuntime` (one node: the `EphemeralNode` implementation and the state its Flows share), `EphemeralNodeInstance`, `AbandonedWork` (a Flow's bound on abandoned operations), `SweepQueue` (the order the sweep works on its targets in) and `SweepTicks` (tick outcomes, for `SweepHealth`). Some are public so that `Ephemra` can run them; they aren't API. |
 
 Dependencies point from `mysql` and `flow` to `store` and the API package; `store` depends only on the API
 package. `Ephemra` is the one class that reaches into `flow`.

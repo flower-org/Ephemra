@@ -138,6 +138,7 @@ public class EphemraSimulationTest {
       Ephemra.registerFlows(flower);
       flower.initialize();
       connection = new ConnectivityStore<>(store);
+      connection.scheduler = scheduler;
     }
 
     Ephemra.NodeBuilder<InMemoryEphemraStore.Tx> nodes() {
@@ -1185,6 +1186,159 @@ public class EphemraSimulationTest {
     } finally {
       logger.removeHandler(handler);
     }
+  }
+
+  // EPH-31: the sweep has maxAbandonedOperations (2) slots for operations it stopped waiting for. A target whose
+  // mark or delete waits on a row lock (lockWait, 7 s) is abandoned after sweepTimeout (2 s), and holds its slot until
+  // the lock wait times out. Slow targets must not keep the slots from the healthy ones for good.
+
+  @Test
+  void twoSlowDeletesDontStarveAHealthyOne() {
+    SimProcess a = new SimProcess("A");
+    a.voter();
+    SimProcess c = new SimProcess("C");
+    String slow1 = c.node();
+    String slow2 = c.node();
+    String healthy = c.node();
+    a.connection.lockedDeletes.addAll(List.of(slow1, slow2));
+
+    advanceSeconds(1);
+    c.crash();
+    // Stalled from about 6 s: the slow deletes take both slots by 10.5 s, and the healthy one is withheld. It's next
+    // in the queue when the first slow delete's lock wait ends, at about 13.5 s
+    advanceSeconds(14);
+    assertEquals("DELETED", store.status(healthy));
+    assertEquals("ACTIVE", store.status(slow1));
+    assertEquals("ACTIVE", store.status(slow2));
+  }
+
+  @Test
+  void twoSlowMarksDontStarveAHealthyOne() {
+    SimProcess a = new SimProcess("A");
+    a.voter();
+    SimProcess c = new SimProcess("C");
+    String slow1 = c.node();
+    String slow2 = c.node();
+    String healthy = c.node();
+    a.connection.lockedMarks.addAll(List.of(slow1, slow2));
+
+    advanceSeconds(1);
+    c.crash();
+    advanceSeconds(14);
+    assertEquals("DELETED", store.status(healthy), "marked, then deleted");
+    assertEquals("ACTIVE", store.status(slow1));
+    assertEquals("ACTIVE", store.status(slow2));
+  }
+
+  @Test
+  void slowMarksDontStarveEligibleDeletes() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    SimProcess d = new SimProcess("D");
+    String slow1 = d.node();
+    String slow2 = d.node();
+    SimProcess c = new SimProcess("C");
+    String eligible = c.node();
+    a.connection.lockedMarks.addAll(List.of(slow1, slow2));
+
+    advanceSeconds(1);
+    c.crash();
+    d.crash();
+    // A's mark on the eligible node is already in place, so it needs only its delete; the slow nodes need marks
+    long version =
+        store.readEphemeralNodesSnapshot().join().records().stream()
+            .filter(record -> record.nodeId().equals(eligible))
+            .findFirst()
+            .orElseThrow()
+            .heartbeatVersion();
+    assertTrue(
+        store
+            .upsertMark(new NodeMark(eligible, voter.currentNodeId(), version, 5_000, sim.realNow()))
+            .join());
+    advanceSeconds(14);
+    assertEquals("DELETED", store.status(eligible));
+    assertEquals("ACTIVE", store.status(slow1));
+    assertEquals("ACTIVE", store.status(slow2));
+  }
+
+  @Test
+  void aSlowTargetIsntRetriedWhileItsLastAttemptIsStillRunning() {
+    // Slots to spare, so nothing but the running attempt holds a retry back
+    SimProcess a = new SimProcess("A", Duration.ZERO, CONFIG.toBuilder().maxAbandonedOperations(4).build());
+    a.voter();
+    SimProcess c = new SimProcess("C");
+    String slowDelete = c.node();
+    String slowMark = c.node();
+    a.connection.lockedDeletes.add(slowDelete);
+    a.connection.lockedMarks.add(slowMark);
+
+    advanceSeconds(1);
+    c.crash();
+    advanceSeconds(30);
+    // Many ticks, each finding both nodes stalled, but each is retried only once its last attempt settled
+    assertEquals(1, a.connection.mostRunningOn(slowDelete));
+    assertEquals(1, a.connection.mostRunningOn(slowMark));
+    long deletes = a.connection.deletesSentFor.stream().filter(slowDelete::equals).count();
+    long marks = a.connection.marksSentFor.stream().filter(slowMark::equals).count();
+    assertTrue(deletes >= 2 && deletes <= 4, "retried after each lock wait: " + deletes);
+    assertTrue(marks >= 2 && marks <= 4, "retried after each lock wait: " + marks);
+  }
+
+  @Test
+  void newSlowTargetsDontDisplaceAWaitingOne() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    // Two slow targets ahead of the waiting one in snapshot order
+    SimProcess s = new SimProcess("S");
+    a.connection.lockedDeletes.addAll(List.of(s.node(), s.node()));
+    SimProcess c = new SimProcess("C");
+    String waiting = c.node();
+
+    advanceSeconds(1);
+    s.crash();
+    c.crash();
+    // Then two more slow targets every 2 s, behind it in snapshot order: more than the 2 slots, each held about 7 s
+    // by an abandoned delete, can take. In snapshot order, the earlier slow targets would take every slot they free
+    for (int i = 0; i < 15 && !"DELETED".equals(store.status(waiting)); i++) {
+      SimProcess more = new SimProcess("S" + i);
+      a.connection.lockedDeletes.addAll(List.of(more.node(), more.node()));
+      more.crash();
+      advanceSeconds(2);
+    }
+    assertEquals("DELETED", store.status(waiting));
+    assertTrue(voter.abandonedSweepOperations().withheld() > 0, "the slots were contended");
+  }
+
+  @Test
+  void aWithheldTargetThatHeartbeatsAgainIsntDeleted() {
+    SimProcess a = new SimProcess("A");
+    NodeRuntime voter = a.voter();
+    SimProcess c = new SimProcess("C");
+    String slow1 = c.node();
+    String slow2 = c.node();
+    String target = c.node();
+    a.connection.lockedDeletes.addAll(List.of(slow1, slow2));
+
+    advanceSeconds(1);
+    c.crash();
+    // The slow deletes hold both slots, and the target's delete is withheld
+    while (voter.abandonedSweepOperations().withheld() == 0) {
+      advanceSeconds(0.1);
+    }
+    assertEquals(List.of(slow1, slow2), a.connection.deletesSentFor);
+
+    // The target heartbeats again, like a node that was only slow; the slots free up meanwhile
+    for (int i = 0; i < 30; i++) {
+      assertTrue(store.heartbeat(target, sim.realNow()).join());
+      advanceSeconds(0.5);
+    }
+    assertEquals("ACTIVE", store.status(target));
+    assertFalse(a.connection.deletesSentFor.contains(target), "no delete from the plan it was withheld from");
+
+    // Once it stalls again, at its new version, it's deleted
+    a.connection.lockedDeletes.clear();
+    advanceSeconds(20);
+    assertEquals("DELETED", store.status(target));
   }
 
   @Test

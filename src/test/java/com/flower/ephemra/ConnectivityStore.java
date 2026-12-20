@@ -4,10 +4,20 @@ import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.NodeMark;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -46,6 +56,22 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   final AtomicInteger heartbeatsSent = new AtomicInteger();
   final AtomicInteger readsSent = new AtomicInteger();
   final AtomicInteger deletesSent = new AtomicInteger();
+  /**
+   * Mark writes, or deletes, of these nodes wait {@link #lockWait} for a row lock held elsewhere, then fail, like a
+   * lock wait timeout. Timed on {@link #scheduler}.
+   */
+  final Set<String> lockedMarks = ConcurrentHashMap.newKeySet();
+  final Set<String> lockedDeletes = ConcurrentHashMap.newKeySet();
+  volatile Duration lockWait = Duration.ofSeconds(7);
+  @Nullable volatile ScheduledExecutorService scheduler;
+  /** The next delete of each of these nodes fails at once. */
+  final Set<String> deletesToFailOnce = ConcurrentHashMap.newKeySet();
+  /** The nodes of the mark writes and deletes sent, in order. */
+  final List<String> marksSentFor = new CopyOnWriteArrayList<>();
+  final List<String> deletesSentFor = new CopyOnWriteArrayList<>();
+  /** Per node: its mark writes and deletes running now, and the most that ever ran at once. */
+  private final Map<String, Integer> runningOn = new HashMap<>();
+  private final Map<String, Integer> mostRunningOn = new HashMap<>();
 
   ConnectivityStore(EphemraStore<TX> delegate) {
     this.delegate = delegate;
@@ -162,18 +188,62 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
     return connected && !hang ? delegate.readEphemeralNodesSnapshot() : unavailable();
   }
 
+  /** The most mark writes and deletes of {@code nodeId} that ever ran at once. */
+  synchronized int mostRunningOn(String nodeId) {
+    return mostRunningOn.getOrDefault(nodeId, 0);
+  }
+
+  /** A query on {@code nodeId}'s row, waiting for its lock first if {@code locked}. */
+  private <T> CompletableFuture<T> onRow(String nodeId, boolean locked, Supplier<CompletableFuture<T>> query) {
+    synchronized (this) {
+      int running = runningOn.merge(nodeId, 1, Integer::sum);
+      mostRunningOn.merge(nodeId, running, Math::max);
+    }
+    CompletableFuture<T> result;
+    if (locked) {
+      result = new CompletableFuture<>();
+      ScheduledFuture<?> unused =
+          Objects.requireNonNull(scheduler)
+              .schedule(
+                  () -> result.completeExceptionally(new IllegalStateException("lock wait timeout")),
+                  lockWait.toNanos(),
+                  TimeUnit.NANOSECONDS);
+    } else {
+      result = query.get();
+    }
+    return result.whenComplete(
+        (value, error) -> {
+          synchronized (this) {
+            runningOn.merge(nodeId, -1, Integer::sum);
+          }
+        });
+  }
+
   @Override
   public CompletableFuture<Boolean> upsertMark(NodeMark mark) {
     if (marksToFail.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
       return CompletableFuture.failedFuture(new IllegalStateException("mark write failed"));
     }
-    return connected && !hang ? delegate.upsertMark(mark) : unavailable();
+    String nodeId = mark.markedNodeId();
+    marksSentFor.add(nodeId);
+    return onRow(
+        nodeId,
+        lockedMarks.contains(nodeId),
+        () -> connected && !hang ? delegate.upsertMark(mark) : unavailable());
   }
 
   @Override
   public CompletableFuture<Boolean> delete(DeleteRequest request, StoreDeleteHook<TX> hook) {
     deletesSent.incrementAndGet();
-    return connected && !hang ? delegate.delete(request, hook) : unavailable();
+    String nodeId = request.node().nodeId();
+    deletesSentFor.add(nodeId);
+    if (deletesToFailOnce.remove(nodeId)) {
+      return CompletableFuture.failedFuture(new IllegalStateException("delete failed"));
+    }
+    return onRow(
+        nodeId,
+        lockedDeletes.contains(nodeId),
+        () -> connected && !hang ? delegate.delete(request, hook) : unavailable());
   }
 
   @Override

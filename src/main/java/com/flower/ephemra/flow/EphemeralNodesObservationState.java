@@ -25,17 +25,45 @@ final class EphemeralNodesObservationState {
   /** What a tick decided, from one read of nodes and marks. */
   static final class TickPlan {
     static TickPlan empty() {
-      return new TickPlan(new ArrayDeque<>(), new ArrayDeque<>());
+      return new TickPlan(new ArrayDeque<>(), new ArrayDeque<>(), List.of());
     }
 
     /** This voter's new marks; consumed by WRITE_MARK. */
     final Deque<NodeMark> newMarks;
     /** Nodes that pass the quorum and timestamp checks in this voter's view; consumed by DELETE. */
     final Deque<DeleteRequest> toDelete;
+    /** The nodes stalled in this voter's view, in snapshot order: the sweep's targets. */
+    final List<String> stalled;
+    /** The targets' places in the {@link SweepQueue}, once it ordered this plan. */
+    private Map<String, Long> places = Map.of();
 
-    TickPlan(Deque<NodeMark> newMarks, Deque<DeleteRequest> toDelete) {
+    TickPlan(Deque<NodeMark> newMarks, Deque<DeleteRequest> toDelete, List<String> stalled) {
       this.newMarks = newMarks;
       this.toDelete = toDelete;
+      this.stalled = stalled;
+    }
+
+    void order(Map<String, Long> places) {
+      this.places = places;
+    }
+
+    /**
+     * Whether the next item is a mark rather than a delete: the one whose node is sooner in the queue. A node's
+     * mark comes before its delete, which may count it; so do all marks before all deletes in an unordered plan.
+     */
+    boolean markNext() {
+      NodeMark mark = newMarks.peek();
+      DeleteRequest delete = toDelete.peek();
+      if (mark == null || delete == null) {
+        return mark != null;
+      }
+      return places.getOrDefault(mark.markedNodeId(), 0L) <= places.getOrDefault(delete.node().nodeId(), 0L);
+    }
+
+    /** Drops the rest of the plan. */
+    void clear() {
+      newMarks.clear();
+      toDelete.clear();
     }
   }
 
@@ -164,7 +192,7 @@ final class EphemeralNodesObservationState {
         toDelete.add(request);
       }
     }
-    return new TickPlan(newMarks, toDelete);
+    return new TickPlan(newMarks, toDelete, stalled.stream().map(EphemeralNodeRecord::nodeId).toList());
   }
 
   /**

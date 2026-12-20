@@ -14,6 +14,16 @@ A node with a loss hook can keep establishing through a healthy heartbeat pool w
 
 **Recommendation.** Bound and expose pending loss transactions separately. At capacity, apply backpressure before establishing another instance so cleanup is preserved. Release capacity only when the underlying transaction settles. Cover this with a full heartbeat flow test that stalls acquisition across several loss cycles, then drains the queue and checks that each lost id receives cleanup once.
 
+## EPH-35 · Medium · Sweep read starvation under sustained write contention
+
+Found while fixing EPH-31. The tick's snapshot read is issued through the same `maxAbandonedOperations` budget as marks and deletes ([ExpirySweepFlow.java](src/main/java/com/flower/ephemra/flow/ExpirySweepFlow.java), `READ`). When slow marks or deletes, e.g. ones waiting on a row lock, hold every slot, the read is withheld and the tick ends. Stall detection needs `N` of unchanged version and `ceil(N/T)` further reads, so it advances only on the ticks that find a free slot.
+
+**Observed in simulation.** I used T = 500 ms, N = 5 s, sweepTimeout = 2 s and two slots, with two targets whose deletes each waited 7 s on a lock and were retried indefinitely. A third node that stopped heartbeating was not seen as stalled within 20 s. Without contention, a stall is seen after about 6 s. Detection is delayed, not prevented. Once a node is stalled, the EPH-31 queue still bounds when it gets a slot.
+
+**Trade-offs.** Reserving one of the two existing slots for reads halves write capacity. Adding a separate read slot raises the resource budget. Neither removes the delay from sequential waits within a tick: each abandoned mark or delete still holds the Flow for up to `sweepTimeout` before the next item.
+
+**Recommendation.** Measure first. Record the interval between successful snapshots under sustained contention (`SweepHealth.sinceLastSnapshot` exposes the latest one), then decide whether independent read capacity is justified. Track alongside the oldest-pending-work metric deferred from EPH-31. No new configuration until the measurement justifies it.
+
 ## Release gates carried forward
 
 - **Blocker, EPH-22.** NodeRuntime lines 171–186 still time out a copy of the hook future. The original chain can continue using the connection after rollback. Require a database test with a delayed first statement, a chained write and connection reuse. Verify no write escapes rollback and the next borrower sees clean state.

@@ -34,6 +34,9 @@ import java.util.concurrent.RejectedExecutionException;
  *
  * <p>WAIT is an event bus wait for the tick interval that also wakes when the current instance is lost, or on
  * close. The sweep then stops voting, clears its stall map, and waits for the next instance.
+ *
+ * <p>A tick works on its marks and deletes in the order of the node's {@link SweepQueue}, so slow targets can't
+ * starve the others (EPH-31).
  */
 @FlowType(
     firstStep = "AWAIT_INSTANCE",
@@ -163,8 +166,8 @@ public class ExpirySweepFlow {
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
       @Out(out = Output.OPTIONAL) OutPrm<EphemeralNodesObservationState.TickPlan> plan,
-      @StepRef(note = "new marks to write") Transition WRITE_MARK,
-      @StepRef(note = "no new mark; candidates to delete") Transition DELETE,
+      @StepRef(note = "a mark first") Transition WRITE_MARK,
+      @StepRef(note = "a delete first") Transition DELETE,
       @StepRef(note = "nothing to do; read failed, withheld or timed out; or past the loss deadline")
           Transition WAIT,
       @StepRef(note = "voter's instance lost: stop voting") Transition AWAIT_INSTANCE,
@@ -181,6 +184,7 @@ public class ExpirySweepFlow {
         EphemeralNodesSnapshot snapshot = reading.getNow(null);
         EphemeralNodesObservationState.TickPlan planned =
             observedNodes.process(node, voter, snapshot.records(), snapshot.marks());
+        node.sweepQueue.order(planned);
         plan.setOutValue(planned);
         return next(node, voter, planned, WRITE_MARK, DELETE, WAIT);
       }
@@ -219,7 +223,8 @@ public class ExpirySweepFlow {
     NodeMark mark = plan.newMarks.remove();
     marking.setOutValue(mark.markedNodeId());
     CompletableFuture<Boolean> write =
-        node.sweepWork.issue("marking " + mark.markedNodeId(), () -> node.store.upsertMark(mark));
+        node.sweepQueue.issue(
+            node.sweepWork, mark.markedNodeId(), "marking " + mark.markedNodeId(), () -> node.store.upsertMark(mark));
     markWrite.setOutValue(write);
     bus.register(write);
     return bus.next(node.config.sweepTimeout());
@@ -235,8 +240,8 @@ public class ExpirySweepFlow {
       @In CompletableFuture<Boolean> markWrite,
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
-      @StepRef(note = "next mark") Transition WRITE_MARK,
-      @StepRef(note = "no mark left; candidates to delete") Transition DELETE,
+      @StepRef(note = "a mark next") Transition WRITE_MARK,
+      @StepRef(note = "a delete next") Transition DELETE,
       @StepRef(note = "nothing left, withheld, or past the loss deadline") Transition WAIT,
       @StepRef(note = "voter's instance lost: stop voting") Transition AWAIT_INSTANCE,
       @Terminal(note = "close requested") Transition END) {
@@ -261,8 +266,10 @@ public class ExpirySweepFlow {
       return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
     }
     if (fired.isEmpty()) {
-      // A write that hangs is abandoned, and the tick goes on: the next tick writes the mark again
+      // A write that hangs is abandoned, and the tick goes on: the next tick writes the mark again, once this one
+      // settled. The node's delete waits for that too: it would likely wait on the same lock
       NodeRuntime.abandon(bus, node.sweepWork, markWrite);
+      plan.toDelete.removeIf(request -> request.node().nodeId().equals(marking));
       node.sweepTicks.markFailed();
       node.warn("marking " + marking + " didn't complete within " + node.config.sweepTimeout(), null);
       return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
@@ -293,8 +300,9 @@ public class ExpirySweepFlow {
     }
     DeleteRequest request = plan.toDelete.remove();
     deleting.setOutValue(request.node().nodeId());
+    String nodeId = request.node().nodeId();
     CompletableFuture<Boolean> delete =
-        node.sweepWork.issue("delete of " + request.node().nodeId(), () -> node.delete(request));
+        node.sweepQueue.issue(node.sweepWork, nodeId, "delete of " + nodeId, () -> node.delete(request));
     nodeDelete.setOutValue(delete);
     bus.register(delete);
     return bus.next(node.config.sweepTimeout());
@@ -310,8 +318,9 @@ public class ExpirySweepFlow {
       @In CompletableFuture<Boolean> nodeDelete,
       @InRet Optional<CompletableFuture<?>> fired,
       @EventBus FlowEventBus bus,
-      @StepRef(note = "next candidate") Transition DELETE,
-      @StepRef(note = "no candidate left, withheld, or past the loss deadline") Transition WAIT,
+      @StepRef(note = "a mark next") Transition WRITE_MARK,
+      @StepRef(note = "a delete next") Transition DELETE,
+      @StepRef(note = "nothing left, withheld, or past the loss deadline") Transition WAIT,
       @StepRef(note = "voter's instance lost: stop voting") Transition AWAIT_INSTANCE,
       @Terminal(note = "close requested") Transition END) {
     if (nodeDelete == NOT_ISSUED) {
@@ -335,7 +344,7 @@ public class ExpirySweepFlow {
       if (error instanceof RejectedExecutionException) {
         return WAIT;
       }
-      return stillVoting(node, voter, plan) && !plan.toDelete.isEmpty() ? DELETE : WAIT;
+      return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
     }
     if (fired.isEmpty()) {
       // A delete that hangs is abandoned, and the tick goes on. Its hook is bounded by sweepTimeout too, so its
@@ -343,13 +352,16 @@ public class ExpirySweepFlow {
       NodeRuntime.abandon(bus, node.sweepWork, nodeDelete);
       node.sweepTicks.deleteFailed();
       node.warn("delete of " + deleting + " didn't complete within " + node.config.sweepTimeout(), null);
-      return stillVoting(node, voter, plan) && !plan.toDelete.isEmpty() ? DELETE : WAIT;
+      return next(node, voter, plan, WRITE_MARK, DELETE, WAIT);
     }
     NodeRuntime.abandon(bus, node.sweepWork, nodeDelete);
     return onLostOrClose(node, observedNodes, voter, fired.get(), AWAIT_INSTANCE, END);
   }
 
-  /** The tick's next step: this voter's new marks first, then the candidates to delete, while it still votes. */
+  /**
+   * The tick's next step, while it still votes: a mark or a delete, whichever target is sooner in the {@link
+   * SweepQueue}, a node's mark before its delete.
+   */
   private static Transition next(
       NodeRuntime node,
       EphemeralNodeInstance voter,
@@ -358,7 +370,7 @@ public class ExpirySweepFlow {
       Transition delete,
       Transition waitForNextTick) {
     if (stillVoting(node, voter, plan)) {
-      if (!plan.newMarks.isEmpty()) {
+      if (plan.markNext()) {
         return writeMark;
       } else if (!plan.toDelete.isEmpty()) {
         return delete;
@@ -387,8 +399,7 @@ public class ExpirySweepFlow {
     boolean stillVoting = votesAs(node, voter);
     if (!stillVoting) {
       // A node whose instance is lost stops voting immediately
-      plan.newMarks.clear();
-      plan.toDelete.clear();
+      plan.clear();
     }
     return stillVoting;
   }
