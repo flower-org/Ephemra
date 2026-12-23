@@ -10,6 +10,9 @@ import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.EphemraStore;
 import com.flower.ephemra.store.NodeMark;
+import com.flower.mysql.transactions.GuardedTransactions;
+import com.flower.mysql.transactions.HiddenRollbackException;
+import com.flower.mysql.transactions.PhysicalConnections;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -33,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -145,8 +149,13 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private final String fenceSql;
   private static final Logger LOGGER = Logger.getLogger(MySqlEphemraStore.class.getName());
 
-  /** Closes a timed-out hook's connection, so the pool can't reuse it; replaceable only by tests. */
+  /**
+   * Closes a timed-out hook's connection, or one its transaction's guard can't clean up, so the pool can't reuse it;
+   * replaceable only by tests.
+   */
   private final Function<SqlConnection, Future<Void>> closeConnection;
+  /** Told why each delete's transaction failed; for tests. */
+  private final Consumer<Throwable> deleteFailures;
 
   /** A store on the {@linkplain MySqlTables#DEFAULT default} tables. */
   public MySqlEphemraStore(Pool pool) {
@@ -173,7 +182,21 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
       Pool sweepPool,
       MySqlTables tables,
       Function<SqlConnection, Future<Void>> closeConnection) {
+    this(heartbeatPool, sweepPool, tables, closeConnection, failure -> {});
+  }
+
+  /**
+   * For tests: {@code deleteFailures} is told why each delete's transaction failed, before a conflict, or a node that
+   * doesn't qualify, becomes {@code false}.
+   */
+  MySqlEphemraStore(
+      Pool heartbeatPool,
+      Pool sweepPool,
+      MySqlTables tables,
+      Function<SqlConnection, Future<Void>> closeConnection,
+      Consumer<Throwable> deleteFailures) {
     this.closeConnection = closeConnection;
+    this.deleteFailures = deleteFailures;
     this.heartbeatPool = heartbeatPool;
     this.sweepPool = sweepPool;
     this.tables = tables;
@@ -205,7 +228,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   private Future<Void> insertNodeVertx(
       InsertedNode node, Instant now, StoreInsertHook<SqlConnection> hook, @Nullable Duration hookTimeout) {
     // Only the node row: the owner entity is the application's, written by its hooks if at all (see StoreInsertHook)
-    return heartbeatPool.withTransaction(
+    return GuardedTransactions.run(
+        heartbeatPool,
         connection ->
             connection
                 .preparedQuery(insertNodeSql)
@@ -216,7 +240,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                         node.voting(),
                         ConfigJson.write(node.config()),
                         toDb(now)))
-                .compose(v -> runHook(connection, hookTimeout, () -> hook.onInsert(connection, node))));
+                .compose(v -> runHook(connection, hookTimeout, () -> hook.onInsert(connection, node))),
+        closeConnection);
   }
 
   @Override
@@ -322,7 +347,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     Tuple id = Tuple.of(node.nodeId());
 
     // Doesn't touch the owner entity: a hook that keeps its state writes it (see StoreDeleteHook)
-    return sweepPool.<Boolean>withTransaction(
+    return GuardedTransactions.<Boolean>run(
+            sweepPool,
             connection ->
                 connection
                     .preparedQuery(lockSql)
@@ -342,7 +368,14 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
                           } else {
                             return Future.<Boolean>failedFuture(NotDeleted.INSTANCE);
                           }
-                        }))
+                        }),
+            closeConnection)
+        .andThen(
+            done -> {
+              if (done.failed()) {
+                deleteFailures.accept(done.cause());
+              }
+            })
         .recover(
             err ->
                 err == NotDeleted.INSTANCE || isConflict(err)
@@ -401,8 +434,10 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
 
   private Future<Void> runLossHookVertx(
       LostNode node, StoreLossHook<SqlConnection> hook, @Nullable Duration hookTimeout) {
-    return sweepPool.<Void>withTransaction(
-        connection -> runHook(connection, hookTimeout, () -> hook.onLost(connection, node)));
+    return GuardedTransactions.<Void>run(
+        sweepPool,
+        connection -> runHook(connection, hookTimeout, () -> hook.onLost(connection, node)),
+        closeConnection);
   }
 
   private static <T> CompletableFuture<T> toCompletable(Future<T> future) {
@@ -435,7 +470,7 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     Future<Void> result =
         context != null ? Future.fromCompletionStage(hookFuture, context) : Future.fromCompletionStage(hookFuture);
     if (timeout == null || context == null) {
-      // withTransaction always runs its function on a context: without one there's no transaction to bound
+      // A transaction always runs its function on a context: without one there's no transaction to bound
       return result;
     }
     Promise<Void> outcome = Promise.promise();
@@ -493,6 +528,10 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
    */
   static boolean isConflict(Throwable err) {
     Throwable cause = unwrap(err);
+    if (cause instanceof HiddenRollbackException) {
+      // Rolled back, as by a conflict, unreported: on Galera, a conflict swallowed by a statement's close
+      return true;
+    }
     if (cause instanceof MySQLException) {
       int code = ((MySQLException) cause).getErrorCode();
       return code == ER_LOCK_DEADLOCK || code == ER_CHECKREAD;

@@ -27,6 +27,10 @@ import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.NodeMark;
 import com.flower.ephemra.store.StoredPolicy;
+import com.flower.mysql.transactions.FaultProxy;
+import com.flower.mysql.transactions.HiddenRollbackException;
+import com.flower.mysql.transactions.PhysicalConnections;
+import com.flower.mysql.transactions.TestDatabases;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -41,14 +45,12 @@ import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Transaction;
 import io.vertx.sqlclient.Tuple;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -669,6 +671,63 @@ public class MySqlEphemraStoreIT {
         await(single.close());
       }
     }
+  }
+
+  /**
+   * Each hook's transaction rolled back unseen right after the hook's first write, as on Galera when a conflict goes
+   * to a statement's close, before it writes again: without the guard, the second write would commit on its own,
+   * and the COMMIT succeed. The guard fails the transaction (the delete isn't done this tick), and nothing of it
+   * commits.
+   */
+  @Test
+  void aHookRolledBackUnseenCommitsNothing() throws Exception {
+    MySQLConnectOptions direct = Objects.requireNonNull(connectOptions);
+    for (HookKind kind : HookKind.values()) {
+      wipe();
+      try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
+        CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "INSERT INTO " + OUTBOX);
+        Pool proxied =
+            MySQLBuilder.pool()
+                .with(new PoolOptions().setMaxSize(2))
+                .connectingTo(TestDatabases.proxied(direct, proxy))
+                .using(vertx)
+                .build();
+        try {
+          MySqlEphemraStore through = new MySqlEphemraStore(proxied);
+          Function<SqlConnection, CompletableFuture<Void>> body =
+              tx -> outbox(tx, "first").thenCompose(v -> outbox(tx, "second"));
+          switch (kind) {
+            case INSERT:
+              assertHiddenRollback(
+                  kind, through.insertNode(inserted("n1", "A", false), T0, (tx, node) -> body.apply(tx)));
+              break;
+            case DELETE:
+              insertVoters("B");
+              await(store.insertNode(inserted("n1", "A", false), T0, StoreInsertHook.none()));
+              await(upsertMarks(store, List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+              assertFalse(
+                  await(through.delete(request(record("n1"), List.of("B"), 1), (tx, node) -> body.apply(tx))),
+                  "not deleted this tick");
+              break;
+            case LOSS:
+              assertHiddenRollback(
+                  kind,
+                  through.runLossHook(
+                      new LostNode("n1", "A", false, LossReason.ABANDON), (tx, node) -> body.apply(tx)));
+              break;
+          }
+          applied.get(30, TimeUnit.SECONDS);
+        } finally {
+          await(proxied.close());
+        }
+      }
+      assertNothingCommitted(kind);
+    }
+  }
+
+  private static void assertHiddenRollback(HookKind kind, CompletableFuture<?> result) {
+    ExecutionException error = assertThrows(ExecutionException.class, () -> await(result), kind + " hook");
+    assertTrue(error.getCause() instanceof HiddenRollbackException, kind + ": " + error.getCause());
   }
 
   /** Sets up what {@code kind}'s hook needs, and runs {@code body} as that hook through {@code on}. */
@@ -1486,38 +1545,15 @@ public class MySqlEphemraStoreIT {
   }
 
   /**
-   * A store on one member that records why its transactions failed, for {@link #committed}: {@code delete()} reports
-   * a conflict and a node that doesn't qualify alike, as {@code false}. Its pool forwards to the member's.
+   * A store on one member that records why its deletes' transactions failed, for {@link #committed}: {@code
+   * delete()} reports a conflict and a node that doesn't qualify alike, as {@code false}.
    */
   private static final class RecordingStore {
     final List<Throwable> failures = new CopyOnWriteArrayList<>();
     final MySqlEphemraStore store;
 
     RecordingStore(Pool member) {
-      Pool recording =
-          (Pool)
-              Proxy.newProxyInstance(
-                  Pool.class.getClassLoader(),
-                  new Class<?>[] {Pool.class},
-                  (proxy, method, args) -> {
-                    Object result;
-                    try {
-                      result = method.invoke(member, args);
-                    } catch (InvocationTargetException e) {
-                      throw e.getCause();
-                    }
-                    // andThen: recorded before the store's recovery sees the failure, unlike onFailure
-                    return method.getName().equals("withTransaction") && result instanceof Future
-                        ? ((Future<?>) result)
-                            .andThen(
-                                ar -> {
-                                  if (ar.failed()) {
-                                    failures.add(ar.cause());
-                                  }
-                                })
-                        : result;
-                  });
-      store = new MySqlEphemraStore(recording, MySqlTables.DEFAULT);
+      store = new MySqlEphemraStore(member, member, MySqlTables.DEFAULT, PhysicalConnections::close, failures::add);
     }
   }
 
@@ -1557,9 +1593,11 @@ public class MySqlEphemraStoreIT {
     while (cause instanceof CompletionException && cause.getCause() != null) {
       cause = cause.getCause();
     }
+    // Reported, or rolled back without the database reporting it, which the transaction's guard found
     assertTrue(
-        cause instanceof MySQLException
-            && ((MySQLException) cause).getErrorCode() == MySqlEphemraStore.ER_LOCK_DEADLOCK,
+        cause instanceof HiddenRollbackException
+            || (cause instanceof MySQLException
+                && ((MySQLException) cause).getErrorCode() == MySqlEphemraStore.ER_LOCK_DEADLOCK),
         () -> "not a Galera conflict: " + error);
   }
 
