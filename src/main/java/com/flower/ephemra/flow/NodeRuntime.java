@@ -5,6 +5,7 @@ import com.flower.ephemra.Anomaly;
 import com.flower.ephemra.EphemeralNode;
 import com.flower.ephemra.EphemeralNodeListener;
 import com.flower.ephemra.EphemraConfig;
+import com.flower.ephemra.EphemraObserver;
 import com.flower.ephemra.InsertedNode;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.LostNode;
@@ -36,6 +37,7 @@ import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
@@ -65,6 +67,8 @@ public final class NodeRuntime implements EphemeralNode {
   @Nullable private final Function<LostNode, CompletableFuture<Void>> storeLossHookRunner;
   private final EphemeralNodeListener listener;
   private final Consumer<Anomaly> anomalyListener;
+  /** The node's observer, contained; see {@link EphemraObserver}. */
+  final ObserverCalls observer;
 
   /** Why the node failed, if it did; see {@link #failed}. Set once, under this object's lock. */
   @Nullable private volatile Throwable failure;
@@ -134,8 +138,10 @@ public final class NodeRuntime implements EphemeralNode {
       LongSupplier nanoTime,
       DoubleSupplier jitter,
       EphemeralNodeListener listener,
-      Consumer<Anomaly> anomalyListener) {
+      Consumer<Anomaly> anomalyListener,
+      EphemraObserver observer) {
     this.ownerEntityId = ownerEntityId;
+    this.observer = new ObserverCalls(observer);
     this.voting = voting;
     this.config = config;
     this.heartbeatWork = new AbandonedWork(config.maxAbandonedOperations());
@@ -194,6 +200,37 @@ public final class NodeRuntime implements EphemeralNode {
       DoubleSupplier jitter,
       EphemeralNodeListener listener,
       Consumer<Anomaly> anomalyListener) {
+    return create(
+        ownerEntityId,
+        voting,
+        config,
+        store,
+        storeInsertHook,
+        storeDeleteHook,
+        storeLossHook,
+        clock,
+        nanoTime,
+        jitter,
+        listener,
+        anomalyListener,
+        EphemraObserver.NONE);
+  }
+
+  /** Like the other {@code create}s, reporting to {@code observer}. */
+  public static <TX> NodeRuntime create(
+      String ownerEntityId,
+      boolean voting,
+      EphemraConfig config,
+      EphemraStore<TX> store,
+      StoreInsertHook<TX> storeInsertHook,
+      StoreDeleteHook<TX> storeDeleteHook,
+      @Nullable StoreLossHook<TX> storeLossHook,
+      Clock clock,
+      LongSupplier nanoTime,
+      DoubleSupplier jitter,
+      EphemeralNodeListener listener,
+      Consumer<Anomaly> anomalyListener,
+      EphemraObserver observer) {
     if (voting && storeDeleteHook == StoreDeleteHook.<TX>none()) {
       // The default hook cleans nothing up: it mustn't claim a versioned cleanup contract (EPH-30)
       if (!config.deleteHookVersion().isEmpty()) {
@@ -221,7 +258,8 @@ public final class NodeRuntime implements EphemeralNode {
         nanoTime,
         jitter,
         listener,
-        anomalyListener);
+        anomalyListener,
+        observer);
   }
 
   /** The failure a completed future completed with, or null if it succeeded. */
@@ -552,6 +590,10 @@ public final class NodeRuntime implements EphemeralNode {
       current = instance;
       completeLater(nextEstablished, instance);
       enqueueNotification("onEstablished", () -> listener.onEstablished(instance.nodeId));
+      // In the same queue, so an observer sees an instance established before it's lost
+      if (observer.enabled()) {
+        notifications.add(() -> observer.call("onEstablished", o -> o.onEstablished(instance.nodeId)));
+      }
     }
     drainNotifications();
     return true;
@@ -588,6 +630,14 @@ public final class NodeRuntime implements EphemeralNode {
       nextEstablished = failed == null ? new CompletableFuture<>() : CompletableFuture.failedFuture(failed);
       completeLater(instance.ended, lossReason);
       enqueueNotification("onLost", () -> tellListenerLost(instance, lossReason, listenerWrapUp));
+      if (observer.enabled()) {
+        EphemraObserver.Lost lostEvent =
+            new EphemraObserver.Lost(
+                instance.nodeId,
+                lossReason,
+                Duration.ofNanos(Math.max(0, nanoTime() - instance.lastSuccessSentNanos())));
+        notifications.add(() -> observer.call("onLost", o -> o.onLost(lostEvent)));
+      }
     }
     if (lossReason != LossReason.CLOSED) {
       LOGGER.warning("Ephemra: lost " + instance + " of " + ownerEntityId + " (" + lossReason + ")");
@@ -741,6 +791,138 @@ public final class NodeRuntime implements EphemeralNode {
       anomalyListener.accept(anomaly);
     } catch (RuntimeException e) {
       LOGGER.log(Level.WARNING, "Ephemra anomaly listener failed", e);
+    }
+    observer.call("onAnomaly", o -> o.onAnomaly(anomaly));
+  }
+
+  // ---------------------------------------------------------------- for the observer
+
+  /** Whether the node has an observer: without one, no event is built and no clock read for one. */
+  boolean observing() {
+    return observer.enabled();
+  }
+
+  /** The monotonic clock, for an event: zero, and not read, without an observer. */
+  long observedNanoTime() {
+    return observing() ? nanoTime() : 0;
+  }
+
+  /** A new record of an operation's completion: recorded only if the node is observing. */
+  Completion completion() {
+    return observing() ? new Completion() : Completion.UNOBSERVED;
+  }
+
+  /**
+   * {@code operation}, its completion time recorded in {@code completion} before the future it returns completes,
+   * with the same result. As is if the node isn't observing.
+   */
+  <T> Supplier<CompletableFuture<T>> timed(Supplier<CompletableFuture<T>> operation, Completion completion) {
+    if (completion == Completion.UNOBSERVED) {
+      return operation;
+    }
+    return () -> {
+      CompletableFuture<T> timed = new CompletableFuture<>();
+      CompletableFuture<T> unused =
+          operation
+              .get()
+              .whenComplete(
+                  (result, error) -> {
+                    try {
+                      completion.record(nanoTime());
+                    } finally {
+                      if (error != null) {
+                        timed.completeExceptionally(error);
+                      } else {
+                        timed.complete(result);
+                      }
+                    }
+                  });
+      return timed;
+    };
+  }
+
+  /** One attempt to establish {@code instance}, decided now. */
+  void establishAttempt(
+      EphemeralNodeInstance instance, EphemraObserver.EstablishAttempt.Outcome outcome, @Nullable Throwable failure) {
+    if (!observing()) {
+      return;
+    }
+    Duration latency =
+        outcome == EphemraObserver.EstablishAttempt.Outcome.WITHHELD
+            ? Duration.ZERO
+            : Duration.ofNanos(
+                Math.max(0, instance.insertCompletion.nanosOr(nanoTime()) - instance.lastSuccessSentNanos()));
+    EphemraObserver.EstablishAttempt event =
+        new EphemraObserver.EstablishAttempt(instance.nodeId, outcome, latency, failure);
+    observer.call("onEstablishAttempt", o -> o.onEstablishAttempt(event));
+  }
+
+  /**
+   * The decision about the heartbeat attempt {@code sent}, made now. An attempt abandoned, {@code ABANDONED} or
+   * {@code CLOSED}, is watched until its database operation completes, and that's reported too.
+   */
+  void heartbeatDecided(
+      EphemeralNodeInstance instance,
+      HeartbeatFlow.Heartbeat sent,
+      EphemraObserver.Heartbeat.Decision decision,
+      @Nullable Throwable failure) {
+    if (!observing() || sent.equals(HeartbeatFlow.Heartbeat.NONE)) {
+      return;
+    }
+    long now = nanoTime();
+    EphemraObserver.Heartbeat event =
+        new EphemraObserver.Heartbeat(
+            instance.nodeId,
+            decision,
+            Duration.ofNanos(Math.max(0, sent.sentNanos() - sent.dueNanos())),
+            Duration.ofNanos(sent.deadlineNanos() - sent.sentNanos()),
+            Duration.ofNanos(sent.deadlineNanos() - now),
+            Duration.ofNanos(Math.max(0, sent.completion().nanosOr(now) - sent.sentNanos())),
+            failure);
+    observer.call("onHeartbeat", o -> o.onHeartbeat(event));
+    if (decision == EphemraObserver.Heartbeat.Decision.ABANDONED
+        || decision == EphemraObserver.Heartbeat.Decision.CLOSED) {
+      CompletableFuture<?> unused =
+          sent.future()
+              .whenComplete(
+                  (result, error) -> {
+                    long done = sent.completion().nanosOr(nanoTime());
+                    Throwable cause =
+                        error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+                    EphemraObserver.AbandonedHeartbeatCompleted completed =
+                        new EphemraObserver.AbandonedHeartbeatCompleted(
+                            instance.nodeId,
+                            error == null,
+                            done > sent.deadlineNanos(),
+                            Duration.ofNanos(Math.max(0, done - sent.sentNanos())),
+                            cause);
+                    observer.call("onAbandonedHeartbeatCompleted", o -> o.onAbandonedHeartbeatCompleted(completed));
+                  });
+    }
+  }
+
+  /** A heartbeat not sent: too many abandoned operations outstanding. */
+  void heartbeatWithheld(EphemeralNodeInstance instance, int outstanding) {
+    if (observing()) {
+      EphemraObserver.HeartbeatWithheld event = new EphemraObserver.HeartbeatWithheld(instance.nodeId, outstanding);
+      observer.call("onHeartbeatWithheld", o -> o.onHeartbeatWithheld(event));
+    }
+  }
+
+  /** A voting node saw, or made, a change of another node's membership. */
+  void membershipChange(
+      EphemeralNodeInstance voter, String nodeId, String ownerEntityId, EphemraObserver.MembershipChange.Kind kind) {
+    if (observing()) {
+      EphemraObserver.MembershipChange event =
+          new EphemraObserver.MembershipChange(voter.nodeId, nodeId, ownerEntityId, kind);
+      observer.call("onMembershipChange", o -> o.onMembershipChange(event));
+    }
+  }
+
+  /** A sweep tick ended; {@code event} null if the node isn't observing, or no tick was running. */
+  void sweepTick(@Nullable EphemraObserver.SweepTick event) {
+    if (event != null) {
+      observer.call("onSweepTick", o -> o.onSweepTick(event));
     }
   }
 

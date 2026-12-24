@@ -13,7 +13,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.RejectedExecutionException;
 import org.junit.jupiter.api.Test;
 
 /** EPH-31: the order a sweep works on its targets in. */
@@ -41,7 +40,7 @@ public class SweepQueueTest {
     work.abandon(running);
     CompletableFuture<Boolean> withheld = issue("b");
     assertTrue(withheld.isCompletedExceptionally());
-    assertEquals(RejectedExecutionException.class, NodeRuntime.failure(withheld).getClass());
+    assertEquals(WithheldException.class, NodeRuntime.failure(withheld).getClass());
     assertEquals(List.of("b", "c", "a"), queue.queued());
   }
 

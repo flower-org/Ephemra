@@ -33,6 +33,7 @@ import com.flower.mysql.transactions.PhysicalConnections;
 import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TestDatabases;
 import com.flower.mysql.transactions.TransactionEvent;
+import com.flower.mysql.transactions.TransactionObserver;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -256,6 +257,67 @@ public class MySqlEphemraStoreIT {
     for (TransactionEvent event : observer.events()) {
       assertEquals(TransactionEvent.Outcome.COMMITTED, event.outcome(), event.toString());
       assertEquals(TransactionEvent.ConnectionDisposition.RETURNED, event.connection(), event.toString());
+    }
+  }
+
+  /**
+   * A heartbeat waiting for its pool's only connection reports that wait as its checkout, apart from its query; the
+   * sweep's snapshot read and mark write report their own, on the sweep pool.
+   */
+  @Test
+  void eachStatementsCheckoutIsReportedApartFromItsQuery() throws Exception {
+    List<EphemraStoreObserver.StoreStatement> statements = new CopyOnWriteArrayList<>();
+    Pool heartbeatPool = singleConnectionPool();
+    try {
+      MySqlEphemraStore observed =
+          new MySqlEphemraStore(
+              heartbeatPool,
+              pool,
+              MySqlTables.DEFAULT,
+              TransactionObserver.NONE,
+              new EphemraStoreObserver() {
+                @Override
+                public void onStatement(StoreStatement event) {
+                  statements.add(event);
+                }
+              });
+      await(observed.insertNode(inserted("n1", "A", true), T0, StoreInsertHook.none()));
+      assertEquals(List.of(), statements, "the insert is a transaction: a TransactionObserver reports it");
+
+      SqlConnection held = await(heartbeatPool.getConnection());
+      CompletableFuture<Boolean> beat;
+      try {
+        beat = observed.heartbeat("n1", T0.plusSeconds(1));
+        Thread.sleep(300);
+      } finally {
+        await(held.close());
+      }
+      assertTrue(await(beat));
+      await(observed.readEphemeralNodesSnapshot());
+      insertVoters("B");
+      assertTrue(await(observed.upsertMark(new NodeMark("n1", "B", 1, 5000, T0))));
+
+      assertEquals(
+          List.of(
+              EphemraStoreObserver.StoreStatement.Operation.HEARTBEAT,
+              EphemraStoreObserver.StoreStatement.Operation.SNAPSHOT,
+              EphemraStoreObserver.StoreStatement.Operation.MARK),
+          statements.stream().map(EphemraStoreObserver.StoreStatement::operation).toList());
+      EphemraStoreObserver.StoreStatement heartbeat = statements.get(0);
+      assertEquals(EphemraStoreObserver.StoreStatement.PoolRole.HEARTBEAT, heartbeat.pool());
+      assertTrue(
+          heartbeat.checkout().compareTo(Duration.ofMillis(250)) >= 0, "it waited for the connection: " + heartbeat);
+      assertTrue(heartbeat.query().compareTo(heartbeat.checkout()) < 0, heartbeat.toString());
+      for (EphemraStoreObserver.StoreStatement statement : statements) {
+        assertTrue(statement.succeeded(), statement.toString());
+        assertTrue(statement.query().compareTo(Duration.ZERO) > 0, statement.toString());
+      }
+      assertEquals(EphemraStoreObserver.StoreStatement.PoolRole.SWEEP, statements.get(1).pool());
+      assertEquals(EphemraStoreObserver.StoreStatement.PoolRole.SWEEP, statements.get(2).pool());
+      // The explicit checkout gives every connection back
+      await(await(heartbeatPool.getConnection()).close());
+    } finally {
+      await(heartbeatPool.close());
     }
   }
 

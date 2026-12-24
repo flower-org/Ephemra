@@ -21,6 +21,7 @@ import com.flower.conf.InOutPrm;
 import com.flower.conf.OutPrm;
 import com.flower.conf.Transition;
 import com.flower.ephemra.Anomaly;
+import com.flower.ephemra.EphemraObserver;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.WrapUpTimeoutPolicy;
 import com.flower.eventbus.FlowEventBus;
@@ -50,10 +51,18 @@ import java.util.concurrent.TimeoutException;
     note = "Daemon keeping one ephemeral node alive; any loss starts anew with a new node, until closed")
 @DisableDefaultEventProfiles(all = true)
 public class HeartbeatFlow {
-  /** A heartbeat in flight, and when it was sent. */
-  record Heartbeat(CompletableFuture<Boolean> future, long sentNanos) {
-    static final Heartbeat NONE = new Heartbeat(CompletableFuture.completedFuture(false), 0);
+  /**
+   * A heartbeat in flight: when it was sent, when it was due, and the local loss deadline that stood when it was sent,
+   * all on the node's monotonic clock; and, for an observer, when it completed.
+   */
+  record Heartbeat(
+      CompletableFuture<Boolean> future, long sentNanos, long dueNanos, long deadlineNanos, Completion completion) {
+    static final Heartbeat NONE =
+        new Heartbeat(CompletableFuture.completedFuture(false), 0, 0, 0, Completion.UNOBSERVED);
   }
+
+  /** The insert of an instance ESTABLISH didn't insert, because close was requested first. */
+  private static final CompletableFuture<Void> NOT_INSERTED = CompletableFuture.completedFuture(null);
 
   @State final NodeRuntime node;
   /** The current instance: established, or being established. */
@@ -61,6 +70,8 @@ public class HeartbeatFlow {
   /** The current instance's insert. */
   @State(init = Init.INITIALIZED) CompletableFuture<Void> insert = CompletableFuture.completedFuture(null);
   @State(init = Init.INITIALIZED) Heartbeat inFlight = Heartbeat.NONE;
+  /** When the next heartbeat is due: the end of PAUSE's wait, or, retrying an abandoned one, at once. */
+  @State(init = Init.INITIALIZED) Long heartbeatDue = 0L;
   /** Why the current instance is lost; set by the transits that route to EPHEMERAL_NODE_LOST. */
   @State(init = Init.INITIALIZED) LossReason lossReason = LossReason.CLOSED;
   /** The listener's wrap-up of the lost instance. */
@@ -100,12 +111,13 @@ public class HeartbeatFlow {
       @EventBus FlowEventBus bus,
       @Out OutPrm<EphemeralNodeInstance> instance,
       @Out OutPrm<CompletableFuture<Void>> insert) {
-    EphemeralNodeInstance next = new EphemeralNodeInstance(UUID.randomUUID().toString());
+    EphemeralNodeInstance next = new EphemeralNodeInstance(UUID.randomUUID().toString(), node.completion());
     instance.setOutValue(next);
     if (!node.closing()) {
       next.start(node.nanoTime());
       CompletableFuture<Void> inserting =
-          node.heartbeatWork.issue("insert of " + next.nodeId, () -> node.insert(next.nodeId));
+          node.heartbeatWork.issue(
+              "insert of " + next.nodeId, node.timed(() -> node.insert(next.nodeId), next.insertCompletion));
       insert.setOutValue(inserting);
       bus.register(inserting);
       // No effect while registered; a fired close signal is consumed only on the way to END
@@ -113,7 +125,7 @@ public class HeartbeatFlow {
       return bus.next(NodeRuntime.nanos(node.lossTimeoutNanos()));
     } else {
       // Closed after a wrap-up: don't establish a new instance
-      insert.setOutValue(CompletableFuture.completedFuture(null));
+      insert.setOutValue(NOT_INSERTED);
       return CompletableFuture.completedFuture(Optional.of(node.closeSignal));
     }
   }
@@ -139,31 +151,43 @@ public class HeartbeatFlow {
         failures.setOutValue(0);
         heartbeatFailures.setOutValue(0);
         if (node.established(instance)) {
+          node.establishAttempt(instance, EphemraObserver.EstablishAttempt.Outcome.ESTABLISHED, null);
           return PAUSE;
         } else {
           // The node was closed, or failed, meanwhile: the instance is never exposed, and its row is left for
           // voters to delete
+          node.establishAttempt(instance, EphemraObserver.EstablishAttempt.Outcome.CLOSED, null);
           return stop(node, END);
         }
       }
+      EphemraObserver.EstablishAttempt.Outcome outcome;
       if (error == null) {
         // Voting nodes may already have deleted the row; if not, they will
         error =
             new TimeoutException(
                 "insert was handled after the loss deadline, " + node.config.localLossTimeout() + " after it was sent");
+        outcome = EphemraObserver.EstablishAttempt.Outcome.PROCESSED_LATE;
+      } else if (error instanceof WithheldException) {
+        outcome = EphemraObserver.EstablishAttempt.Outcome.WITHHELD;
+      } else {
+        outcome = EphemraObserver.EstablishAttempt.Outcome.FAILED;
       }
+      node.establishAttempt(instance, outcome, error);
       return retry(node, failures, error, BACKOFF);
     }
     if (fired.isEmpty()) {
       // The insert may still go through; voting nodes would then delete the row
       NodeRuntime.abandon(bus, node.heartbeatWork, insert);
-      return retry(
-          node,
-          failures,
-          new TimeoutException("insert didn't complete within " + node.config.localLossTimeout()),
-          BACKOFF);
+      TimeoutException timeout =
+          new TimeoutException("insert didn't complete within " + node.config.localLossTimeout());
+      node.establishAttempt(instance, EphemraObserver.EstablishAttempt.Outcome.TIMED_OUT, timeout);
+      return retry(node, failures, timeout, BACKOFF);
     }
     NodeRuntime.abandon(bus, node.heartbeatWork, insert);
+    if (insert != NOT_INSERTED) {
+      // Closed while inserting. If ESTABLISH ran already closing, e.g. after a wrap-up, there was no attempt
+      node.establishAttempt(instance, EphemraObserver.EstablishAttempt.Outcome.CLOSED, null);
+    }
     return onCloseWithoutInstance(node, fired.get(), END);
   }
 
@@ -199,13 +223,17 @@ public class HeartbeatFlow {
       @In NodeRuntime node,
       @In EphemeralNodeInstance instance,
       @In Integer heartbeatFailures,
-      @EventBus FlowEventBus bus) {
-    long remaining = node.remainingNanos(instance);
+      @EventBus FlowEventBus bus,
+      @Out OutPrm<Long> heartbeatDue) {
+    long now = node.nanoTime();
+    long remaining = node.remainingNanos(instance, now);
     long pause =
         heartbeatFailures == 0
             ? node.config.heartbeatInterval().toNanos()
             : node.heartbeatRetryNanos(heartbeatFailures, remaining);
-    return bus.next(NodeRuntime.nanos(Math.min(pause, remaining)));
+    long wait = Math.min(pause, remaining);
+    heartbeatDue.setOutValue(now + Math.max(0, wait));
+    return bus.next(NodeRuntime.nanos(wait));
   }
 
   @TransitFunction
@@ -238,6 +266,7 @@ public class HeartbeatFlow {
   static CompletableFuture<Optional<CompletableFuture<?>>> HEARTBEAT(
       @In NodeRuntime node,
       @In EphemeralNodeInstance instance,
+      @In Long heartbeatDue,
       @EventBus FlowEventBus bus,
       @Out OutPrm<Heartbeat> inFlight) {
     // One sample both decides whether to send, and is the send time
@@ -245,10 +274,12 @@ public class HeartbeatFlow {
     long remaining = node.remainingNanos(instance, now);
     if (remaining > 0) {
       long sentNanos = now;
+      Completion completion = node.completion();
       CompletableFuture<Boolean> heartbeat =
           node.heartbeatWork.issue(
-              "heartbeat of " + instance.nodeId, () -> node.store.heartbeat(instance.nodeId, node.clock.instant()));
-      inFlight.setOutValue(new Heartbeat(heartbeat, sentNanos));
+              "heartbeat of " + instance.nodeId,
+              node.timed(() -> node.store.heartbeat(instance.nodeId, node.clock.instant()), completion));
+      inFlight.setOutValue(new Heartbeat(heartbeat, sentNanos, heartbeatDue, sentNanos + remaining, completion));
       bus.register(heartbeat);
       return bus.next(NodeRuntime.nanos(Math.min(node.config.heartbeatInterval().toNanos(), remaining)));
     } else {
@@ -268,6 +299,7 @@ public class HeartbeatFlow {
       @EventBus FlowEventBus bus,
       @Out(out = Output.OPTIONAL) OutPrm<LossReason> lossReason,
       @InOut(out = Output.OPTIONAL) InOutPrm<Integer> heartbeatFailures,
+      @Out(out = Output.OPTIONAL) OutPrm<Long> heartbeatDue,
       @StepRef(note = "heartbeat updated the node: pause H; failed or withheld: retry sooner") Transition PAUSE,
       @StepRef(note = "attempt didn't complete within H, before the deadline: retry") Transition HEARTBEAT,
       @StepRef(note = "loss deadline passed, node deleted, or close requested: instance lost")
@@ -278,15 +310,19 @@ public class HeartbeatFlow {
         // The heartbeat updated the row: the deadline counts from when it was sent, unless the deadline it renews
         // has already passed, e.g. when this is handled late, after a freeze. Expiry is final
         if (node.renew(instance, inFlight.sentNanos())) {
+          node.heartbeatDecided(instance, inFlight, EphemraObserver.Heartbeat.Decision.SUCCEEDED, null);
           heartbeatFailures.setOutValue(0);
           return PAUSE;
         } else {
+          node.heartbeatDecided(
+              instance, inFlight, EphemraObserver.Heartbeat.Decision.SUCCEEDED_PROCESSED_LATE, null);
           lossReason.setOutValue(LossReason.ABANDON);
           return EPHEMERAL_NODE_LOST;
         }
       }
       if (error == null) {
         // The heartbeat matched no row with this instance's id: voting nodes deleted it, or someone else did
+        node.heartbeatDecided(instance, inFlight, EphemraObserver.Heartbeat.Decision.NOT_FOUND, null);
         if (node.remainingNanos(instance) > 0) {
           node.report(
               new Anomaly(
@@ -300,14 +336,25 @@ public class HeartbeatFlow {
       }
       // The heartbeat failed, or was withheld. Not lost yet: the local loss deadline decides. A fast failure,
       // e.g. a refused connection, is retried well before H, so a short outage needn't cost the instance (EPH-24)
+      if (error instanceof WithheldException withheld) {
+        // Never sent: not an attempt
+        node.heartbeatWithheld(instance, withheld.outstanding);
+      } else {
+        node.heartbeatDecided(instance, inFlight, EphemraObserver.Heartbeat.Decision.FAILED, error);
+      }
       heartbeatFailures.setOutValue(heartbeatFailures.getInValue() + 1);
       node.warn("heartbeat of " + instance.nodeId + " failed; retrying", error);
       return PAUSE;
     }
     if (fired.isEmpty()) {
-      // The attempt didn't complete in time: abandon it, so its late completion can't end a later wait
+      // The attempt didn't complete in time: abandon it, so its late completion can't end a later wait. None was
+      // sent if the deadline had passed before HEARTBEAT ran: then there's no attempt to report
       NodeRuntime.abandon(bus, node.heartbeatWork, inFlight.future());
-      if (node.remainingNanos(instance) > 0) {
+      node.heartbeatDecided(instance, inFlight, EphemraObserver.Heartbeat.Decision.ABANDONED, null);
+      long now = node.nanoTime();
+      if (node.remainingNanos(instance, now) > 0) {
+        // The retry is due at once
+        heartbeatDue.setOutValue(now);
         // Only this attempt timed out: retry, likely on another connection
         node.warn(
             "heartbeat of " + instance.nodeId + " didn't complete within " + node.config.heartbeatInterval()
@@ -321,6 +368,7 @@ public class HeartbeatFlow {
       }
     }
     NodeRuntime.abandon(bus, node.heartbeatWork, inFlight.future());
+    node.heartbeatDecided(instance, inFlight, EphemraObserver.Heartbeat.Decision.CLOSED, null);
     return onCloseWithInstance(node, fired.get(), lossReason, EPHEMERAL_NODE_LOST);
   }
 

@@ -23,15 +23,15 @@ final class AbandonedWork {
 
   /**
    * Issues the operation, unless {@code limit} abandoned operations are still outstanding; then returns a future
-   * failed with a {@link RejectedExecutionException}, without issuing it.
+   * failed with a {@link WithheldException}, a {@link RejectedExecutionException}, without issuing it.
    */
   <T> CompletableFuture<T> issue(String what, Supplier<CompletableFuture<T>> operation) {
     int stillRunning = outstanding.get();
     if (stillRunning >= limit) {
       withheld.incrementAndGet();
       return CompletableFuture.failedFuture(
-          new RejectedExecutionException(
-              what + " not sent: " + stillRunning + " abandoned database operations still outstanding"));
+          new WithheldException(
+              what + " not sent: " + stillRunning + " abandoned database operations still outstanding", stillRunning));
     }
     return operation.get();
   }

@@ -17,6 +17,7 @@ import com.flower.anno.params.transit.Terminal;
 import com.flower.conf.OutPrm;
 import com.flower.conf.ReturnValueOrException;
 import com.flower.conf.Transition;
+import com.flower.ephemra.EphemraObserver;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.NodeMark;
 import com.flower.ephemra.store.DeleteRequest;
@@ -83,7 +84,6 @@ public class ExpirySweepFlow {
       @In NodeRuntime node,
       @EventBus FlowEventBus bus,
       @Out OutPrm<CompletableFuture<EphemeralNodeInstance>> awaited) {
-    node.sweepTicks.tickAborted();
     CompletableFuture<EphemeralNodeInstance> established = node.establishedInstance();
     awaited.setOutValue(established);
     bus.register(established);
@@ -121,7 +121,7 @@ public class ExpirySweepFlow {
   @StepFunction(transit = "AFTER_WAIT", note = "Wait T; wake early if the node is lost, or on close")
   static CompletableFuture<Optional<CompletableFuture<?>>> WAIT(
       @In NodeRuntime node, @EventBus FlowEventBus bus) {
-    node.sweepTicks.tickEnded(node.nanoTime());
+    node.sweepTick(node.sweepTicks.tickEnded(node.nanoTime(), node.observing()));
     return bus.next(node.config.tickInterval());
   }
 
@@ -146,9 +146,10 @@ public class ExpirySweepFlow {
       note = "Read nodes and all marks in one query, at most sweepTimeout; then Mark and Check")
   static CompletableFuture<Optional<CompletableFuture<?>>> READ(
       @In NodeRuntime node,
+      @In EphemeralNodeInstance voter,
       @EventBus FlowEventBus bus,
       @Out OutPrm<CompletableFuture<EphemeralNodesSnapshot>> reading) {
-    node.sweepTicks.tickStarted();
+    node.sweepTicks.tickStarted(voter.nodeId, node.observedNanoTime());
     CompletableFuture<EphemeralNodesSnapshot> read =
         node.sweepReads.issue("tick read", node.store::readEphemeralNodesSnapshot);
     reading.setOutValue(read);
@@ -178,7 +179,7 @@ public class ExpirySweepFlow {
         node.sweepTicks.snapshotRead(node.nanoTime(), votesAs(node, voter));
         node.seenConfigs(reading.getNow(null).records());
       } else {
-        node.sweepTicks.readFailed();
+        node.sweepTicks.readFailed(node.observedNanoTime(), !(error instanceof WithheldException));
       }
       if (error == null && votesAs(node, voter)) {
         EphemeralNodesSnapshot snapshot = reading.getNow(null);
@@ -196,7 +197,7 @@ public class ExpirySweepFlow {
     if (fired.isEmpty()) {
       // The next read must wait for this one to settle, even after we abandon the wait.
       NodeRuntime.abandon(bus, node.sweepReads, reading);
-      node.sweepTicks.readFailed();
+      node.sweepTicks.readFailed(node.observedNanoTime(), true);
       node.warn("tick read didn't complete within " + node.config.sweepTimeout(), null);
       return WAIT;
     }
@@ -257,7 +258,12 @@ public class ExpirySweepFlow {
         node.sweepTicks.markFailed();
         node.warn("marking " + marking + " failed", error);
       } else {
-        node.sweepTicks.marked(markWrite.getNow(false));
+        boolean written = markWrite.getNow(false);
+        node.sweepTicks.marked(written);
+        if (written) {
+          node.membershipChange(
+              voter, marking, observedNodes.ownerOf(marking), EphemraObserver.MembershipChange.Kind.MARKED);
+        }
       }
       if (error instanceof RejectedExecutionException) {
         // Too many abandoned operations are still running: the next tick goes on
@@ -334,6 +340,8 @@ public class ExpirySweepFlow {
         node.sweepTicks.deleteFailed();
       }
       if (error == null && nodeDelete.getNow(false)) {
+        node.membershipChange(
+            voter, deleting, observedNodes.ownerOf(deleting), EphemraObserver.MembershipChange.Kind.DELETED_BY_ME);
         observedNodes.deleted(deleting);
         NodeRuntime.LOGGER.info("Ephemra: deleted node " + deleting);
       }
@@ -404,7 +412,9 @@ public class ExpirySweepFlow {
     return stillVoting;
   }
 
+  /** Stops voting: to wait for a new instance, or to end. A tick that was running is reported, not completed. */
   private static Transition stopVoting(NodeRuntime node, Transition next) {
+    node.sweepTick(node.sweepTicks.tickAborted(node.observing()));
     node.votingNow(false);
     return next;
   }

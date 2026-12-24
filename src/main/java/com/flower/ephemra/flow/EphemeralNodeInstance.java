@@ -20,6 +20,8 @@ final class EphemeralNodeInstance {
   @Nullable CompletableFuture<Void> wrapUp;
   /** Its loss hook's transaction once it's lost, if one was started. */
   @Nullable volatile CompletableFuture<Void> lossHookTransaction;
+  /** When its insert completed: recorded only for an observer. */
+  final Completion insertCompletion;
 
   /** Monotonic send time of the last heartbeat (or insert) that succeeded. */
   private long lastSuccessSentNanos;
@@ -27,12 +29,22 @@ final class EphemeralNodeInstance {
   private boolean expired;
 
   EphemeralNodeInstance(String nodeId) {
+    this(nodeId, Completion.UNOBSERVED);
+  }
+
+  EphemeralNodeInstance(String nodeId, Completion insertCompletion) {
     this.nodeId = nodeId;
+    this.insertCompletion = insertCompletion;
   }
 
   /** Starts the validity, from when the insert was sent. */
   synchronized void start(long sentNanos) {
     lastSuccessSentNanos = sentNanos;
+  }
+
+  /** Monotonic send time of the last heartbeat (or insert) that succeeded. */
+  synchronized long lastSuccessSentNanos() {
+    return lastSuccessSentNanos;
   }
 
   /** Time left at {@code now} to the loss deadline; zero once it has passed, ever after. */

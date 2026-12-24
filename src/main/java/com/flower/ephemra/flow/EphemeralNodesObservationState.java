@@ -2,6 +2,7 @@ package com.flower.ephemra.flow;
 
 import com.flower.ephemra.Anomaly;
 import com.flower.ephemra.EphemraConfig;
+import com.flower.ephemra.EphemraObserver;
 import com.flower.ephemra.NodePolicy;
 import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.DeleteRequest;
@@ -73,6 +74,7 @@ final class EphemeralNodesObservationState {
 
   /** A node's version, when this voter first saw it, and how many of its reads have seen it since. */
   private static final class ObservedEphemeralNodeState {
+    final String ownerEntityId;
     final long version;
     final long sinceNanos;
     /** {@code X}: see {@link #thresholdNanos}. */
@@ -81,7 +83,9 @@ final class EphemeralNodesObservationState {
     final long minReads;
     long reads = 1;
 
-    ObservedEphemeralNodeState(long version, long sinceNanos, long thresholdNanos, long tickNanos) {
+    ObservedEphemeralNodeState(
+        String ownerEntityId, long version, long sinceNanos, long thresholdNanos, long tickNanos) {
+      this.ownerEntityId = ownerEntityId;
       this.version = version;
       this.sinceNanos = sinceNanos;
       this.thresholdNanos = thresholdNanos;
@@ -138,6 +142,12 @@ final class EphemeralNodesObservationState {
     observed.remove(nodeId);
   }
 
+  /** The owner entity of a node in this voter's view; empty if it isn't. */
+  String ownerOf(String nodeId) {
+    ObservedEphemeralNodeState seen = observed.get(nodeId);
+    return seen == null ? "" : seen.ownerEntityId;
+  }
+
   /** Mark and Check: updates the stall map, reports anomalies, and plans the tick's writes. */
   TickPlan process(
       NodeRuntime env, EphemeralNodeInstance voter, List<EphemeralNodeRecord> nodes, List<NodeMark> marks) {
@@ -148,6 +158,14 @@ final class EphemeralNodesObservationState {
     Map<String, EphemeralNodeRecord> recordsById = new LinkedHashMap<>();
     for (EphemeralNodeRecord node : nodes) {
       recordsById.put(node.nodeId(), node);
+    }
+    if (env.observing()) {
+      for (Map.Entry<String, ObservedEphemeralNodeState> gone : observed.entrySet()) {
+        if (!recordsById.containsKey(gone.getKey())) {
+          env.membershipChange(
+              voter, gone.getKey(), gone.getValue().ownerEntityId, EphemraObserver.MembershipChange.Kind.DISAPPEARED);
+        }
+      }
     }
     observed.keySet().retainAll(recordsById.keySet());
     reported.keySet().retainAll(recordsById.keySet());
@@ -161,10 +179,15 @@ final class EphemeralNodesObservationState {
         continue;
       }
       ObservedEphemeralNodeState seen = observed.get(node.nodeId());
+      if (seen == null) {
+        env.membershipChange(
+            voter, node.nodeId(), node.ownerEntityId(), EphemraObserver.MembershipChange.Kind.APPEARED);
+      }
       if (seen == null || seen.version != node.heartbeatVersion()) {
         observed.put(
             node.nodeId(),
             new ObservedEphemeralNodeState(
+                node.ownerEntityId(),
                 node.heartbeatVersion(),
                 now,
                 thresholdNanos(env.config, node.policy()),
@@ -197,6 +220,10 @@ final class EphemeralNodesObservationState {
       }
     }
     checkSelf(env, voter, recordsById, marksByNode);
+
+    if (env.observing()) {
+      observedStalls(env, nodes.size(), now);
+    }
 
     Set<String> liveVoters = liveVoters(self, nodes, now);
     env.liveVoters(liveVoters);
@@ -317,6 +344,24 @@ final class EphemeralNodesObservationState {
             mark.markerNodeId() + "/v" + mark.observedVersion());
       }
     }
+  }
+
+  /**
+   * Reports the tick's early stall figures: the nodes whose version looked unchanged for longer than {@code H + T},
+   * the most a healthy node's can, and the longest any did. See {@link EphemraObserver.SweepTick}.
+   */
+  private void observedStalls(NodeRuntime env, int liveNodes, long now) {
+    long healthy = env.config.heartbeatInterval().plus(env.config.tickInterval()).toNanos();
+    int stalled = 0;
+    long longest = 0;
+    for (ObservedEphemeralNodeState seen : observed.values()) {
+      long unchanged = now - seen.sinceNanos;
+      if (unchanged > healthy) {
+        stalled++;
+      }
+      longest = Math.max(longest, unchanged);
+    }
+    env.sweepTicks.observed(liveNodes, stalled, longest);
   }
 
   /** This voter plus every other voting node that isn't stalled in this voter's view. */

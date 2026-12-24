@@ -20,9 +20,9 @@ public class SweepTicksTest {
         new Thread(
             () -> {
               long now = clock.addAndGet(100);
-              ticks.tickStarted();
+              ticks.tickStarted("v", now);
               ticks.snapshotRead(now, true);
-              ticks.tickEnded(now);
+              ticks.tickEnded(now, false);
             });
 
     SweepHealth health =

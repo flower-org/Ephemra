@@ -124,6 +124,8 @@ public class EphemraSimulationTest {
     final ConnectivityStore<InMemoryEphemraStore.Tx> connection;
     final Duration clockSkew;
     final EphemraConfig config;
+    /** The observer of the nodes started from now on. */
+    EphemraObserver observer = EphemraObserver.NONE;
 
     SimProcess(String entityId) {
       this(entityId, Duration.ZERO, CONFIG);
@@ -150,7 +152,8 @@ public class EphemraSimulationTest {
               .nanoTime(sim::nanoTime)
               .storeInsertHook((tx, node) -> storeInsertHook.onInsert(tx, node))
               .storeDeleteHook((tx, node) -> storeDeleteHook.onDelete(tx, node))
-              .onAnomaly(anomalies::add);
+              .onAnomaly(anomalies::add)
+              .observer(observer);
       StoreLossHook<InMemoryEphemraStore.Tx> loss = storeLossHook;
       if (loss != null) {
         builder.storeLossHook(loss);
@@ -2010,5 +2013,355 @@ public class EphemraSimulationTest {
     assertTrue(recorder.events.isEmpty());
     assertTrue(voter.established().isCompletedExceptionally());
     assertEquals(0, a.scheduler.pendingTasks());
+  }
+  // ---------------------------------------------------------------- the observer
+
+  private static final Duration S1 = Duration.ofSeconds(1);
+  private static final Duration S2 = Duration.ofSeconds(2);
+  private static final Duration S3 = Duration.ofSeconds(3);
+
+  private SimProcess observed(String entityId, EphemraObserver observer) {
+    SimProcess process = new SimProcess(entityId);
+    process.observer = observer;
+    return process;
+  }
+
+  private static EphemraObserver.Heartbeat heartbeat(
+      String nodeId,
+      EphemraObserver.Heartbeat.Decision decision,
+      Duration validityAtSend,
+      Duration validityAtDecision,
+      Duration latency) {
+    return new EphemraObserver.Heartbeat(
+        nodeId, decision, Duration.ZERO, validityAtSend, validityAtDecision, latency, null);
+  }
+
+  /**
+   * Established at 0 s, so valid until 4 s; heartbeats due and sent at 1 s, 2 s and 3 s, each completing at once:
+   * each had 3 s left, at send and at the decision.
+   */
+  @Test
+  void theObserverSeesTheEstablishmentAndEachHeartbeatWithItsTiming() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    NodeRuntime node = observed("B", observer).node(new Recorder());
+    String id = node.currentNodeId();
+
+    advanceSeconds(3.5);
+
+    EphemraObserver.Heartbeat succeeded =
+        heartbeat(id, EphemraObserver.Heartbeat.Decision.SUCCEEDED, S3, S3, Duration.ZERO);
+    assertEquals(
+        List.of(
+            "established " + id,
+            new EphemraObserver.EstablishAttempt(
+                id, EphemraObserver.EstablishAttempt.Outcome.ESTABLISHED, Duration.ZERO, null),
+            succeeded,
+            succeeded,
+            succeeded),
+        observer.events());
+  }
+
+  /**
+   * The heartbeat sent at 3 s hangs: abandoned at 4 s, with 2 s left of the deadline that stood at send (6 s), and
+   * retried at once, succeeding. Its operation ends only when the idle timeout closes its connection, at 7 s: after
+   * that deadline, reported once.
+   */
+  @Test
+  void anAbandonedHeartbeatIsReportedThenItsCompletionOnce() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess b = observed("B", observer);
+    NodeRuntime node = b.node(new Recorder());
+    String id = node.currentNodeId();
+    advanceSeconds(2.2);
+    observer.clear();
+
+    b.connection.heartbeatsToHang.set(1);
+    advanceSeconds(1.9);
+    assertEquals(
+        List.of(
+            heartbeat(id, EphemraObserver.Heartbeat.Decision.ABANDONED, S3, S2, S1),
+            heartbeat(id, EphemraObserver.Heartbeat.Decision.SUCCEEDED, S2, S2, Duration.ZERO)),
+        observer.events());
+
+    advanceSeconds(2.9);
+    b.connection.closeIdleConnections();
+    List<EphemraObserver.AbandonedHeartbeatCompleted> completed =
+        observer.of(EphemraObserver.AbandonedHeartbeatCompleted.class);
+    assertEquals(1, completed.size(), completed.toString());
+    EphemraObserver.AbandonedHeartbeatCompleted done = completed.get(0);
+    assertEquals(id, done.nodeId());
+    assertFalse(done.succeeded());
+    assertTrue(done.completedAfterDeadline(), "completed at 7 s, past the 6 s deadline that stood at send");
+    assertEquals(Duration.ofSeconds(4), done.sinceSent());
+    assertEquals("connection idle timeout", done.failure().getMessage());
+    advanceSeconds(5);
+    assertEquals(1, observer.of(EphemraObserver.AbandonedHeartbeatCompleted.class).size(), "once");
+    assertEquals(id, node.currentNodeId());
+  }
+
+  /**
+   * Every heartbeat hangs from 3 s: the ones sent at 3 s and 4 s are abandoned; with 2 outstanding the next are
+   * withheld, which aren't attempts; the instance is lost at its deadline, 6 s, 4 s after the last success was sent;
+   * and attempts to establish a new one are withheld too.
+   */
+  @Test
+  void withheldHeartbeatsArentAttemptsAndTheLossSaysHowLongSinceTheLastSuccess() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess b = observed("B", observer);
+    NodeRuntime node = b.node(new Recorder());
+    String id = node.currentNodeId();
+    advanceSeconds(2.2);
+    observer.clear();
+    int sent = b.connection.heartbeatsSent.get();
+
+    b.connection.heartbeatsToHang.set(1000);
+    advanceSeconds(8);
+
+    assertEquals(
+        List.of(
+            heartbeat(id, EphemraObserver.Heartbeat.Decision.ABANDONED, S3, S2, S1),
+            heartbeat(id, EphemraObserver.Heartbeat.Decision.ABANDONED, S2, S1, S1)),
+        observer.of(EphemraObserver.Heartbeat.class));
+    assertEquals(b.connection.heartbeatsSent.get() - sent, observer.of(EphemraObserver.Heartbeat.class).size());
+    List<EphemraObserver.HeartbeatWithheld> withheld = observer.of(EphemraObserver.HeartbeatWithheld.class);
+    assertFalse(withheld.isEmpty());
+    withheld.forEach(event -> assertEquals(new EphemraObserver.HeartbeatWithheld(id, 2), event));
+    assertEquals(
+        List.of(new EphemraObserver.Lost(id, LossReason.ABANDON, Duration.ofSeconds(4))),
+        observer.of(EphemraObserver.Lost.class));
+    List<EphemraObserver.EstablishAttempt> attempts = observer.of(EphemraObserver.EstablishAttempt.class);
+    assertFalse(attempts.isEmpty());
+    for (EphemraObserver.EstablishAttempt attempt : attempts) {
+      assertEquals(EphemraObserver.EstablishAttempt.Outcome.WITHHELD, attempt.outcome(), attempt.toString());
+      assertEquals(Duration.ZERO, attempt.latency());
+    }
+    assertEquals(attempts.size(), node.abandonedHeartbeatOperations().withheld() - withheld.size());
+  }
+
+  /** A heartbeat matching no row: NOT_FOUND, then the loss, 1 s after the last success, and the anomaly. */
+  @Test
+  void aHeartbeatThatFindsItsNodeDeletedIsNotFound() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    NodeRuntime node = observed("B", observer).node(new Recorder());
+    String id = node.currentNodeId();
+    advanceSeconds(2.2);
+    observer.clear();
+
+    store.forceDelete(id);
+    advanceSeconds(1);
+
+    List<Object> events = observer.events();
+    assertEquals(heartbeat(id, EphemraObserver.Heartbeat.Decision.NOT_FOUND, S3, S3, Duration.ZERO), events.get(0));
+    assertInstanceOf(Anomaly.class, events.get(1));
+    assertEquals(Anomaly.Type.EXPIRED_WHILE_HEALTHY, ((Anomaly) events.get(1)).type());
+    assertEquals(new EphemraObserver.Lost(id, LossReason.RECORD_NOT_FOUND, S1), events.get(2));
+  }
+
+  /**
+   * The heartbeat sent at 3 s is held, the process freezes, and the heartbeat completes only at 6.2 s, past the
+   * deadline that stood when it was sent, 6 s: it doesn't renew the instance, and its latency, longer than its
+   * validity at send, says it completed late.
+   */
+  @Test
+  void aHeartbeatHandledAfterAPauseIsProcessedLate() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = observed("A", observer);
+    NodeRuntime node = a.node(new Recorder());
+    String id = node.currentNodeId();
+    advanceSeconds(2.5);
+    observer.clear();
+
+    a.connection.holdHeartbeats = true;
+    advanceSeconds(1);
+    a.crash();
+    advanceSeconds(2.7);
+    a.connection.holdHeartbeats = false;
+    a.connection.releaseHeld();
+    a.resume();
+
+    List<EphemraObserver.Heartbeat> heartbeats = observer.of(EphemraObserver.Heartbeat.class);
+    assertEquals(1, heartbeats.size(), heartbeats.toString());
+    EphemraObserver.Heartbeat late = heartbeats.get(0);
+    assertEquals(EphemraObserver.Heartbeat.Decision.SUCCEEDED_PROCESSED_LATE, late.decision());
+    assertEquals(S3, late.validityAtSend());
+    assertEquals(Duration.ofMillis(-200), late.validityAtDecision());
+    assertEquals(Duration.ofMillis(3200), late.latency());
+    assertEquals(
+        new EphemraObserver.Lost(id, LossReason.ABANDON, Duration.ofMillis(4200)),
+        observer.of(EphemraObserver.Lost.class).get(0));
+  }
+
+  /** Closed at 0.8 s: the instance is lost, and no new one is attempted, nor reported. */
+  @Test
+  void closingAfterTheWrapUpIsNoAttemptToEstablish() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    NodeRuntime node = observed("B", observer).node(new Recorder());
+    String id = node.currentNodeId();
+    advanceSeconds(0.8);
+
+    CompletableFuture<Void> closed = node.close();
+    advanceSeconds(1);
+
+    assertTrue(closed.isDone());
+    assertEquals(
+        List.of(
+            "established " + id,
+            new EphemraObserver.EstablishAttempt(
+                id, EphemraObserver.EstablishAttempt.Outcome.ESTABLISHED, Duration.ZERO, null),
+            new EphemraObserver.Lost(id, LossReason.CLOSED, Duration.ofMillis(800))),
+        observer.events());
+  }
+
+  /** The first tick's snapshot read hangs, and the node is closed at 0.8 s: the tick is reported, not completed. */
+  @Test
+  void aTickCutShortByCloseIsReported() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess b = observed("B", observer);
+    b.connection.readsToHang.set(1);
+    NodeRuntime voter = b.voter();
+    String id = voter.currentNodeId();
+    advanceSeconds(0.8);
+    assertEquals(1, b.connection.readsSent.get(), "the first tick's read, hanging");
+
+    CompletableFuture<Void> closed = voter.close();
+    advanceSeconds(1);
+
+    assertTrue(closed.isDone());
+    List<EphemraObserver.SweepTick> ticks = observer.of(EphemraObserver.SweepTick.class);
+    assertEquals(1, ticks.size(), ticks.toString());
+    assertEquals(id, ticks.get(0).voterNodeId());
+    assertFalse(ticks.get(0).completed());
+    assertEquals(Duration.ZERO, ticks.get(0).snapshotLatency());
+  }
+
+  /** An insert that fails is a FAILED attempt, with its failure; the next one establishes the node. */
+  @Test
+  void eachAttemptToEstablishIsReported() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess b = observed("B", observer);
+    b.connection.connected = false;
+    NodeRuntime node = b.node(new Recorder());
+    b.connection.connected = true;
+    advanceSeconds(2);
+
+    List<EphemraObserver.EstablishAttempt> attempts = observer.of(EphemraObserver.EstablishAttempt.class);
+    assertEquals(2, attempts.size(), attempts.toString());
+    assertEquals(EphemraObserver.EstablishAttempt.Outcome.FAILED, attempts.get(0).outcome());
+    assertEquals("database unreachable", attempts.get(0).failure().getMessage());
+    assertEquals(
+        new EphemraObserver.EstablishAttempt(
+            node.currentNodeId(), EphemraObserver.EstablishAttempt.Outcome.ESTABLISHED, Duration.ZERO, null),
+        attempts.get(1));
+    assertNotEquals(attempts.get(0).nodeId(), attempts.get(1).nodeId(), "each attempt has a new id");
+  }
+
+  /**
+   * C crashes: A's and B's voters see its nodes' versions stall, mark them, and one of them deletes each, the other
+   * seeing it disappear. Every tick completes.
+   */
+  @Test
+  void votersReportTheirTicksAndTheMembershipChangesTheySee() {
+    RecordingEphemraObserver aObserved = new RecordingEphemraObserver();
+    RecordingEphemraObserver bObserved = new RecordingEphemraObserver();
+    String aVoter = observed("A", aObserved).voter().currentNodeId();
+    String bVoter = observed("B", bObserved).voter().currentNodeId();
+    SimProcess c = new SimProcess("C");
+    String cVoter = c.voter().currentNodeId();
+    String cNode = c.node();
+
+    advanceSeconds(3);
+    c.crash();
+    advanceSeconds(8);
+    assertEquals("DELETED", store.status(cNode));
+    assertEquals("DELETED", store.status(cVoter));
+
+    List<EphemraObserver.MembershipChange> changes = new ArrayList<>();
+    for (RecordingEphemraObserver observer : List.of(aObserved, bObserved)) {
+      changes.addAll(observer.of(EphemraObserver.MembershipChange.class));
+    }
+    for (String cId : List.of(cVoter, cNode)) {
+      assertEquals(
+          2, count(changes, cId, EphemraObserver.MembershipChange.Kind.APPEARED), "each voter saw it appear");
+      assertEquals(2, count(changes, cId, EphemraObserver.MembershipChange.Kind.MARKED), "each voter marked it");
+      assertEquals(1, count(changes, cId, EphemraObserver.MembershipChange.Kind.DELETED_BY_ME), "one deleted it");
+      assertEquals(1, count(changes, cId, EphemraObserver.MembershipChange.Kind.DISAPPEARED), "the other saw it go");
+    }
+    changes.stream()
+        .filter(change -> change.nodeId().equals(cNode))
+        .forEach(change -> assertEquals("C", change.ownerEntityId()));
+    assertTrue(
+        aObserved.of(EphemraObserver.MembershipChange.class).stream()
+            .allMatch(change -> change.voterNodeId().equals(aVoter)));
+
+    List<EphemraObserver.SweepTick> ticks = new ArrayList<>(aObserved.of(EphemraObserver.SweepTick.class));
+    ticks.addAll(bObserved.of(EphemraObserver.SweepTick.class));
+    assertTrue(ticks.stream().allMatch(EphemraObserver.SweepTick::completed), ticks.toString());
+    assertTrue(
+        ticks.stream().allMatch(tick -> tick.voterNodeId().equals(aVoter) || tick.voterNodeId().equals(bVoter)));
+    assertEquals(4, ticks.stream().mapToInt(EphemraObserver.SweepTick::marksWritten).sum());
+    assertEquals(2, ticks.stream().mapToInt(EphemraObserver.SweepTick::deletes).sum());
+    // The early warning: C's two nodes stalled past H + T, long before either qualified for a mark
+    EphemraObserver.SweepTick firstStalled =
+        ticks.stream().filter(tick -> tick.stalledNodes() == 2).findFirst().orElseThrow();
+    assertEquals(0, firstStalled.marksWritten(), "warned before marking");
+    assertTrue(firstStalled.longestStall().compareTo(Duration.ofMillis(1500)) > 0, firstStalled.toString());
+    assertEquals(4, firstStalled.liveNodes(), "the three voters and C's node");
+  }
+
+  private static long count(
+      List<EphemraObserver.MembershipChange> changes, String nodeId, EphemraObserver.MembershipChange.Kind kind) {
+    return changes.stream().filter(change -> change.nodeId().equals(nodeId) && change.kind() == kind).count();
+  }
+
+  /** An observer that throws from every method changes nothing: the crash scenario goes as without one. */
+  @Test
+  void anObserverThatThrowsChangesNothing() {
+    EphemraObserver throwing =
+        new EphemraObserver() {
+          @Override
+          public void onEstablished(String nodeId) {
+            throw new IllegalStateException("observer");
+          }
+
+          @Override
+          public void onEstablishAttempt(EstablishAttempt event) {
+            throw new IllegalStateException("observer");
+          }
+
+          @Override
+          public void onHeartbeat(Heartbeat event) {
+            throw new IllegalStateException("observer");
+          }
+
+          @Override
+          public void onSweepTick(SweepTick event) {
+            throw new IllegalStateException("observer");
+          }
+
+          @Override
+          public void onMembershipChange(MembershipChange event) {
+            throw new IllegalStateException("observer");
+          }
+
+          @Override
+          public void onLost(Lost event) {
+            throw new IllegalStateException("observer");
+          }
+        };
+    Recorder aRecorder = new Recorder();
+    NodeRuntime va = observed("A", throwing).voter(aRecorder);
+    NodeRuntime vb = observed("B", throwing).voter();
+    SimProcess c = new SimProcess("C");
+    String cNode = c.node();
+
+    advanceSeconds(3);
+    c.crash();
+    advanceSeconds(8);
+
+    assertEquals("DELETED", store.status(cNode));
+    assertEquals(ids(va, vb), va.lastLiveVoters());
+    assertEquals(1, aRecorder.established.size());
+    assertTrue(aRecorder.nodeFailures.isEmpty(), aRecorder.nodeFailures.toString());
+    assertTrue(va.sweepHealth().consecutiveFailedTicks() == 0);
   }
 }

@@ -512,6 +512,30 @@ Alert on sustained loss of voting capacity: e.g. when a voting node's `sinceLast
 `N`, or when fewer than `Q` of the voting nodes complete ticks. A single failed tick is normal; the next one
 retries.
 
+## Observers
+
+`SweepHealth` and the `AbandonedOperations` counts are polled state, for gauges. For counters and histograms, a
+node reports events to an `EphemraObserver`, set with `NodeBuilder.observer(...)`:
+
+| Event | When |
+|-------|------|
+| `onEstablishAttempt` | Each attempt to establish an instance: established, failed, withheld, timed out, processed late, or closed first |
+| `onEstablished`, `onLost` | An instance's lifecycle, in that order; the loss says how long since the last successful heartbeat was sent |
+| `onHeartbeat` | Each heartbeat attempt's decision, with its scheduling delay, its latency, and the time left before the local loss deadline that stood when it was sent, at send and at the decision |
+| `onAbandonedHeartbeatCompleted` | How an abandoned heartbeat's query finally ended, and whether that was past the deadline |
+| `onHeartbeatWithheld` | A heartbeat not sent: too many abandoned ones outstanding. Not an attempt |
+| `onSweepTick` | Each tick of a voter, completed or cut short by a loss or close, with its snapshot latency, its marks and deletes, and its earliest warning: the nodes whose version it has seen unchanged for longer than `H + T` |
+| `onMembershipChange` | What a voter saw happen to other nodes: appeared, marked, deleted by it, disappeared |
+| `onAnomaly` | As `onAnomaly` reports them |
+
+Count heartbeat attempts from `onHeartbeat` alone. Observers are called synchronously and must be quick; one that
+throws is logged at most once a minute per method and changes nothing. Without one, the node builds no event.
+
+`MySqlEphemraStore` also takes an `EphemraStoreObserver`: each heartbeat, snapshot read and mark write, with the
+wait for a connection apart from the statement. It's what tells a pool short of connections from a slow database:
+a heartbeat whose checkout grows while its query stays fast is waiting for the pool. Its transactions (inserts,
+deletes, loss hooks) report to a `TransactionObserver` instead.
+
 ## Delete hooks
 
 When voting nodes delete a node they judged dead, Ephemra can run your logic. Typical cases are an entity status

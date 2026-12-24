@@ -6,6 +6,7 @@ import com.flower.ephemra.flow.HeartbeatFlow;
 import com.flower.ephemra.flow.NodeRuntime;
 import com.flower.ephemra.store.EphemraStore;
 import java.time.Clock;
+import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
@@ -95,6 +96,7 @@ public final class Ephemra {
     private StoreDeleteHook<TX> storeDeleteHook = StoreDeleteHook.none();
     @Nullable private StoreLossHook<TX> storeLossHook;
     private Consumer<Anomaly> anomalyListener = anomaly -> {};
+    private EphemraObserver observer = EphemraObserver.NONE;
     private Clock clock = Clock.systemUTC();
     private LongSupplier nanoTime = System::nanoTime;
     private DoubleSupplier jitter = () -> ThreadLocalRandom.current().nextDouble();
@@ -158,6 +160,15 @@ public final class Ephemra {
       return this;
     }
 
+    /**
+     * Told what each node built here does: its lifecycle, heartbeats, sweep ticks and membership changes, for metrics
+     * and diagnostics; see {@link EphemraObserver} for how it's called. {@link EphemraObserver#NONE} by default.
+     */
+    public NodeBuilder<TX> observer(EphemraObserver value) {
+      observer = Objects.requireNonNull(value, "observer");
+      return this;
+    }
+
     /** The reference time used for stored timestamps and anomaly checks. Defaults to UTC system time. */
     public NodeBuilder<TX> clock(Clock value) {
       clock = value;
@@ -194,7 +205,8 @@ public final class Ephemra {
               nanoTime,
               jitter,
               listener,
-              anomalyListener);
+              anomalyListener,
+              observer);
       node.trackFlow(
           "HeartbeatFlow", flower.getFlowExec(HeartbeatFlow.class).runFlow(new HeartbeatFlow(node)).getFuture());
       return node;

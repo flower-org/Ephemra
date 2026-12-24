@@ -9,6 +9,7 @@ import com.flower.ephemra.store.DeleteRequest;
 import com.flower.ephemra.store.EphemeralNodeRecord;
 import com.flower.ephemra.store.EphemeralNodesSnapshot;
 import com.flower.ephemra.store.EphemraStore;
+import com.flower.ephemra.mysql.EphemraStoreObserver.StoreStatement;
 import com.flower.ephemra.store.NodeMark;
 import com.flower.mysql.transactions.GuardedTransactions;
 import com.flower.mysql.transactions.HiddenRollbackException;
@@ -36,8 +37,10 @@ import java.util.Objects;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -148,6 +151,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   public static final String OP_LOSS_HOOK = "ephemra.lossHook";
 
   private final TransactionObserver observer;
+  private final EphemraStoreObserver storeObserver;
+  private static final long OBSERVER_LOG_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+  /** When a store observer's failure was last logged. */
+  private final AtomicLong observerFailureLogged =
+      new AtomicLong(System.nanoTime() - OBSERVER_LOG_INTERVAL_NANOS);
   private final Pool heartbeatPool;
   /** The expiry sweep, with delete hooks, and loss hooks. */
   private final Pool sweepPool;
@@ -194,7 +202,20 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
    * labelled with an {@code OP_} constant.
    */
   public MySqlEphemraStore(Pool heartbeatPool, Pool sweepPool, MySqlTables tables, TransactionObserver observer) {
-    this(heartbeatPool, sweepPool, tables, PhysicalConnections::close, failure -> {}, observer);
+    this(heartbeatPool, sweepPool, tables, observer, EphemraStoreObserver.NONE);
+  }
+
+  /**
+   * As {@link #MySqlEphemraStore(Pool, Pool, MySqlTables, TransactionObserver)}, also reporting each heartbeat,
+   * snapshot read and mark write, with its checkout, to {@code storeObserver}.
+   */
+  public MySqlEphemraStore(
+      Pool heartbeatPool,
+      Pool sweepPool,
+      MySqlTables tables,
+      TransactionObserver observer,
+      EphemraStoreObserver storeObserver) {
+    this(heartbeatPool, sweepPool, tables, PhysicalConnections::close, failure -> {}, observer, storeObserver);
   }
 
   /** For tests: {@code closeConnection} stands in for closing the physical connection, e.g. to keep it open. */
@@ -216,7 +237,14 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
       MySqlTables tables,
       Function<SqlConnection, Future<Void>> closeConnection,
       Consumer<Throwable> deleteFailures) {
-    this(heartbeatPool, sweepPool, tables, closeConnection, deleteFailures, TransactionObserver.NONE);
+    this(
+        heartbeatPool,
+        sweepPool,
+        tables,
+        closeConnection,
+        deleteFailures,
+        TransactionObserver.NONE,
+        EphemraStoreObserver.NONE);
   }
 
   private MySqlEphemraStore(
@@ -225,8 +253,10 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
       MySqlTables tables,
       Function<SqlConnection, Future<Void>> closeConnection,
       Consumer<Throwable> deleteFailures,
-      TransactionObserver observer) {
+      TransactionObserver observer,
+      EphemraStoreObserver storeObserver) {
     this.observer = Objects.requireNonNull(observer, "observer");
+    this.storeObserver = Objects.requireNonNull(storeObserver, "storeObserver");
     this.closeConnection = closeConnection;
     this.deleteFailures = deleteFailures;
     this.heartbeatPool = heartbeatPool;
@@ -284,8 +314,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<Boolean> heartbeatVertx(String nodeId, Instant now) {
-    return heartbeatPool.preparedQuery(heartbeatSql)
-        .execute(Tuple.of(toDb(now), nodeId))
+    return statement(
+            StoreStatement.Operation.HEARTBEAT,
+            heartbeatPool,
+            StoreStatement.PoolRole.HEARTBEAT,
+            connection -> connection.preparedQuery(heartbeatSql).execute(Tuple.of(toDb(now), nodeId)))
         .map(rows -> rows.rowCount() == 1);
   }
 
@@ -295,8 +328,11 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<EphemeralNodesSnapshot> readEphemeralNodesSnapshotVertx() {
-    return sweepPool.query(readEphemeralNodesSnapshotSql)
-        .execute()
+    return statement(
+            StoreStatement.Operation.SNAPSHOT,
+            sweepPool,
+            StoreStatement.PoolRole.SWEEP,
+            connection -> connection.query(readEphemeralNodesSnapshotSql).execute())
         .map(
             rows -> {
               // A record comes once per mark on it, or once with no mark
@@ -338,14 +374,20 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
   }
 
   private Future<Boolean> upsertMarkVertx(NodeMark mark) {
-    return sweepPool.preparedQuery(upsertMarkSql)
-        .execute(
-            Tuple.of(
-                mark.markedNodeId(),
-                mark.markerNodeId(),
-                mark.observedVersion(),
-                mark.elapsedMs(),
-                toDb(mark.markedAt())))
+    return statement(
+            StoreStatement.Operation.MARK,
+            sweepPool,
+            StoreStatement.PoolRole.SWEEP,
+            connection ->
+                connection
+                    .preparedQuery(upsertMarkSql)
+                    .execute(
+                        Tuple.of(
+                            mark.markedNodeId(),
+                            mark.markerNodeId(),
+                            mark.observedVersion(),
+                            mark.elapsedMs(),
+                            toDb(mark.markedAt()))))
         .map(true)
         // A node deleted meanwhile, marked or marker, fails the foreign key: its marks are gone with it
         .recover(err -> isConflict(err) || isNodeGone(err) ? Future.succeededFuture(false) : Future.failedFuture(err));
@@ -476,6 +518,94 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
         observer,
         connection -> runHook(connection, hookTimeout, () -> hook.onLost(connection, node)),
         closeConnection);
+  }
+
+  /**
+   * Runs one statement on a connection checked out of {@code pool} explicitly, and given back once it's done: what
+   * {@code pool.preparedQuery(...)} does, with the checkout measurable. Reports it to the store observer, if any,
+   * before its caller is told.
+   */
+  private <T> Future<T> statement(
+      StoreStatement.Operation operation,
+      Pool pool,
+      StoreStatement.PoolRole role,
+      Function<SqlConnection, Future<T>> work) {
+    boolean observing = storeObserver != EphemraStoreObserver.NONE;
+    long started = observing ? System.nanoTime() : 0;
+    Future<SqlConnection> checkout;
+    try {
+      checkout = pool.getConnection();
+    } catch (RuntimeException e) {
+      checkout = Future.failedFuture(e);
+    }
+    return checkout.transform(
+        got -> {
+          long checkedOut = observing ? System.nanoTime() : 0;
+          if (got.failed()) {
+            if (observing) {
+              report(operation, role, checkedOut - started, 0, got.cause());
+            }
+            return Future.failedFuture(got.cause());
+          }
+          SqlConnection connection = got.result();
+          Future<T> ran;
+          try {
+            ran = work.apply(connection);
+          } catch (RuntimeException e) {
+            ran = Future.failedFuture(e);
+          }
+          return ran.transform(
+              done -> {
+                if (observing) {
+                  report(operation, role, checkedOut - started, System.nanoTime() - checkedOut, done.cause());
+                }
+                // Given back whatever the statement's outcome; a failure to is the pool's, not the statement's
+                return connection
+                    .close()
+                    .transform(
+                        closed ->
+                            done.succeeded()
+                                ? Future.succeededFuture(done.result())
+                                : Future.<T>failedFuture(done.cause()));
+              });
+        });
+  }
+
+  private void report(
+      StoreStatement.Operation operation,
+      StoreStatement.PoolRole role,
+      long checkoutNanos,
+      long queryNanos,
+      @Nullable Throwable failure) {
+    try {
+      storeObserver.onStatement(
+          new StoreStatement(
+              operation,
+              role,
+              Duration.ofNanos(Math.max(0, checkoutNanos)),
+              Duration.ofNanos(Math.max(0, queryNanos)),
+              failure == null,
+              failure));
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Throwable e) {
+      logObserverFailure(e);
+    }
+  }
+
+  /** Logs an observer's failure at most once a minute; a logger that throws is ignored too. */
+  private void logObserverFailure(Throwable error) {
+    try {
+      long now = System.nanoTime();
+      long last = observerFailureLogged.get();
+      if (now - last >= OBSERVER_LOG_INTERVAL_NANOS && observerFailureLogged.compareAndSet(last, now)) {
+        LOGGER.log(Level.WARNING, "An EphemraStoreObserver failed; ignored, and not logged again for a minute", error);
+      }
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Throwable e) {
+      // Logging failed too: the statement's outcome must stand
+    }
   }
 
   private static <T> CompletableFuture<T> toCompletable(Future<T> future) {
