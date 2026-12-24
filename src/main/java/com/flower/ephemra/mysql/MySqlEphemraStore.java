@@ -13,6 +13,7 @@ import com.flower.ephemra.store.NodeMark;
 import com.flower.mysql.transactions.GuardedTransactions;
 import com.flower.mysql.transactions.HiddenRollbackException;
 import com.flower.mysql.transactions.PhysicalConnections;
+import com.flower.mysql.transactions.TransactionObserver;
 import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -31,6 +32,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -135,6 +137,17 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
       "UPDATE {node} SET fence_count = fence_count + 1 WHERE ephemeral_node_id = ?";
 
   /** Establishment and heartbeats. */
+  /**
+   * The operation labels of the store's transactions, as reported to a {@link TransactionObserver}: inserting a node,
+   * with its insert hook; deleting an expired one, with its delete hook; and a loss hook's. Heartbeats, snapshots and
+   * marks are single statements, not transactions, and aren't reported.
+   */
+  public static final String OP_INSERT_NODE = "ephemra.insertNode";
+
+  public static final String OP_DELETE_NODE = "ephemra.deleteNode";
+  public static final String OP_LOSS_HOOK = "ephemra.lossHook";
+
+  private final TransactionObserver observer;
   private final Pool heartbeatPool;
   /** The expiry sweep, with delete hooks, and loss hooks. */
   private final Pool sweepPool;
@@ -173,7 +186,15 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
    * hooks then can't starve heartbeats of connections.
    */
   public MySqlEphemraStore(Pool heartbeatPool, Pool sweepPool, MySqlTables tables) {
-    this(heartbeatPool, sweepPool, tables, PhysicalConnections::close);
+    this(heartbeatPool, sweepPool, tables, TransactionObserver.NONE);
+  }
+
+  /**
+   * As {@link #MySqlEphemraStore(Pool, Pool, MySqlTables)}, reporting each of its transactions to {@code observer},
+   * labelled with an {@code OP_} constant.
+   */
+  public MySqlEphemraStore(Pool heartbeatPool, Pool sweepPool, MySqlTables tables, TransactionObserver observer) {
+    this(heartbeatPool, sweepPool, tables, PhysicalConnections::close, failure -> {}, observer);
   }
 
   /** For tests: {@code closeConnection} stands in for closing the physical connection, e.g. to keep it open. */
@@ -195,6 +216,17 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
       MySqlTables tables,
       Function<SqlConnection, Future<Void>> closeConnection,
       Consumer<Throwable> deleteFailures) {
+    this(heartbeatPool, sweepPool, tables, closeConnection, deleteFailures, TransactionObserver.NONE);
+  }
+
+  private MySqlEphemraStore(
+      Pool heartbeatPool,
+      Pool sweepPool,
+      MySqlTables tables,
+      Function<SqlConnection, Future<Void>> closeConnection,
+      Consumer<Throwable> deleteFailures,
+      TransactionObserver observer) {
+    this.observer = Objects.requireNonNull(observer, "observer");
     this.closeConnection = closeConnection;
     this.deleteFailures = deleteFailures;
     this.heartbeatPool = heartbeatPool;
@@ -230,6 +262,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     // Only the node row: the owner entity is the application's, written by its hooks if at all (see StoreInsertHook)
     return GuardedTransactions.run(
         heartbeatPool,
+        OP_INSERT_NODE,
+        observer,
         connection ->
             connection
                 .preparedQuery(insertNodeSql)
@@ -349,6 +383,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
     // Doesn't touch the owner entity: a hook that keeps its state writes it (see StoreDeleteHook)
     return GuardedTransactions.<Boolean>run(
             sweepPool,
+            OP_DELETE_NODE,
+            observer,
             connection ->
                 connection
                     .preparedQuery(lockSql)
@@ -436,6 +472,8 @@ public final class MySqlEphemraStore implements EphemraStore<SqlConnection> {
       LostNode node, StoreLossHook<SqlConnection> hook, @Nullable Duration hookTimeout) {
     return GuardedTransactions.<Void>run(
         sweepPool,
+        OP_LOSS_HOOK,
+        observer,
         connection -> runHook(connection, hookTimeout, () -> hook.onLost(connection, node)),
         closeConnection);
   }

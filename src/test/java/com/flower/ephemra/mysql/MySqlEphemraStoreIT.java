@@ -30,7 +30,9 @@ import com.flower.ephemra.store.StoredPolicy;
 import com.flower.mysql.transactions.FaultProxy;
 import com.flower.mysql.transactions.HiddenRollbackException;
 import com.flower.mysql.transactions.PhysicalConnections;
+import com.flower.mysql.transactions.RecordingObserver;
 import com.flower.mysql.transactions.TestDatabases;
+import com.flower.mysql.transactions.TransactionEvent;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -232,6 +234,28 @@ public class MySqlEphemraStoreIT {
     } finally {
       await(heartbeatPool.close());
       await(sweepPool.close());
+    }
+  }
+
+  /** Each of the store's transactions reported once, committed, with its label. */
+  @Test
+  void eachTransactionIsReportedToTheObserverWithItsLabel() throws Exception {
+    RecordingObserver observer = new RecordingObserver();
+    MySqlEphemraStore observed = new MySqlEphemraStore(pool, pool, MySqlTables.DEFAULT, observer);
+    await(observed.insertNode(inserted("n1", "A", false), T0, StoreInsertHook.none()));
+    insertVoters("B");
+    await(upsertMarks(store, List.of(new NodeMark("n1", "B", 0, 5000, T0))));
+    assertTrue(
+        await(observed.delete(new DeleteRequest(record("n1"), List.of("B"), 1, "B"), StoreDeleteHook.none())));
+    await(
+        observed.runLossHook(
+            new LostNode("n1", "A", false, LossReason.ABANDON), (tx, lost) -> CompletableFuture.completedFuture(null)));
+    assertEquals(
+        List.of(MySqlEphemraStore.OP_INSERT_NODE, MySqlEphemraStore.OP_DELETE_NODE, MySqlEphemraStore.OP_LOSS_HOOK),
+        observer.operations());
+    for (TransactionEvent event : observer.events()) {
+      assertEquals(TransactionEvent.Outcome.COMMITTED, event.outcome(), event.toString());
+      assertEquals(TransactionEvent.ConnectionDisposition.RETURNED, event.connection(), event.toString());
     }
   }
 
