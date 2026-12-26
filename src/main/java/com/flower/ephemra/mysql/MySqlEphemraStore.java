@@ -68,7 +68,7 @@ import javax.annotation.Nullable;
  * bounded; see "Connections and timeouts" in docs/design.md:
  *
  * <ul>
- *   <li>{@code MySQLConnectOptions.setIdleTimeout}: closes a connection stuck without traffic, failing its query.
+ *   <li>{@code NetClientOptions.setIdleTimeout}: closes a connection stuck without traffic, failing its query.
  *     Required: an operation stuck on a dead connection is outstanding until then, and occupies
  *     its slot for snapshot reads, sweep writes or heartbeat work;
  *   <li>{@code PoolOptions.setMaxWaitQueueSize} and {@code setConnectionTimeout}: bound how many operations wait

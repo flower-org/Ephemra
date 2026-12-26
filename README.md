@@ -33,11 +33,14 @@ Pool pool = MySQLBuilder.pool()
     .connectingTo(new MySQLConnectOptions()
         .setHost("db").setDatabase("app").setUser("ephemra").setPassword(password)
         // TLS, checking the server's certificate and name; see "Security" below
-        .setSslMode(SslMode.VERIFY_IDENTITY).setHostnameVerificationAlgorithm("HTTPS")
-        .setPemTrustOptions(new PemTrustOptions().addCertPath("/etc/ssl/certs/db-ca.pem"))
-        .setCachePreparedStatements(true)
-        // Required: closes a connection stuck without traffic, so its query fails and its transaction rolls back
-        .setIdleTimeout(30).setIdleTimeoutUnit(TimeUnit.SECONDS))
+        .setSslMode(SslMode.VERIFY_IDENTITY)
+        .setSslOptions(new ClientSSLOptions()
+            .setHostnameVerificationAlgorithm("HTTPS")
+            .setTrustOptions(new PemTrustOptions().addCertPath("/etc/ssl/certs/db-ca.pem")))
+        // On Galera, only with the driver from Poplavok's vertx-sql-client submodule
+        .setCachePreparedStatements(true))
+    // Required: closes a connection stuck without traffic, so its query fails and its transaction rolls back
+    .with(new NetClientOptions().setIdleTimeout(30).setIdleTimeoutUnit(TimeUnit.SECONDS))
     .with(new PoolOptions().setMaxSize(8)
         // Bounds how many queries wait for a connection, and how long
         .setMaxWaitQueueSize(64)
@@ -240,7 +243,7 @@ So treat write access to these tables as membership of the group:
   pattern, or on the whole schema, can write another's.
 - **Use TLS** (`SslMode.VERIFY_IDENTITY`, as in the example above). Without it, anyone on the network path can
   read the group's membership, or change heartbeats and marks in flight. Without your own CA, leave out
-  `setPemTrustOptions`, and the JVM's default trust store is used.
+  `setTrustOptions`, and the JVM's default trust store is used.
 
 ## Several groups in one database
 
@@ -273,9 +276,10 @@ EPHEMRA_MYSQL_HOST=127.0.0.1 EPHEMRA_MYSQL_DATABASE=ephemra_test EPHEMRA_MYSQL_U
 EPHEMRA_MYSQL_PASSWORD=... gradle :Ephemra:test
 ```
 
-With Vert.x 4.5.38 and strict SQL mode, all single-server integration tests passed on Oracle MySQL
-Community Server 8.4.11, MariaDB 11.4.5 and Percona Server for MySQL 8.4.13-13. The full suite,
-including both Galera race tests, passed on a two-member Percona XtraDB Cluster 8.4.13-13.1.
+With Vert.x 5.2.5, with the prepared statement cache on and off, all single-server integration tests passed on
+Oracle MySQL Community Server 8.4.13 and MariaDB 11.4.5. The full suite, including both Galera race tests, passed on
+a two-member Percona XtraDB Cluster 8.4.13. With Vert.x 4.5.38, the single-server tests also passed on Percona Server
+for MySQL 8.4.13-13.
 
 If `upsertMarkReportsWhetherItWrote` fails because no `ExecutionException` was thrown, check
 `SELECT @@SESSION.sql_mode` on a test connection for `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`.
@@ -286,6 +290,8 @@ so the store returned `false` for a missing marker and the test never saw the ex
 `EPHEMRA_MYSQL_PORT` defaults to 3306. The test user needs all privileges on the scratch database, and the global
 `PROCESS` privilege: the single-server race tests read `information_schema.INNODB_TRX` to see which statement a
 competing transaction waits at.
+
+The tests run with the prepared statement cache on; `FLOWER_IT_CACHE_STATEMENTS=0` turns it off.
 
 To run the two Galera race tests, point `EPHEMRA_MYSQL_HOST` and `EPHEMRA_GALERA_HOST_2` directly at
 different members of the same cluster. Set `EPHEMRA_GALERA_PORT_2` if the second port differs from

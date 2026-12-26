@@ -37,7 +37,6 @@ import com.flower.mysql.transactions.TransactionObserver;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
-import io.vertx.mysqlclient.MySQLBuilder;
 import io.vertx.mysqlclient.MySQLConnectOptions;
 import io.vertx.mysqlclient.MySQLException;
 import io.vertx.sqlclient.Pool;
@@ -124,16 +123,16 @@ public class MySqlEphemraStoreIT {
     assumeTrue(host != null, "EPHEMRA_MYSQL_HOST not set");
     vertx = Vertx.vertx();
     MySQLConnectOptions options =
-        new MySQLConnectOptions()
-            .setHost(host)
-            .setPort(Integer.parseInt(env("EPHEMRA_MYSQL_PORT", "3306")))
-            .setDatabase(env("EPHEMRA_MYSQL_DATABASE", "ephemra"))
-            .setUser(env("EPHEMRA_MYSQL_USER", "ephemra"))
-            .setPassword(env("EPHEMRA_MYSQL_PASSWORD", "ephemra"))
-            .setCachePreparedStatements(true);
+        TestDatabases.cachingStatements(
+            new MySQLConnectOptions()
+                .setHost(host)
+                .setPort(Integer.parseInt(env("EPHEMRA_MYSQL_PORT", "3306")))
+                .setDatabase(env("EPHEMRA_MYSQL_DATABASE", "ephemra"))
+                .setUser(env("EPHEMRA_MYSQL_USER", "ephemra"))
+                .setPassword(env("EPHEMRA_MYSQL_PASSWORD", "ephemra")));
     connectOptions = options;
     pool =
-        MySQLBuilder.pool()
+        TestDatabases.pool()
             .with(new PoolOptions().setMaxSize(8))
             .connectingTo(options)
             .using(vertx)
@@ -326,7 +325,7 @@ public class MySqlEphemraStoreIT {
     if (options == null) {
       throw new IllegalStateException("not set up");
     }
-    return MySQLBuilder.pool()
+    return TestDatabases.pool()
         .with(new PoolOptions().setMaxSize(1))
         .connectingTo(options)
         .using(vertx)
@@ -773,7 +772,7 @@ public class MySqlEphemraStoreIT {
       try (FaultProxy proxy = new FaultProxy(direct.getHost(), direct.getPort())) {
         CompletableFuture<Void> applied = proxy.arm(FaultProxy.Fault.HIDDEN_ROLLBACK, "INSERT INTO " + OUTBOX);
         Pool proxied =
-            MySQLBuilder.pool()
+            TestDatabases.pool()
                 .with(new PoolOptions().setMaxSize(2))
                 .connectingTo(TestDatabases.proxied(direct, proxy))
                 .using(vertx)
@@ -1763,7 +1762,7 @@ public class MySqlEphemraStoreIT {
     if (options == null) {
       throw new IllegalStateException("not set up");
     }
-    return MySQLBuilder.pool()
+    return TestDatabases.pool()
         .with(new PoolOptions().setMaxSize(4))
         .withConnectHandler(
             connection ->
