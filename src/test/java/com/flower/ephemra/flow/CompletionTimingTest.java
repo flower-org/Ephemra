@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.flower.ephemra.EphemeralNodeListener;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.EphemraObserver;
+import com.flower.ephemra.EphemraObserver.AbandonedHeartbeatCompleted.Matched;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.StoreDeleteHook;
 import com.flower.ephemra.StoreInsertHook;
@@ -137,6 +138,7 @@ public class CompletionTimingTest {
 
     EphemraObserver.AbandonedHeartbeatCompleted completed = (EphemraObserver.AbandonedHeartbeatCompleted) events.get(1);
     assertTrue(completed.succeeded());
+    assertEquals(EphemraObserver.AbandonedHeartbeatCompleted.Matched.MATCHED, completed.matched());
     assertFalse(completed.completedAfterDeadline());
     assertEquals(Duration.ofSeconds(1), completed.sinceSent());
   }
@@ -156,7 +158,55 @@ public class CompletionTimingTest {
 
     EphemraObserver.AbandonedHeartbeatCompleted completed = (EphemraObserver.AbandonedHeartbeatCompleted) events.get(1);
     assertTrue(completed.completedAfterDeadline());
+    assertEquals(EphemraObserver.AbandonedHeartbeatCompleted.Matched.UNMATCHED, completed.matched());
     assertEquals(Duration.ofSeconds(4), completed.sinceSent());
+  }
+
+  /**
+   * Abandoned at 2 s, its operation completing at 3 s, before the 4 s deadline, or at 5 s, after it: whether it
+   * updated the node's row, matched no row, or failed. {@code succeeded} still says only whether it ran.
+   */
+  @Test
+  void anAbandonedHeartbeatSaysWhetherItMatchedTheNodesRow() {
+    for (long completesAt : new long[] {3 * SECOND, 5 * SECOND}) {
+      boolean after = completesAt > 4 * SECOND;
+      assertAbandoned(completesAt, op -> op.complete(true), true, Matched.MATCHED, after);
+      assertAbandoned(completesAt, op -> op.complete(false), true, Matched.UNMATCHED, after);
+      assertAbandoned(
+          completesAt, op -> op.completeExceptionally(new IllegalStateException("db")), false, Matched.UNAVAILABLE,
+          after);
+    }
+  }
+
+  private void assertAbandoned(
+      long completesAt,
+      java.util.function.Consumer<CompletableFuture<Boolean>> completing,
+      boolean succeeded,
+      Matched matched,
+      boolean afterDeadline) {
+    events.clear();
+    CompletableFuture<Boolean> operation = new CompletableFuture<>();
+    HeartbeatFlow.Heartbeat heartbeat = sent(operation, node.completion());
+    now.set(2 * SECOND);
+    node.heartbeatDecided(
+        new EphemeralNodeInstance("i"), heartbeat, EphemraObserver.Heartbeat.Decision.ABANDONED, null);
+    now.set(completesAt);
+    completing.accept(operation);
+
+    EphemraObserver.AbandonedHeartbeatCompleted completed = (EphemraObserver.AbandonedHeartbeatCompleted) events.get(1);
+    String what = matched + " at " + completesAt;
+    assertEquals(succeeded, completed.succeeded(), what);
+    assertEquals(matched, completed.matched(), what);
+    assertEquals(afterDeadline, completed.completedAfterDeadline(), what);
+    assertEquals(succeeded ? null : "db", completed.failure() == null ? null : completed.failure().getMessage(), what);
+  }
+
+  /** Made without its {@code matched}, as before it was reported: unavailable. */
+  @Test
+  void anAbandonedHeartbeatEventMadeAsBeforeHasNoMatch() {
+    assertEquals(
+        Matched.UNAVAILABLE,
+        new EphemraObserver.AbandonedHeartbeatCompleted("n", true, false, Duration.ZERO, null).matched());
   }
 
   /** An insert sent at 0 s, completed at 1 s, and handled at 6 s: its latency is 1 s. */

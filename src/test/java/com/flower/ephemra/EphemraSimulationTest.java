@@ -2361,6 +2361,7 @@ public class EphemraSimulationTest {
     EphemraObserver.AbandonedHeartbeatCompleted done = completed.get(0);
     assertEquals(id, done.nodeId());
     assertFalse(done.succeeded());
+    assertEquals(EphemraObserver.AbandonedHeartbeatCompleted.Matched.UNAVAILABLE, done.matched(), "failed: no rows");
     assertTrue(done.completedAfterDeadline(), "completed at 7 s, past the 6 s deadline that stood at send");
     assertEquals(Duration.ofSeconds(4), done.sinceSent());
     assertEquals("connection idle timeout", done.failure().getMessage());

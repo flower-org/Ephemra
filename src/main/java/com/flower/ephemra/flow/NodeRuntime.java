@@ -893,6 +893,7 @@ public final class NodeRuntime implements EphemeralNode {
                         new EphemraObserver.AbandonedHeartbeatCompleted(
                             instance.nodeId,
                             error == null,
+                            EphemraObserver.AbandonedHeartbeatCompleted.matched(result, error),
                             done > sent.deadlineNanos(),
                             Duration.ofNanos(Math.max(0, done - sent.sentNanos())),
                             cause);

@@ -1,6 +1,7 @@
 package com.flower.ephemra;
 
 import java.time.Duration;
+import java.util.Objects;
 import javax.annotation.Nullable;
 
 /**
@@ -154,6 +155,11 @@ public interface EphemraObserver {
    *
    * <ul>
    *   <li>{@code succeeded}: the statement ran, whether or not it matched the row
+   *   <li>{@code matched}: whether it updated the node's row in the database: {@link Matched#MATCHED} if it did, {@link
+   *       Matched#UNMATCHED} if it ran but matched no row, e.g. the node was deleted meanwhile, {@link
+   *       Matched#UNAVAILABLE} if it failed, so there's no row count, or the event was made without one. The
+   *       database's side only: the runtime ignores an abandoned completion, so the node's local membership can still
+   *       expire after a {@code MATCHED} one
    *   <li>{@code completedAfterDeadline}: the operation itself finished after the local loss deadline that stood when
    *       it was sent: the database or the pool was slow
    *   <li>{@code sinceSent}: from sending it to its completion
@@ -162,9 +168,39 @@ public interface EphemraObserver {
   record AbandonedHeartbeatCompleted(
       String nodeId,
       boolean succeeded,
+      Matched matched,
       boolean completedAfterDeadline,
       Duration sinceSent,
-      @Nullable Throwable failure) {}
+      @Nullable Throwable failure) {
+    /** Whether an abandoned heartbeat's statement updated the node's row. */
+    public enum Matched {
+      MATCHED,
+      UNMATCHED,
+      UNAVAILABLE
+    }
+
+    public AbandonedHeartbeatCompleted {
+      Objects.requireNonNull(matched, "matched");
+    }
+
+    /** Without its {@code matched}: {@link Matched#UNAVAILABLE}. */
+    public AbandonedHeartbeatCompleted(
+        String nodeId,
+        boolean succeeded,
+        boolean completedAfterDeadline,
+        Duration sinceSent,
+        @Nullable Throwable failure) {
+      this(nodeId, succeeded, Matched.UNAVAILABLE, completedAfterDeadline, sinceSent, failure);
+    }
+
+    /** What an operation that completed with {@code result}, or failed with {@code error}, matched. */
+    public static Matched matched(@Nullable Boolean result, @Nullable Throwable error) {
+      if (error != null || result == null) {
+        return Matched.UNAVAILABLE;
+      }
+      return result ? Matched.MATCHED : Matched.UNMATCHED;
+    }
+  }
 
   /** A heartbeat not sent, while {@code outstandingAbandoned} abandoned operations were still running. */
   record HeartbeatWithheld(String nodeId, int outstandingAbandoned) {}
