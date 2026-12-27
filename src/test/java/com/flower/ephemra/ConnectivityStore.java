@@ -11,14 +11,17 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -39,6 +42,14 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
   final AtomicInteger marksToFail = new AtomicInteger();
   /** How many of the next heartbeats never complete, like a connection that got stuck. */
   final AtomicInteger heartbeatsToHang = new AtomicInteger();
+  /**
+   * How long each of the next heartbeats takes, in order: it's applied and completes that long after it's sent, timed
+   * on {@link #scheduler}, like a slow pool and database.
+   */
+  final Queue<Duration> heartbeatLatencies = new ConcurrentLinkedQueue<>();
+  /** Monotonic send times of the heartbeats sent, by {@link #nanoTime} if set. */
+  final List<Long> heartbeatSendTimes = new CopyOnWriteArrayList<>();
+  @Nullable volatile LongSupplier nanoTime;
   /** Heartbeats are held until {@link #releaseHeld()}, like a very slow connection. */
   volatile boolean holdHeartbeats;
   /**
@@ -118,6 +129,33 @@ final class ConnectivityStore<TX> implements EphemraStore<TX> {
       throw new IllegalStateException("store bug");
     }
     heartbeatsSent.incrementAndGet();
+    LongSupplier clock = nanoTime;
+    if (clock != null) {
+      heartbeatSendTimes.add(clock.getAsLong());
+    }
+    Duration latency = heartbeatLatencies.poll();
+    if (latency != null) {
+      CompletableFuture<Boolean> slow = new CompletableFuture<>();
+      ScheduledFuture<?> unused =
+          Objects.requireNonNull(scheduler)
+              .schedule(
+                  () -> {
+                    CompletableFuture<Boolean> applied =
+                        connected && !hang ? delegate.heartbeat(nodeId, now) : unavailable();
+                    CompletableFuture<Boolean> unused2 =
+                        applied.whenComplete(
+                            (result, error) -> {
+                              if (error != null) {
+                                slow.completeExceptionally(error);
+                              } else {
+                                slow.complete(result);
+                              }
+                            });
+                  },
+                  latency.toNanos(),
+                  TimeUnit.NANOSECONDS);
+      return slow;
+    }
     if (heartbeatsToHang.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
       return hung();
     }

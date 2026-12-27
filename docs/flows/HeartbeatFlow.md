@@ -11,7 +11,7 @@ title: "Daemon keeping one ephemeral node alive; any loss starts anew with a new
 flowchart
 BEGIN([BEGIN])
 END([END])
-PAUSE[["<b>PAUSE</b><br/><i>Wait min(H, time to<br/>deadline), or a shorter<br/>jittered retry delay<br/>after a failed<br/>heartbeat; wake on close</i><br/>in: node, instance, heartbeatFailures<br/>out: heartbeatDue, lossReason"]]
+PAUSE[["<b>PAUSE</b><br/><i>Wait until H after the<br/>last successful send,<br/>or a shorter jittered<br/>retry delay after a<br/>failed heartbeat; never<br/>past the deadline; wake<br/>on close</i><br/>in: node, instance, heartbeatFailures<br/>out: heartbeatDue, lossReason"]]
 PAUSE -->|"<b>HEARTBEAT:</b> <i>heartbeat</i><br/><i>interval elapsed</i>"| HEARTBEAT
 PAUSE -->|"<b>EPHEMERAL_NODE_LOST:</b><br/><i>loss deadline passed,</i><br/><i>or close requested:</i><br/><i>instance lost</i>"| EPHEMERAL_NODE_LOST
 BACKOFF[["<b>BACKOFF</b><br/><i>Wait before retrying:<br/>H, doubling up to N</i><br/>in: node, failures"]]

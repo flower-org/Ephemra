@@ -109,7 +109,8 @@ public interface EphemraObserver {
    *
    * <ul>
    *   <li>{@code schedulingDelay}: from when the attempt was due to when it was sent: the timer's and the Flow's
-   *       lateness
+   *       lateness. A heartbeat is due {@code H} after the last successful one was sent, so this includes a
+   *       previous heartbeat decided after the next was due; a retry is due its retry delay after the failure
    *   <li>{@code validityAtSend}: the time left before the local loss deadline when it was sent: the attempt's
    *       headroom
    *   <li>{@code validityAtDecision}: the time left before that same deadline, never one the attempt renewed, when

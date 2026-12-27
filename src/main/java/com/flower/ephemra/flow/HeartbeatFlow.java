@@ -213,12 +213,16 @@ public class HeartbeatFlow {
   // ---------------------------------------------------------------- PAUSE and HEARTBEAT
 
   /**
-   * Waits {@code H} before the next heartbeat, or, after a failed or withheld one, a shorter jittered retry delay
-   * (EPH-24; see {@link NodeRuntime#heartbeatRetryNanos}); never past the local loss deadline.
+   * Waits until the next heartbeat is due: {@code H} after the last successful one, or the insert, was sent, and not
+   * after it completed, so a slow heartbeat doesn't shorten the next one's time to the deadline; at once if that's
+   * passed already, e.g. after a stall, and only once: there's no catching up. After a failed or withheld heartbeat,
+   * a shorter jittered retry delay from now (EPH-24; see {@link NodeRuntime#heartbeatRetryNanos}). Never past the
+   * local loss deadline.
    */
   @StepFunction(
       transit = "AFTER_PAUSE",
-      note = "Wait min(H, time to deadline), or a shorter jittered retry delay after a failed heartbeat; wake on close")
+      note = "Wait until H after the last successful send, or a shorter jittered retry delay after a failed "
+          + "heartbeat; never past the deadline; wake on close")
   static CompletableFuture<Optional<CompletableFuture<?>>> PAUSE(
       @In NodeRuntime node,
       @In EphemeralNodeInstance instance,
@@ -227,12 +231,13 @@ public class HeartbeatFlow {
       @Out OutPrm<Long> heartbeatDue) {
     long now = node.nanoTime();
     long remaining = node.remainingNanos(instance, now);
-    long pause =
+    // When it's due, kept apart from the wait: one already due is sent at once, and its lateness still reported
+    long due =
         heartbeatFailures == 0
-            ? node.config.heartbeatInterval().toNanos()
-            : node.heartbeatRetryNanos(heartbeatFailures, remaining);
-    long wait = Math.min(pause, remaining);
-    heartbeatDue.setOutValue(now + Math.max(0, wait));
+            ? instance.lastSuccessSentNanos() + node.config.heartbeatInterval().toNanos()
+            : now + node.heartbeatRetryNanos(heartbeatFailures, remaining);
+    long wait = Math.max(0, Math.min(due - now, remaining));
+    heartbeatDue.setOutValue(Math.min(due, now + wait));
     return bus.next(NodeRuntime.nanos(wait));
   }
 

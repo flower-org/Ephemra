@@ -152,7 +152,8 @@ id. This is the same for voting and non-voting nodes:
 
 1. **Create**: insert an instance with a new id, `heartbeat_version = 0`, in one transaction with the insert hook
    (see [Entity membership](#entity-membership)).
-2. **Heartbeat** every `H` seconds:
+2. **Heartbeat** every `H` seconds, counted from when the last successful heartbeat, or the insert, was
+   *sent*:
 
    ```sql
    UPDATE ephemeral_node
@@ -164,6 +165,14 @@ id. This is the same for voting and non-voting nodes:
    If this updates 0 rows, there's no row with the instance's id: it's **lost** (and an anomaly, if the node
    believed itself healthy).
 
+   The next heartbeat is due `H` after the last successful one was sent, not `H` after it completed. Every
+   heartbeat then has `N - safetyMargin - H` (4 s with the defaults) before the deadline, however long the one
+   before it took. Counted from completion, as before, two consecutive heartbeats of about 2 s each lost the
+   instance with the defaults, though neither came near `H`: the second was sent with only 4 s less the first's
+   latency left. A heartbeat due while the node was stalled, e.g. after a GC pause or a late result, is sent at
+   once, and the next one `H` after it: missed heartbeats aren't caught up. Only one is in flight at a time, as a
+   heartbeat is sent only once the one before it was decided.
+
    A heartbeat that fails, e.g. on a refused connection, or is withheld (see
    [Connections and timeouts](#connections-and-timeouts)) is retried sooner than `H` (EPH-24), so a short outage
    doesn't cost the instance. The retry delay backs off from `H / 10`, doubling up to `H`, and is at most half
@@ -171,8 +180,8 @@ id. This is the same for voting and non-voting nodes:
    half, so nodes that failed together don't retry together, and never less than `H / 20`, so there's no tight
    loop near the deadline: at most one attempt per `H / 20`. With the defaults, an outage whose heartbeats fail
    at once, on a node scheduled on time, sees 8 to 13 attempts in a whole deadline's worth; failures that take
-   longer, or late scheduling, mean fewer. A successful heartbeat goes back to `H`. Retries don't move the deadline; only a
-   successful heartbeat does, from when it was sent. A heartbeat that hangs is abandoned after at most `H`, and
+   longer, or late scheduling, mean fewer. A successful heartbeat goes back to `H`, counted from its send. Retries
+   don't move the deadline; only a successful heartbeat does, from when it was sent. A heartbeat that hangs is abandoned after at most `H`, and
    retried at once.
 3. **Local loss deadline**: if no heartbeat completes for `N - safetyMargin` seconds, measured on the node's
    monotonic clock from when it *sent* its last successful heartbeat, the instance is lost, even if the
@@ -849,8 +858,9 @@ closed; see its diagram in [flows/HeartbeatFlow.md](flows/HeartbeatFlow.md).
   first, the instance is given up while the query is still in flight, so a hung connection can't delay the
   decision. Ephemra doesn't rely on query timeouts for this. The abandoned queries still run, so they're bounded
   by `maxAbandonedOperations`; see [Connections and timeouts](#connections-and-timeouts).
-- `PAUSE` waits `H`, or after a failed or withheld heartbeat a shorter jittered retry delay (see
-  [Keeping a node alive](#keeping-a-node-alive)); it never sleeps past the deadline, and wakes on close.
+- `PAUSE` waits until `H` after the last successful heartbeat, or the insert, was sent, at once if that's passed;
+  after a failed or withheld heartbeat, a shorter jittered retry delay from now (see
+  [Keeping a node alive](#keeping-a-node-alive)). It never sleeps past the deadline, and wakes on close.
 - On a loss, `EPHEMERAL_NODE_LOST` tells the listener and waits for its wrap-up before `ESTABLISH` starts anew.
   Past `wrapUpTimeout`, with `KEEP_WAITING`, `AWAIT_WRAP_UP` keeps waiting, one `wrapUpTimeout` at a time. Each instance's loss is a future, which `ExpirySweepFlow` watches.
 - Waits that end for reasons other than their own future (a deadline, close) unregister that future from the

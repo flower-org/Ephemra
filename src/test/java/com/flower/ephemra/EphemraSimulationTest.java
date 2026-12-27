@@ -142,6 +142,7 @@ public class EphemraSimulationTest {
       flower.initialize();
       connection = new ConnectivityStore<>(store);
       connection.scheduler = scheduler;
+      connection.nanoTime = sim::nanoTime;
     }
 
     Ephemra.NodeBuilder<InMemoryEphemraStore.Tx> nodes() {
@@ -634,6 +635,274 @@ public class EphemraSimulationTest {
     advanceSeconds(9);
     assertEquals(before + 3, a.connection.heartbeatsSent.get());
     assertNotNull(node.currentNodeId());
+  }
+
+  // ---------------- The heartbeat schedule: H after the last successful send ----------------
+
+  /**
+   * The Galera incident of the FIX-12 benchmark, with Ephemra's defaults: valid for 7 s after the last successful
+   * send. The heartbeat sent at 3 s takes 1.9 s, the next 2.2 s; neither reaches the per-attempt limit, H. Each must
+   * get the whole 7 - H = 4 s: the second is sent at 6 s, H after the first was, not H after the first completed.
+   */
+  @Test
+  void consecutiveSlowHeartbeatsDontCostTheInstance() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = new SimProcess("A", Duration.ZERO, EphemraConfig.DEFAULTS);
+    a.observer = observer;
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    String first = node.currentNodeId();
+    long start = sim.nanoTime();
+
+    a.connection.heartbeatLatencies.addAll(List.of(Duration.ofMillis(1900), Duration.ofMillis(2200)));
+    advanceSeconds(20);
+
+    assertEquals(List.of("established " + first), recorder.events);
+    assertEquals(first, node.currentNodeId());
+    List<EphemraObserver.Heartbeat> heartbeats = observer.of(EphemraObserver.Heartbeat.class);
+    assertEquals(
+        List.of(
+            heartbeat(first, EphemraObserver.Heartbeat.Decision.SUCCEEDED, S4, Duration.ofMillis(2100),
+                Duration.ofMillis(1900)),
+            heartbeat(first, EphemraObserver.Heartbeat.Decision.SUCCEEDED, S4, Duration.ofMillis(1800),
+                Duration.ofMillis(2200))),
+        heartbeats.subList(0, 2));
+    assertEquals(List.of(3.0, 6.0, 9.0, 12.0, 15.0, 18.0), seconds(a.connection.heartbeatSendTimes, start));
+  }
+
+  /** A started node with Ephemra's defaults, observed; established at once, at 0 s. */
+  private SimProcess defaultsProcess(RecordingEphemraObserver observer) {
+    SimProcess a = new SimProcess("A", Duration.ZERO, EphemraConfig.DEFAULTS);
+    a.observer = observer;
+    return a;
+  }
+
+  /** Each takes 2.9 s, just under H: one in flight at a time, still sent H apart, from their sends. */
+  @Test
+  void slowSuccessfulHeartbeatsAreSentHApart() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = defaultsProcess(observer);
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    long start = sim.nanoTime();
+
+    for (int i = 0; i < 5; i++) {
+      a.connection.heartbeatLatencies.add(Duration.ofMillis(2900));
+    }
+    advanceSeconds(16.5);
+
+    assertEquals(List.of("established " + node.currentNodeId()), recorder.events);
+    assertEquals(List.of(3.0, 6.0, 9.0, 12.0, 15.0), seconds(a.connection.heartbeatSendTimes, start));
+    for (EphemraObserver.Heartbeat heartbeat : observer.of(EphemraObserver.Heartbeat.class)) {
+      assertEquals(EphemraObserver.Heartbeat.Decision.SUCCEEDED, heartbeat.decision());
+      assertEquals(S4, heartbeat.validityAtSend(), "the whole 7 s - H, whatever the last one took");
+      assertEquals(Duration.ZERO, heartbeat.schedulingDelay());
+    }
+  }
+
+  /**
+   * Due at 6 s, but the process is frozen from 3.5 s to 8 s: one heartbeat is sent on resume, late, with what's left
+   * of its validity, and the next H after it: the missed one isn't caught up with a burst.
+   */
+  @Test
+  void aStallSendsOneLateHeartbeatThenResumesItsInterval() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = defaultsProcess(observer);
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    String first = node.currentNodeId();
+    long start = sim.nanoTime();
+
+    advanceSeconds(3.5);
+    a.crash();
+    advanceSeconds(4.5);
+    observer.clear();
+    a.resume();
+    advanceSeconds(6.5);
+
+    assertEquals(List.of("established " + first), recorder.events);
+    assertEquals(List.of(3.0, 8.0, 11.0, 14.0), seconds(a.connection.heartbeatSendTimes, start));
+    EphemraObserver.Heartbeat late = observer.of(EphemraObserver.Heartbeat.class).get(0);
+    assertEquals(S2, late.schedulingDelay());
+    assertEquals(S2, late.validityAtSend());
+  }
+
+  /**
+   * The heartbeat sent at 3 s completes at 5 s, but the process is frozen until 6.5 s, past when the next was due:
+   * the success, still within the deadline, renews from 3 s; the next is sent at once, and only once, reported
+   * 0.5 s late: it was due at 6 s.
+   */
+  @Test
+  void aSuccessDecidedLateIsFollowedByOneHeartbeatAtOnce() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = defaultsProcess(observer);
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    String first = node.currentNodeId();
+    long start = sim.nanoTime();
+
+    a.connection.holdHeartbeats = true;
+    advanceSeconds(3.5);
+    a.crash();
+    advanceSeconds(1.5);
+    a.connection.holdHeartbeats = false;
+    a.connection.releaseHeld();
+    advanceSeconds(1.5);
+    a.resume();
+    advanceSeconds(6.5);
+
+    assertEquals(List.of("established " + first), recorder.events);
+    assertEquals(List.of(3.0, 6.5, 9.5, 12.5), seconds(a.connection.heartbeatSendTimes, start));
+    List<EphemraObserver.Heartbeat> heartbeats = observer.of(EphemraObserver.Heartbeat.class);
+    assertEquals(EphemraObserver.Heartbeat.Decision.SUCCEEDED, heartbeats.get(0).decision());
+    // To the millisecond: a wait of zero is scheduled 1 ns ahead
+    assertEquals(500, millis(heartbeats.get(1).schedulingDelay()));
+    assertEquals(3500, millis(heartbeats.get(1).validityAtSend()));
+    assertEquals(0, millis(heartbeats.get(2).schedulingDelay()));
+  }
+
+  /**
+   * The heartbeat at 3 s fails at once: retried after the jittered delay, 0.225 s, unchanged; the retry succeeds,
+   * and the next is H after the retry's send.
+   */
+  @Test
+  void afterASuccessfulRetryTheNextIsHAfterItsSend() {
+    SimProcess a = defaultsProcess(new RecordingEphemraObserver());
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    long start = sim.nanoTime();
+
+    advanceSeconds(2.999);
+    a.connection.connected = false;
+    advanceSeconds(0.101);
+    a.connection.connected = true;
+    advanceSeconds(7);
+
+    assertEquals(List.of("established " + node.currentNodeId()), recorder.events);
+    assertEquals(List.of(3.0, 3.225, 6.225, 9.225), seconds(a.connection.heartbeatSendTimes, start));
+  }
+
+  /**
+   * The heartbeat at 3 s hangs: abandoned after H, at 6 s, with 1 s left, and retried at once, unchanged; the retry
+   * succeeds, and the next is H after it.
+   */
+  @Test
+  void anAbandonedHeartbeatIsRetriedAtOnceThenTheIntervalCountsFromTheRetry() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = defaultsProcess(observer);
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    String first = node.currentNodeId();
+    long start = sim.nanoTime();
+
+    a.connection.heartbeatsToHang.set(1);
+    advanceSeconds(12.5);
+
+    assertEquals(List.of("established " + first), recorder.events);
+    assertEquals(List.of(3.0, 6.0, 9.0, 12.0), seconds(a.connection.heartbeatSendTimes, start));
+    List<EphemraObserver.Heartbeat> heartbeats = observer.of(EphemraObserver.Heartbeat.class);
+    assertEquals(
+        heartbeat(first, EphemraObserver.Heartbeat.Decision.ABANDONED, S4, S1, S3), heartbeats.get(0));
+    assertEquals(
+        heartbeat(first, EphemraObserver.Heartbeat.Decision.SUCCEEDED, S1, S1, Duration.ZERO), heartbeats.get(1));
+  }
+
+  /**
+   * Every heartbeat is held: the one at 3 s is abandoned at 6 s, its retry at the deadline, and the instance is lost
+   * at 7 s, 7 s after its insert was sent. When both complete, successfully, after that deadline, the lost instance
+   * stays lost: expiry is final.
+   */
+  @Test
+  void heartbeatsSucceedingAfterTheDeadlineNeverRenewTheExpiredInstance() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = defaultsProcess(observer);
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    String first = node.currentNodeId();
+
+    a.connection.holdHeartbeats = true;
+    advanceSeconds(10.5);
+    assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events.subList(0, 2));
+    assertEquals(
+        List.of(new EphemraObserver.Lost(first, LossReason.ABANDON, Duration.ofSeconds(7))),
+        observer.of(EphemraObserver.Lost.class));
+
+    a.connection.holdHeartbeats = false;
+    a.connection.releaseHeld();
+    sim.runReady();
+    assertFalse(node.isCurrent(first));
+    List<EphemraObserver.AbandonedHeartbeatCompleted> completed =
+        observer.of(EphemraObserver.AbandonedHeartbeatCompleted.class);
+    assertEquals(2, completed.size(), completed.toString());
+    for (EphemraObserver.AbandonedHeartbeatCompleted done : completed) {
+      assertTrue(done.succeeded());
+      assertTrue(done.completedAfterDeadline());
+    }
+    advanceSeconds(10);
+    assertFalse(node.isCurrent(first));
+    assertEquals(1, observer.of(EphemraObserver.Lost.class).size());
+  }
+
+  /**
+   * The insert, sent at 0 s, completes at 2 s: the validity counts from 0 s, and so does the schedule. The first
+   * heartbeat is at 3 s, with 4 s left, not at 5 s with 2 s left.
+   */
+  @Test
+  void theFirstHeartbeatIsHAfterTheInsertWasSent() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = defaultsProcess(observer);
+    a.connection.holdInserts = true;
+    Recorder recorder = new Recorder();
+    long start = sim.nanoTime();
+    NodeRuntime node = a.start(false, recorder);
+    advanceSeconds(2);
+    a.connection.holdInserts = false;
+    a.connection.releaseHeld();
+    sim.runReady();
+    assertNotNull(node.currentNodeId());
+
+    advanceSeconds(7.5);
+
+    assertEquals(List.of(3.0, 6.0, 9.0), seconds(a.connection.heartbeatSendTimes, start));
+    assertEquals(S4, observer.of(EphemraObserver.Heartbeat.class).get(0).validityAtSend());
+  }
+
+  /** Closed while waiting for the next heartbeat, then while one is in flight: no further heartbeat is sent. */
+  @Test
+  void closeEndsTheScheduleAtOnce() {
+    for (boolean inFlight : new boolean[] {false, true}) {
+      RecordingEphemraObserver observer = new RecordingEphemraObserver();
+      SimProcess a = defaultsProcess(observer);
+      Recorder recorder = new Recorder();
+      NodeRuntime node = defaultNode(a, recorder, 0.5);
+      String first = node.currentNodeId();
+      if (inFlight) {
+        a.connection.heartbeatLatencies.add(Duration.ofMillis(2500));
+      }
+      advanceSeconds(inFlight ? 4 : 4.5);
+      int sent = a.connection.heartbeatsSent.get();
+
+      CompletableFuture<Void> closed = node.close();
+      sim.runReady();
+      assertTrue(closed.isDone(), "in flight: " + inFlight);
+      assertEquals(List.of("established " + first, "lost " + first + " CLOSED"), recorder.events);
+      advanceSeconds(10);
+      assertEquals(sent, a.connection.heartbeatsSent.get(), "in flight: " + inFlight);
+      if (inFlight) {
+        assertEquals(
+            EphemraObserver.Heartbeat.Decision.CLOSED,
+            observer.of(EphemraObserver.Heartbeat.class).get(0).decision());
+      }
+    }
+  }
+
+  private static long millis(Duration duration) {
+    return Math.round(duration.toNanos() / 1e6);
+  }
+
+  /** Send times, in seconds since {@code start}, to the millisecond: a wait of zero is scheduled 1 ns ahead. */
+  private static List<Double> seconds(List<Long> nanos, long start) {
+    return nanos.stream().map(t -> Math.round((t - start) / 1e6) / 1e3).toList();
   }
 
   @Test
@@ -2019,6 +2288,7 @@ public class EphemraSimulationTest {
   private static final Duration S1 = Duration.ofSeconds(1);
   private static final Duration S2 = Duration.ofSeconds(2);
   private static final Duration S3 = Duration.ofSeconds(3);
+  private static final Duration S4 = Duration.ofSeconds(4);
 
   private SimProcess observed(String entityId, EphemraObserver observer) {
     SimProcess process = new SimProcess(entityId);
