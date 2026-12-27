@@ -158,10 +158,14 @@ public interface EphemraObserver {
    *   <li>{@code matched}: whether it updated the node's row in the database: {@link Matched#MATCHED} if it did, {@link
    *       Matched#UNMATCHED} if it ran but matched no row, e.g. the node was deleted meanwhile, {@link
    *       Matched#UNAVAILABLE} if it failed, so there's no row count, or the event was made without one. The
-   *       database's side only: the runtime ignores an abandoned completion, so the node's local membership can still
-   *       expire after a {@code MATCHED} one
+   *       database's side: whether the node kept its membership is {@code renewed}
+   *   <li>{@code renewed}: it renewed the instance locally, from when it was sent: it was {@code MATCHED}, abandoned
+   *       rather than closed, and handled while the instance was neither lost nor past its deadline. A {@code MATCHED}
+   *       one that isn't renewed was too late: expiry is final. That's the deadline when it's handled, which an earlier
+   *       attempt's late success may have moved since this one was sent: so one can be both {@code renewed} and {@code
+   *       completedAfterDeadline}, e.g. a retry sent while that earlier attempt was still running
    *   <li>{@code completedAfterDeadline}: the operation itself finished after the local loss deadline that stood when
-   *       it was sent: the database or the pool was slow
+   *       it was sent: the database or the pool was slow. Not whether it was too late to renew: see {@code renewed}
    *   <li>{@code sinceSent}: from sending it to its completion
    * </ul>
    */
@@ -169,6 +173,7 @@ public interface EphemraObserver {
       String nodeId,
       boolean succeeded,
       Matched matched,
+      boolean renewed,
       boolean completedAfterDeadline,
       Duration sinceSent,
       @Nullable Throwable failure) {
@@ -183,14 +188,25 @@ public interface EphemraObserver {
       Objects.requireNonNull(matched, "matched");
     }
 
-    /** Without its {@code matched}: {@link Matched#UNAVAILABLE}. */
+    /** Without {@code renewed}: false. */
+    public AbandonedHeartbeatCompleted(
+        String nodeId,
+        boolean succeeded,
+        Matched matched,
+        boolean completedAfterDeadline,
+        Duration sinceSent,
+        @Nullable Throwable failure) {
+      this(nodeId, succeeded, matched, false, completedAfterDeadline, sinceSent, failure);
+    }
+
+    /** Without its {@code matched}: {@link Matched#UNAVAILABLE}, not renewed. */
     public AbandonedHeartbeatCompleted(
         String nodeId,
         boolean succeeded,
         boolean completedAfterDeadline,
         Duration sinceSent,
         @Nullable Throwable failure) {
-      this(nodeId, succeeded, Matched.UNAVAILABLE, completedAfterDeadline, sinceSent, failure);
+      this(nodeId, succeeded, Matched.UNAVAILABLE, false, completedAfterDeadline, sinceSent, failure);
     }
 
     /** What an operation that completed with {@code result}, or failed with {@code error}, matched. */

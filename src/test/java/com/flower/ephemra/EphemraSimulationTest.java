@@ -808,6 +808,64 @@ public class EphemraSimulationTest {
   }
 
   /**
+   * Codex's Galera case: the heartbeat sent at 3 s takes 3.5 s, its retry 2.017 s. The first is abandoned at 6 s and
+   * retried; it updates the row at 6.5 s, before the 7 s deadline, which renews the instance from 3 s, to 10 s. The
+   * retry, waited on until the old deadline, is abandoned at 7 s and retried again, succeeding. Never lost.
+   */
+  @Test
+  void anAbandonedHeartbeatThatUpdatesTheRowBeforeTheDeadlineKeepsTheInstance() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = defaultsProcess(observer);
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    String first = node.currentNodeId();
+    long start = sim.nanoTime();
+
+    a.connection.heartbeatLatencies.add(Duration.ofMillis(3_500));
+    a.connection.heartbeatLatencies.add(Duration.ofMillis(2_017));
+    advanceSeconds(14.5);
+
+    assertEquals(List.of("established " + first), recorder.events);
+    assertEquals(first, node.currentNodeId());
+    assertEquals(List.of(), observer.of(EphemraObserver.Lost.class));
+    assertEquals(List.of(3.0, 6.0, 7.0, 10.0, 13.0), seconds(a.connection.heartbeatSendTimes, start));
+    List<EphemraObserver.AbandonedHeartbeatCompleted> completed =
+        observer.of(EphemraObserver.AbandonedHeartbeatCompleted.class);
+    assertEquals(2, completed.size(), completed.toString());
+    EphemraObserver.AbandonedHeartbeatCompleted late = completed.get(0);
+    assertEquals(EphemraObserver.AbandonedHeartbeatCompleted.Matched.MATCHED, late.matched());
+    assertTrue(late.renewed());
+    assertFalse(late.completedAfterDeadline());
+    assertEquals(Duration.ofMillis(3_500), late.sinceSent());
+  }
+
+  /**
+   * As above, but the heartbeat sent at 3 s takes 4.5 s: it updates the row at 7.5 s, after the 7 s deadline, at
+   * which the instance was lost. Expiry is final: the late success renews nothing.
+   */
+  @Test
+  void anAbandonedHeartbeatThatUpdatesTheRowAfterTheDeadlineDoesntReviveTheInstance() {
+    RecordingEphemraObserver observer = new RecordingEphemraObserver();
+    SimProcess a = defaultsProcess(observer);
+    Recorder recorder = new Recorder();
+    NodeRuntime node = defaultNode(a, recorder, 0.5);
+    String first = node.currentNodeId();
+
+    a.connection.heartbeatLatencies.add(Duration.ofMillis(4_500));
+    a.connection.heartbeatLatencies.add(Duration.ofMillis(2_017));
+    advanceSeconds(8.5);
+
+    assertEquals(List.of("established " + first, "lost " + first + " ABANDON"), recorder.events.subList(0, 2));
+    assertEquals(
+        List.of(new EphemraObserver.Lost(first, LossReason.ABANDON, Duration.ofSeconds(7))),
+        observer.of(EphemraObserver.Lost.class));
+    List<EphemraObserver.AbandonedHeartbeatCompleted> completed =
+        observer.of(EphemraObserver.AbandonedHeartbeatCompleted.class);
+    assertFalse(completed.isEmpty());
+    completed.forEach(done -> assertFalse(done.renewed(), done.toString()));
+  }
+
+  /**
    * Every heartbeat is held: the one at 3 s is abandoned at 6 s, its retry at the deadline, and the instance is lost
    * at 7 s, 7 s after its insert was sent. When both complete, successfully, after that deadline, the lost instance
    * stays lost: expiry is final.

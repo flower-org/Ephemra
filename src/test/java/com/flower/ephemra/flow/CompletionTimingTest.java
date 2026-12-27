@@ -9,6 +9,7 @@ import com.flower.ephemra.EphemeralNodeListener;
 import com.flower.ephemra.EphemraConfig;
 import com.flower.ephemra.EphemraObserver;
 import com.flower.ephemra.EphemraObserver.AbandonedHeartbeatCompleted.Matched;
+import com.flower.ephemra.EphemraObserver.Heartbeat.Decision;
 import com.flower.ephemra.LossReason;
 import com.flower.ephemra.StoreDeleteHook;
 import com.flower.ephemra.StoreInsertHook;
@@ -21,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -199,6 +201,74 @@ public class CompletionTimingTest {
     assertEquals(matched, completed.matched(), what);
     assertEquals(afterDeadline, completed.completedAfterDeadline(), what);
     assertEquals(succeeded ? null : "db", completed.failure() == null ? null : completed.failure().getMessage(), what);
+  }
+
+  /**
+   * An abandoned heartbeat that updated the row renews the instance from its send, observed or not, while the
+   * instance is current and within its deadline (7 s after its start at 0 s). Not one that matched no row or failed,
+   * nor one closed, nor once the instance is lost.
+   */
+  @Test
+  void anAbandonedHeartbeatThatMatchedRenewsTheInstanceFromItsSend() {
+    for (NodeRuntime runtime : List.of(node, node(EphemraObserver.NONE))) {
+      assertEquals(SECOND, lateResult(runtime, true, Decision.ABANDONED, false), "renewed from its send at 1 s");
+      assertEquals(0, lateResult(runtime, false, Decision.ABANDONED, false), "matched no row");
+      assertEquals(0, lateResult(runtime, null, Decision.ABANDONED, false), "failed");
+      assertEquals(0, lateResult(runtime, true, Decision.CLOSED, false), "closed");
+      assertEquals(0, lateResult(runtime, true, Decision.ABANDONED, true), "lost first");
+    }
+    events.clear();
+    lateResult(node, true, Decision.ABANDONED, false);
+    EphemraObserver.AbandonedHeartbeatCompleted completed = (EphemraObserver.AbandonedHeartbeatCompleted) events.get(1);
+    assertEquals(Matched.MATCHED, completed.matched());
+    assertTrue(completed.renewed());
+    events.clear();
+    lateResult(node, true, Decision.ABANDONED, true);
+    assertFalse(((EphemraObserver.AbandonedHeartbeatCompleted) events.get(1)).renewed(), "lost first");
+  }
+
+  /** Past its deadline, an abandoned heartbeat's success doesn't revive the instance: expiry is final. */
+  @Test
+  void anAbandonedHeartbeatThatMatchedAfterTheDeadlineDoesntReviveTheInstance() {
+    EphemeralNodeInstance instance = new EphemeralNodeInstance("i");
+    instance.start(0);
+    CompletableFuture<Boolean> operation = new CompletableFuture<>();
+    now.set(SECOND);
+    HeartbeatFlow.Heartbeat heartbeat =
+        new HeartbeatFlow.Heartbeat(operation, SECOND, SECOND, 7 * SECOND, Completion.UNOBSERVED);
+    node.heartbeatDecided(instance, heartbeat, Decision.ABANDONED, null);
+    now.set(8 * SECOND);
+    operation.complete(true);
+    assertEquals(0, instance.lastSuccessSentNanos());
+    assertEquals(0, node.remainingNanos(instance));
+    assertFalse(((EphemraObserver.AbandonedHeartbeatCompleted) events.get(1)).renewed());
+  }
+
+  /**
+   * An instance started at 0 s, a heartbeat sent at 1 s and decided at 2 s, then completing at 3 s with {@code
+   * result} (null: failing), the instance lost before if {@code lostFirst}: when the instance's validity counts from
+   * after.
+   */
+  private long lateResult(NodeRuntime runtime, @Nullable Boolean result, Decision decision, boolean lostFirst) {
+    EphemeralNodeInstance instance = new EphemeralNodeInstance("i");
+    now.set(0);
+    instance.start(0);
+    CompletableFuture<Boolean> operation = new CompletableFuture<>();
+    now.set(SECOND);
+    HeartbeatFlow.Heartbeat heartbeat =
+        new HeartbeatFlow.Heartbeat(operation, SECOND, SECOND, 7 * SECOND, Completion.UNOBSERVED);
+    now.set(2 * SECOND);
+    runtime.heartbeatDecided(instance, heartbeat, decision, null);
+    if (lostFirst) {
+      instance.markLost();
+    }
+    now.set(3 * SECOND);
+    if (result == null) {
+      operation.completeExceptionally(new IllegalStateException("db"));
+    } else {
+      operation.complete(result);
+    }
+    return instance.lastSuccessSentNanos();
   }
 
   /** Made without its {@code matched}, as before it was reported: unavailable. */

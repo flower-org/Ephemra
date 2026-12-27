@@ -545,6 +545,11 @@ public final class NodeRuntime implements EphemeralNode {
     return instance.renew(sentNanos, nanoTime(), lossTimeoutNanos());
   }
 
+  /** An abandoned heartbeat sent at {@code sentNanos} updated the row; see {@link EphemeralNodeInstance#renewAbandoned}. */
+  boolean renewAbandoned(EphemeralNodeInstance instance, long sentNanos) {
+    return instance.renewAbandoned(sentNanos, nanoTime(), lossTimeoutNanos());
+  }
+
   @Nullable
   EphemeralNodeInstance current() {
     return current;
@@ -606,6 +611,8 @@ public final class NodeRuntime implements EphemeralNode {
    * @return the wrap-up: the listener's, and the loss hook's transaction; never fails
    */
   CompletableFuture<Void> lost(EphemeralNodeInstance instance, LossReason reason) {
+    // From now on, no abandoned heartbeat renews it
+    instance.markLost();
     CompletableFuture<Void> listenerWrapUp = new CompletableFuture<>();
     CompletableFuture<Void> storeLossHookDone = new CompletableFuture<>();
     CompletableFuture<Void> wrapUp;
@@ -860,32 +867,49 @@ public final class NodeRuntime implements EphemeralNode {
   /**
    * The decision about the heartbeat attempt {@code sent}, made now. An attempt abandoned, {@code ABANDONED} or
    * {@code CLOSED}, is watched until its database operation completes, and that's reported too.
+   *
+   * <p>An {@code ABANDONED} attempt is watched with or without an observer: if it updates the instance's row, it
+   * renews the instance from its send, as a success decided in time would, provided the instance isn't lost and its
+   * deadline hasn't passed (see {@link EphemeralNodeInstance#renewAbandoned}). Its retry may still be in flight: the
+   * Flow's next look at the deadline sees the renewal. A {@code CLOSED} one never renews: the instance is closing.
    */
   void heartbeatDecided(
       EphemeralNodeInstance instance,
       HeartbeatFlow.Heartbeat sent,
       EphemraObserver.Heartbeat.Decision decision,
       @Nullable Throwable failure) {
-    if (!observing() || sent.equals(HeartbeatFlow.Heartbeat.NONE)) {
+    if (sent.equals(HeartbeatFlow.Heartbeat.NONE)) {
       return;
     }
-    long now = nanoTime();
-    EphemraObserver.Heartbeat event =
-        new EphemraObserver.Heartbeat(
-            instance.nodeId,
-            decision,
-            Duration.ofNanos(Math.max(0, sent.sentNanos() - sent.dueNanos())),
-            Duration.ofNanos(sent.deadlineNanos() - sent.sentNanos()),
-            Duration.ofNanos(sent.deadlineNanos() - now),
-            Duration.ofNanos(Math.max(0, sent.completion().nanosOr(now) - sent.sentNanos())),
-            failure);
-    observer.call("onHeartbeat", o -> o.onHeartbeat(event));
-    if (decision == EphemraObserver.Heartbeat.Decision.ABANDONED
-        || decision == EphemraObserver.Heartbeat.Decision.CLOSED) {
+    boolean observing = observing();
+    if (observing) {
+      long now = nanoTime();
+      EphemraObserver.Heartbeat event =
+          new EphemraObserver.Heartbeat(
+              instance.nodeId,
+              decision,
+              Duration.ofNanos(Math.max(0, sent.sentNanos() - sent.dueNanos())),
+              Duration.ofNanos(sent.deadlineNanos() - sent.sentNanos()),
+              Duration.ofNanos(sent.deadlineNanos() - now),
+              Duration.ofNanos(Math.max(0, sent.completion().nanosOr(now) - sent.sentNanos())),
+              failure);
+      observer.call("onHeartbeat", o -> o.onHeartbeat(event));
+    }
+    boolean abandoned = decision == EphemraObserver.Heartbeat.Decision.ABANDONED;
+    if (abandoned || (observing && decision == EphemraObserver.Heartbeat.Decision.CLOSED)) {
       CompletableFuture<?> unused =
           sent.future()
               .whenComplete(
                   (result, error) -> {
+                    EphemraObserver.AbandonedHeartbeatCompleted.Matched matched =
+                        EphemraObserver.AbandonedHeartbeatCompleted.matched(result, error);
+                    boolean renewed =
+                        abandoned
+                            && matched == EphemraObserver.AbandonedHeartbeatCompleted.Matched.MATCHED
+                            && renewAbandoned(instance, sent.sentNanos());
+                    if (!observing) {
+                      return;
+                    }
                     long done = sent.completion().nanosOr(nanoTime());
                     Throwable cause =
                         error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
@@ -893,7 +917,8 @@ public final class NodeRuntime implements EphemeralNode {
                         new EphemraObserver.AbandonedHeartbeatCompleted(
                             instance.nodeId,
                             error == null,
-                            EphemraObserver.AbandonedHeartbeatCompleted.matched(result, error),
+                            matched,
+                            renewed,
                             done > sent.deadlineNanos(),
                             Duration.ofNanos(Math.max(0, done - sent.sentNanos())),
                             cause);

@@ -27,6 +27,8 @@ final class EphemeralNodeInstance {
   private long lastSuccessSentNanos;
   /** Whether the deadline was seen passed; final once set. */
   private boolean expired;
+  /** Whether it was lost, for any reason; final once set. */
+  private boolean lost;
 
   EphemeralNodeInstance(String nodeId) {
     this(nodeId, Completion.UNOBSERVED);
@@ -71,6 +73,21 @@ final class EphemeralNodeInstance {
     } else {
       return false;
     }
+  }
+
+  /** It's lost, for whatever reason: an abandoned heartbeat's late success can't renew it any more. */
+  synchronized void markLost() {
+    lost = true;
+  }
+
+  /**
+   * An abandoned heartbeat sent at {@code sentNanos} updated the instance's row: renews it as {@link #renew} does, but
+   * only if it isn't lost, as well as not expired.
+   *
+   * @return whether it was renewed
+   */
+  synchronized boolean renewAbandoned(long sentNanos, long now, long lossTimeoutNanos) {
+    return !lost && renew(sentNanos, now, lossTimeoutNanos);
   }
 
   @Override

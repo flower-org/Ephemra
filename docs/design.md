@@ -182,7 +182,9 @@ id. This is the same for voting and non-voting nodes:
    at once, on a node scheduled on time, sees 8 to 13 attempts in a whole deadline's worth; failures that take
    longer, or late scheduling, mean fewer. A successful heartbeat goes back to `H`, counted from its send. Retries
    don't move the deadline; only a successful heartbeat does, from when it was sent. A heartbeat that hangs is abandoned after at most `H`, and
-   retried at once.
+   retried at once. An abandoned heartbeat that later updates the row still counts as a success, from when it was
+   sent, if the instance is still current and its deadline hasn't passed when the result is handled: expiry and loss
+   stay final.
 3. **Local loss deadline**: if no heartbeat completes for `N - safetyMargin` seconds, measured on the node's
    monotonic clock from when it *sent* its last successful heartbeat, the instance is lost, even if the
    database is unreachable. Voting nodes can't start measuring before that heartbeat committed, so this keeps
@@ -531,7 +533,7 @@ node reports events to an `EphemraObserver`, set with `NodeBuilder.observer(...)
 | `onEstablishAttempt` | Each attempt to establish an instance: established, failed, withheld, timed out, processed late, or closed first |
 | `onEstablished`, `onLost` | An instance's lifecycle, in that order; the loss says how long since the last successful heartbeat was sent |
 | `onHeartbeat` | Each heartbeat attempt's decision, with its scheduling delay, its latency, and the time left before the local loss deadline that stood when it was sent, at send and at the decision |
-| `onAbandonedHeartbeatCompleted` | How an abandoned heartbeat's query finally ended, whether it updated the node's row (`matched`), and whether that was past the deadline |
+| `onAbandonedHeartbeatCompleted` | How an abandoned heartbeat's query finally ended, whether it updated the node's row (`matched`), whether that renewed the instance (`renewed`), and whether it was past the deadline |
 | `onHeartbeatWithheld` | A heartbeat not sent: too many abandoned ones outstanding. Not an attempt |
 | `onSweepTick` | Each tick of a voter, completed or cut short by a loss or close, with its snapshot latency, its marks and deletes, and its earliest warning: the nodes whose version it has seen unchanged for longer than `H + T` |
 | `onMembershipChange` | What a voter saw happen to other nodes: appeared, marked, deleted by it, disappeared |
@@ -857,7 +859,10 @@ closed; see its diagram in [flows/HeartbeatFlow.md](flows/HeartbeatFlow.md).
   likely on another pooled connection, so one hung query can't use up the whole deadline. If the deadline passes
   first, the instance is given up while the query is still in flight, so a hung connection can't delay the
   decision. Ephemra doesn't rely on query timeouts for this. The abandoned queries still run, so they're bounded
-  by `maxAbandonedOperations`; see [Connections and timeouts](#connections-and-timeouts).
+  by `maxAbandonedOperations`; see [Connections and timeouts](#connections-and-timeouts). One that completes
+  having updated the row renews the instance from its send, as a success decided in time would, unless the
+  instance is lost or past its deadline by then. The Flow, possibly waiting on a retry, sees that the next time it
+  checks the deadline: a retry that times out is then retried again rather than given up.
 - `PAUSE` waits until `H` after the last successful heartbeat, or the insert, was sent, at once if that's passed;
   after a failed or withheld heartbeat, a shorter jittered retry delay from now (see
   [Keeping a node alive](#keeping-a-node-alive)). It never sleeps past the deadline, and wakes on close.
@@ -1052,8 +1057,9 @@ hooks, and loss hooks. Stuck sweeps or slow hooks then can't take the connection
 
 A late completion of an abandoned operation is harmless to the protocol:
 
-- a heartbeat bumps the version of a live instance, or matches no row, or bumps the version of an instance its
-  owner has already given up (EPH-27). That last one restarts every voter's stall timer, so the dead row, and
+- a heartbeat bumps the version of a live instance, which renews it locally if it's still current and within its
+  deadline (it was sent before the deadline, so it renews no more than a success in time would), or matches no
+  row, or bumps the version of an instance its owner has already given up (EPH-27). That last one restarts every voter's stall timer, so the dead row, and
   anything claimed on it, stays longer before voters delete it: about another detection latency (see
   [Configuration](#configuration)), with `X` in place of `N` if its policy keeps it valid longer, plus any slow
   ticks or wait for a quorum. It delays cleanup only: the owner gave the instance up at its own deadline, whatever
@@ -1140,7 +1146,7 @@ the marks of voters that marked in the same tick show up to each other one read 
 |----------|---------|
 | A process crashes | Its nodes' versions stop changing; after `N`, voters mark them; once `Q` marks match, one voter deletes each and runs the hook. |
 | A process pauses (GC, VM freeze) longer than `N` | Its instances are deleted; on resume their local deadlines have passed, so each node reports a loss and establishes a new instance. |
-| A heartbeat hangs | It's abandoned after `H` and retried at once; the instance is lost only if no heartbeat succeeds before the local deadline. |
+| A heartbeat hangs | It's abandoned after `H` and retried at once; the instance is lost only if no heartbeat succeeds before the local deadline, the abandoned one included, if it completes in time. |
 | A voter's sweep query or delete hook hangs | After `sweepTimeout` the sweep abandons the operation. A hung read blocks new plans until it settles. A hook past `sweepTimeout` fails its transaction: the store closes its connection, which rolls back, so nothing the hook writes afterwards takes effect. |
 | Voters heartbeat, but their sweeps fail | They count in the quorum without voting; past `V - Q` such voters, nothing is deleted. `sweepHealth()` shows it, and each logs a warning; alert on it rather than lowering the quorum. |
 | Queries keep hanging, e.g. a degraded database | At capacity, each category withholds work until an operation settles, e.g. on connection idle timeout. A hung snapshot read blocks new sweep plans. If heartbeats also stall, the node loses its instance at its deadline and new attempts back off. |
